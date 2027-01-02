@@ -1,0 +1,8 @@
+rows=4096 own=[1366, 1365, 1365]
+  full wire: chunks=5 wire_bytes=41959424 block_bytes=33554432 token_bytes=8388608 syncs_new=5 syncs_base=9
+  dead wire: chunks=1 wire_bytes=8404992 block_bytes=0 token_bytes=8388608 syncs_dead=chunks(1)+stage_syncs(4)=5 (max-own slices)
+  bytes_saved_dead=33554432 wire; peer H2D blocks saved=22364160 (rank0 view); own D2H blocks kept=11190272
+rows=8192 own=[2731, 2731, 2730]
+  full wire: chunks=9 wire_bytes=83918848 block_bytes=67108864 token_bytes=16777216 syncs_new=9 syncs_base=17
+  dead wire: chunks=2 wire_bytes=16809984 block_bytes=0 token_bytes=16777216 syncs_dead=chunks(2)+stage_syncs(7)=9 (max-own slices)
+  bytes_saved_dead=67108864 wire; peer H2D blocks saved=44736512 (rank0 view); own D2H blocks kept=22372352

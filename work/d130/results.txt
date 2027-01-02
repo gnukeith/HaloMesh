@@ -1,0 +1,28 @@
+D130 split-bank challenger (native CPU L2 model; no upstream execution)
+== constants / capacity / scratch ==
+a108 build ratio 41.818838 (22 lanes, 18 ratio-two layers)
+N=409600: overflow=46283644 B, headroom=20825220 B, default_tile=33750016 B, delta=+12533628 B
+active scratch (chunked attention, excluding bank): default=36144128 split=49333756 delta=13189628
+edge: end=450114 fits (67107840 B), end=450116 fails by 4 B
+last lane: dense split=1289745 default=37748736 (29.27x), window split=76014 default=220032 (2.89x)
+== full-geometry logical parity (4096-row late lane) ==
+family scatter   rows=4096 key_mismatch=0 tile_mismatch=0 future_masked=0 bank_keys=1643931 ov_keys=453221 boundary=1/1
+family repeated  rows=4096 key_mismatch=0 tile_mismatch=0 future_masked=0 bank_keys=2097152 ov_keys=0 boundary=0/0
+family boundary  rows=4096 key_mismatch=0 tile_mismatch=0 future_masked=0 bank_keys=1641344 ov_keys=455808 boundary=1/1
+family duplicate rows=4096 key_mismatch=0 tile_mismatch=0 future_masked=0 bank_keys=2097152 ov_keys=0 boundary=0/0
+unaligned lane p0=405505 rows=4096: mismatch=0; partial lane p0=408600 rows=1000 span=1127 ov=45023: mismatch=0
+repeated family selected union=512; per-lane dense build work is 3*204800 source +15*45023 overflow=1289745 even though ov_keys=0
+== early-lane fixed-width tile counterexample (pos 100, windows=101) ==
+early row100: default windows=101 picks=50 first_pick=101(tile1) fixed first_pick=128(tile2) fixed_tiles_equal=0 row_layout_tiles_equal=1
+== faults / signed map / error parity ==
+faults: default_err=1 split_err=2 keys_equal=1 error_shape_equal=0
+future positive ID: split masked=1 keys_equal=0 (precondition: causal producer)
+== deliberate stale/reuse/alias negative controls ==
+== byte-level layout phase: lane p0=405504 rows=4096 end=409600 layer=3 ==
+family scatter   actual byte compare: compared=40960 window=8192 bank=25813 overflow=6955 bad=0
+family repeated  actual byte compare: compared=40960 window=8192 bank=32768 overflow=0 bad=0
+family boundary  actual byte compare: compared=40960 window=8192 bank=25711 overflow=7057 bad=0
+family duplicate actual byte compare: compared=40960 window=8192 bank=32768 overflow=0 bad=0
+== persistent state / two-lane boundary / captures / speculative rejection ==
+split recurrence stats: source_builds=1222656 overflow_rebuilds=1319970 prefix_reuses=30 window_builds=152028 stale_errors=0
+checks=97 failures=0 maxrss_kib=247868

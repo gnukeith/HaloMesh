@@ -1,0 +1,24 @@
+Under
+  1 PREFILL 0 10000 [(1, 'PREFILL', 0)] live True True
+  2 PREFILL 10000 61200 [(2, 'PREFILL', 0)] live True True
+  3 DECODE 61200 60009999 [(2, 'DECODE', 128)] live True True
+  4 DECODE 60009999 119958798 [(2, 'DECODE', 129)] live True True
+  5 CANCEL 119958798 119983798 [(2, 'CANCEL', 130)] live False False
+  6 CANCEL 119983798 120008798 [(1, 'CANCEL', 15)] live False False
+  cancels [(5, 119958798, 2, 130, 1), (6, 119983798, 1, 15, 1)] leases [(119958798, 'lease1', 'ttl_expiry'), (119958798, 'lease2', 'terminal_job_drop')] completed {'1': {'time': 10000, 'result': 'Length', 'parked': True, 'emitted': 1}, '2': {'time': 119983798, 'result': 'Length', 'parked': False, 'emitted': 3}}
+Over
+  1 PREFILL 0 10000 [(1, 'PREFILL', 0)] live True True
+  2 PREFILL 10000 61200 [(2, 'PREFILL', 0)] live True True
+  3 DECODE 61200 60010000 [(2, 'DECODE', 128)] live True True
+  4 DECODE 60010000 119958800 [(2, 'DECODE', 129)] live False True
+  5 CANCEL 119958800 119983800 [(1, 'CANCEL', 15)] live False True
+  6 CANCEL 119983800 120008800 [(2, 'CANCEL', 130)] live False False
+  cancels [(5, 119958800, 1, 15, 1), (6, 119983800, 2, 130, 1)] leases [(60010000, 'lease1', 'ttl_expiry'), (119983800, 'lease2', 'terminal_job_drop')] completed {'1': {'time': 10000, 'result': 'Length', 'parked': True, 'emitted': 1}, '2': {'time': 120008800, 'result': 'Length', 'parked': False, 'emitted': 3}}
+Purge
+  1 PREFILL 0 10000 [(1, 'PREFILL', 0)] live True True
+  2 PREFILL 10000 61200 [(2, 'PREFILL', 0)] live True True
+  3 DECODE 61200 1061200 [(2, 'DECODE', 128)] live True True
+  4 CANCEL 1061200 1086200 [(1, 'CANCEL', 15)] live False True
+  5 DECODE 1086200 2086200 [(2, 'DECODE', 129)] live False True
+  6 CANCEL 2086200 2111200 [(2, 'CANCEL', 130)] live False False
+  cancels [(4, 1061200, 1, 15, 1), (6, 2086200, 2, 130, 1)] leases [(1061200, 'lease1', 'purge'), (2086200, 'lease2', 'terminal_job_drop')] completed {'1': {'time': 10000, 'result': 'Length', 'parked': True, 'emitted': 1}, '2': {'time': 2111200, 'result': 'Length', 'parked': False, 'emitted': 3}}

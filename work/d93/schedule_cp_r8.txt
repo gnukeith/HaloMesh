@@ -1,0 +1,1841 @@
+# d93 compiled doorbell dependency schedule (host-only prototype)
+# program mirrors reference-v8 CpProgram::CpProgram() cp_graph.cpp:12-25
+program_rows=1 ring_depth=8 calls=85 reduce_calls=83 wait_calls=2
+rows=1 ring_depth=8 calls=85 reduce_calls=83 wait_calls=2
+removed_projection_waits=83 removed_prefetch_host_waits=2
+gpu_dependency_nodes_baseline_cp=334 gpu_dependency_nodes_compiled=417 added_gpu_nodes=83 compute_marker_nodes=83
+nodes: wait_acq=83 copy_in=83 publish_ready=83 wait_done=83 copy_out=83 wait_engram=2
+signal_words=251 copy_kernels=166 copy_bytes_per_rank_per_token=2375680
+edges: stream_order=499 transport_order=332 cross_domain=251 retire=150
+ordering_charges: ready_release_fences=83 done_release_fences=83 exact_guard_checks=166 gte_waits=166 residual_ready_observations=83
+per_layer: kind  n_layers  calls  reduces  removed_waits  baseline_gpu_nodes  compiled_gpu_nodes  added_nodes  copy_kernels  fences_ready
+per_layer_row normal 38 2 2 2 8 10 2 4 2
+per_layer_row engram 2 4 3 3 13 16 3 6 3
+per_layer_row embed 1 1 1 1 4 5 1 2 1
+total_check removed_waits=83 added_gpu_nodes=83 (38*2 + 2*3 + 1 = 83)
+active_default_decode_baseline: stage_graph_replays=80 sync_producer_waits=83 signal_seq_kernel_launches=83 engram_host_prefetch_waits=2
+active_default_vs_compiled_capture: removed_host_waits=83 removed_signal_kernels=83 removed_stage_graph_replays=80 added_copy_kernels=166 inherited_copy_bytes_per_rank_per_token=2375680
+break_even: let H=baseline host overhead/projection removed, C=added per-projection ordering cost; saved S=83*(H-C). Speedup=T/(T-S); 3x requires S>=2*T/3 (H-C >= 2*T/249). No hardware timing assumed.
+calls:
+idx kind layer elems fp32 mode wire_bytes out_bytes reduce_idx seq slot signals(acq,ready,done) host_waits_removed
+0 embed -1 5120 0 one_round_bf16_to_bf16 10240 10240 0 0 0 acq=0,ready=0,done=0 1
+1 attn 0 5120 0 one_round_bf16_to_bf16 10240 10240 1 1 1 acq=1,ready=1,done=1 1
+2 ffn 0 5120 1 one_round_fp32_to_bf16 20480 10240 2 2 2 acq=2,ready=2,done=2 1
+3 engram_wait 1 0 0 - - - - - - done=3 1
+4 engram 1 25600 1 prefill_rs_bf16_ag 102400 51200 3 3 3 acq=4,ready=4,done=4 1
+5 attn 1 5120 0 one_round_bf16_to_bf16 10240 10240 4 4 4 acq=5,ready=5,done=5 1
+6 ffn 1 5120 1 one_round_fp32_to_bf16 20480 10240 5 5 5 acq=6,ready=6,done=6 1
+7 attn 2 5120 0 one_round_bf16_to_bf16 10240 10240 6 6 6 acq=7,ready=7,done=7 1
+8 ffn 2 5120 1 one_round_fp32_to_bf16 20480 10240 7 7 7 acq=8,ready=8,done=8 1
+9 attn 3 5120 0 one_round_bf16_to_bf16 10240 10240 8 8 0 acq=9,ready=9,done=9 1
+10 ffn 3 5120 1 one_round_fp32_to_bf16 20480 10240 9 9 1 acq=10,ready=10,done=10 1
+11 attn 4 5120 0 one_round_bf16_to_bf16 10240 10240 10 10 2 acq=11,ready=11,done=11 1
+12 ffn 4 5120 1 one_round_fp32_to_bf16 20480 10240 11 11 3 acq=12,ready=12,done=12 1
+13 attn 5 5120 0 one_round_bf16_to_bf16 10240 10240 12 12 4 acq=13,ready=13,done=13 1
+14 ffn 5 5120 1 one_round_fp32_to_bf16 20480 10240 13 13 5 acq=14,ready=14,done=14 1
+15 attn 6 5120 0 one_round_bf16_to_bf16 10240 10240 14 14 6 acq=15,ready=15,done=15 1
+16 ffn 6 5120 1 one_round_fp32_to_bf16 20480 10240 15 15 7 acq=16,ready=16,done=16 1
+17 attn 7 5120 0 one_round_bf16_to_bf16 10240 10240 16 16 0 acq=17,ready=17,done=17 1
+18 ffn 7 5120 1 one_round_fp32_to_bf16 20480 10240 17 17 1 acq=18,ready=18,done=18 1
+19 attn 8 5120 0 one_round_bf16_to_bf16 10240 10240 18 18 2 acq=19,ready=19,done=19 1
+20 ffn 8 5120 1 one_round_fp32_to_bf16 20480 10240 19 19 3 acq=20,ready=20,done=20 1
+21 attn 9 5120 0 one_round_bf16_to_bf16 10240 10240 20 20 4 acq=21,ready=21,done=21 1
+22 ffn 9 5120 1 one_round_fp32_to_bf16 20480 10240 21 21 5 acq=22,ready=22,done=22 1
+23 attn 10 5120 0 one_round_bf16_to_bf16 10240 10240 22 22 6 acq=23,ready=23,done=23 1
+24 ffn 10 5120 1 one_round_fp32_to_bf16 20480 10240 23 23 7 acq=24,ready=24,done=24 1
+25 attn 11 5120 0 one_round_bf16_to_bf16 10240 10240 24 24 0 acq=25,ready=25,done=25 1
+26 ffn 11 5120 1 one_round_fp32_to_bf16 20480 10240 25 25 1 acq=26,ready=26,done=26 1
+27 attn 12 5120 0 one_round_bf16_to_bf16 10240 10240 26 26 2 acq=27,ready=27,done=27 1
+28 ffn 12 5120 1 one_round_fp32_to_bf16 20480 10240 27 27 3 acq=28,ready=28,done=28 1
+29 attn 13 5120 0 one_round_bf16_to_bf16 10240 10240 28 28 4 acq=29,ready=29,done=29 1
+30 ffn 13 5120 1 one_round_fp32_to_bf16 20480 10240 29 29 5 acq=30,ready=30,done=30 1
+31 engram_wait 14 0 0 - - - - - - done=31 1
+32 engram 14 25600 1 prefill_rs_bf16_ag 102400 51200 30 30 6 acq=32,ready=32,done=32 1
+33 attn 14 5120 0 one_round_bf16_to_bf16 10240 10240 31 31 7 acq=33,ready=33,done=33 1
+34 ffn 14 5120 1 one_round_fp32_to_bf16 20480 10240 32 32 0 acq=34,ready=34,done=34 1
+35 attn 15 5120 0 one_round_bf16_to_bf16 10240 10240 33 33 1 acq=35,ready=35,done=35 1
+36 ffn 15 5120 1 one_round_fp32_to_bf16 20480 10240 34 34 2 acq=36,ready=36,done=36 1
+37 attn 16 5120 0 one_round_bf16_to_bf16 10240 10240 35 35 3 acq=37,ready=37,done=37 1
+38 ffn 16 5120 1 one_round_fp32_to_bf16 20480 10240 36 36 4 acq=38,ready=38,done=38 1
+39 attn 17 5120 0 one_round_bf16_to_bf16 10240 10240 37 37 5 acq=39,ready=39,done=39 1
+40 ffn 17 5120 1 one_round_fp32_to_bf16 20480 10240 38 38 6 acq=40,ready=40,done=40 1
+41 attn 18 5120 0 one_round_bf16_to_bf16 10240 10240 39 39 7 acq=41,ready=41,done=41 1
+42 ffn 18 5120 1 one_round_fp32_to_bf16 20480 10240 40 40 0 acq=42,ready=42,done=42 1
+43 attn 19 5120 0 one_round_bf16_to_bf16 10240 10240 41 41 1 acq=43,ready=43,done=43 1
+44 ffn 19 5120 1 one_round_fp32_to_bf16 20480 10240 42 42 2 acq=44,ready=44,done=44 1
+45 attn 20 5120 0 one_round_bf16_to_bf16 10240 10240 43 43 3 acq=45,ready=45,done=45 1
+46 ffn 20 5120 1 one_round_fp32_to_bf16 20480 10240 44 44 4 acq=46,ready=46,done=46 1
+47 attn 21 5120 0 one_round_bf16_to_bf16 10240 10240 45 45 5 acq=47,ready=47,done=47 1
+48 ffn 21 5120 1 one_round_fp32_to_bf16 20480 10240 46 46 6 acq=48,ready=48,done=48 1
+49 attn 22 5120 0 one_round_bf16_to_bf16 10240 10240 47 47 7 acq=49,ready=49,done=49 1
+50 ffn 22 5120 1 one_round_fp32_to_bf16 20480 10240 48 48 0 acq=50,ready=50,done=50 1
+51 attn 23 5120 0 one_round_bf16_to_bf16 10240 10240 49 49 1 acq=51,ready=51,done=51 1
+52 ffn 23 5120 1 one_round_fp32_to_bf16 20480 10240 50 50 2 acq=52,ready=52,done=52 1
+53 attn 24 5120 0 one_round_bf16_to_bf16 10240 10240 51 51 3 acq=53,ready=53,done=53 1
+54 ffn 24 5120 1 one_round_fp32_to_bf16 20480 10240 52 52 4 acq=54,ready=54,done=54 1
+55 attn 25 5120 0 one_round_bf16_to_bf16 10240 10240 53 53 5 acq=55,ready=55,done=55 1
+56 ffn 25 5120 1 one_round_fp32_to_bf16 20480 10240 54 54 6 acq=56,ready=56,done=56 1
+57 attn 26 5120 0 one_round_bf16_to_bf16 10240 10240 55 55 7 acq=57,ready=57,done=57 1
+58 ffn 26 5120 1 one_round_fp32_to_bf16 20480 10240 56 56 0 acq=58,ready=58,done=58 1
+59 attn 27 5120 0 one_round_bf16_to_bf16 10240 10240 57 57 1 acq=59,ready=59,done=59 1
+60 ffn 27 5120 1 one_round_fp32_to_bf16 20480 10240 58 58 2 acq=60,ready=60,done=60 1
+61 attn 28 5120 0 one_round_bf16_to_bf16 10240 10240 59 59 3 acq=61,ready=61,done=61 1
+62 ffn 28 5120 1 one_round_fp32_to_bf16 20480 10240 60 60 4 acq=62,ready=62,done=62 1
+63 attn 29 5120 0 one_round_bf16_to_bf16 10240 10240 61 61 5 acq=63,ready=63,done=63 1
+64 ffn 29 5120 1 one_round_fp32_to_bf16 20480 10240 62 62 6 acq=64,ready=64,done=64 1
+65 attn 30 5120 0 one_round_bf16_to_bf16 10240 10240 63 63 7 acq=65,ready=65,done=65 1
+66 ffn 30 5120 1 one_round_fp32_to_bf16 20480 10240 64 64 0 acq=66,ready=66,done=66 1
+67 attn 31 5120 0 one_round_bf16_to_bf16 10240 10240 65 65 1 acq=67,ready=67,done=67 1
+68 ffn 31 5120 1 one_round_fp32_to_bf16 20480 10240 66 66 2 acq=68,ready=68,done=68 1
+69 attn 32 5120 0 one_round_bf16_to_bf16 10240 10240 67 67 3 acq=69,ready=69,done=69 1
+70 ffn 32 5120 1 one_round_fp32_to_bf16 20480 10240 68 68 4 acq=70,ready=70,done=70 1
+71 attn 33 5120 0 one_round_bf16_to_bf16 10240 10240 69 69 5 acq=71,ready=71,done=71 1
+72 ffn 33 5120 1 one_round_fp32_to_bf16 20480 10240 70 70 6 acq=72,ready=72,done=72 1
+73 attn 34 5120 0 one_round_bf16_to_bf16 10240 10240 71 71 7 acq=73,ready=73,done=73 1
+74 ffn 34 5120 1 one_round_fp32_to_bf16 20480 10240 72 72 0 acq=74,ready=74,done=74 1
+75 attn 35 5120 0 one_round_bf16_to_bf16 10240 10240 73 73 1 acq=75,ready=75,done=75 1
+76 ffn 35 5120 1 one_round_fp32_to_bf16 20480 10240 74 74 2 acq=76,ready=76,done=76 1
+77 attn 36 5120 0 one_round_bf16_to_bf16 10240 10240 75 75 3 acq=77,ready=77,done=77 1
+78 ffn 36 5120 1 one_round_fp32_to_bf16 20480 10240 76 76 4 acq=78,ready=78,done=78 1
+79 attn 37 5120 0 one_round_bf16_to_bf16 10240 10240 77 77 5 acq=79,ready=79,done=79 1
+80 ffn 37 5120 1 one_round_fp32_to_bf16 20480 10240 78 78 6 acq=80,ready=80,done=80 1
+81 attn 38 5120 0 one_round_bf16_to_bf16 10240 10240 79 79 7 acq=81,ready=81,done=81 1
+82 ffn 38 5120 1 one_round_fp32_to_bf16 20480 10240 80 80 0 acq=82,ready=82,done=82 1
+83 attn 39 5120 0 one_round_bf16_to_bf16 10240 10240 81 81 1 acq=83,ready=83,done=83 1
+84 ffn 39 5120 1 one_round_fp32_to_bf16 20480 10240 82 82 2 acq=84,ready=84,done=84 1
+reference_digests_fnv1a64:
+step 0 69c99e52a6d039d6 6eb3891a426b7c10 a38bc49f711d992 4e3be641b8321a06 8b6d0fe64587645c 204a455c8cfa1164 d26f5d01d251516b 652484e7b4c5cce1 580d27679dac6455 71182e561843b116 d0afea9523ecd525 2e0609c81550e52d 43c18414aab41ff f3de45a3e507dab2 a4f38e80d2b03c56 5f40d259dfaf9800 163e90d05c3d0a9d 33f84238340f8c34 d2fcbdd046be0afa a789b8031d8318a8 ad180fc0f10a5f71 c0ee6d5d6c403a7b 9b7951841fc839e3 200ad75c55aeb94d 7216eacbf41a422b 5603c98f628d8598 d89784df94dea354 5c6bc1eed54db3af 9ebadc4c569dda05 28eb6edf3f57c534 3557c734ae851652 48ede44c5239a086 71cf3fa653429b91 f7ddb612c12a28cf bb53ef1933199850 b2b109d469c8baea 340df58c74dff5f1 cc127721495e3096 c5eb933a3e92dcd 882d1899f9ee2927 f47014f01a5fdc2e 5106bd2ae3e0531d 3a9d6162d654ea3a 995b7856f37cedf0 2fc3f38475391993 97934c88dc541ec8 a9e46eda89fcdf84 443286506cefde6b 11c4068051696d2f 6ff3deae9396d723 52a6b89c6af7d858 512d6e61f79c65bc dea4020833c29ea6 6bf6ecef726e5f18 3ea4b897eee7a828 d0e89f348a057549 1355a992fc88fac9 9545a5a5fa56cbac e70c04723a28c265 33661e8817e8b329 5d5b115ba4a55622 3901c30e18aafae2 5affedfd3fd8a827 1ae6612f4a69c87f 83e96f4ede07b45c 140133e83ae10f51 d4679ce26cfd082f c7016aa7262f40a5 db1ae272d87bea28 a6729f927109e4c6 3f4839d4cee36c75 72f719e721fcb7d0 bce0562c4241cbc1 feb78e63df3537ad a8a766153a11aac3 41ba551a8570f10c 781a380cc54d7776 92a7e4597f792c39 6926e2d406eceb16 843070e16bdd456 f0f337d89a587045 6ae7e86e9cec26a1 c17fbf96c788f583
+gpu_nodes_count=500
+gpu 0 compute call=0 reduce_idx=0 slot=0
+gpu 1 wait_acq call=0 reduce_idx=0 slot=0
+gpu 2 guard_copy_in call=0 reduce_idx=0 slot=0
+gpu 3 publish_ready_release call=0 reduce_idx=0 slot=0
+gpu 4 wait_done_gte call=0 reduce_idx=0 slot=0
+gpu 5 guard_copy_out call=0 reduce_idx=0 slot=0
+gpu 6 compute call=1 reduce_idx=1 slot=1
+gpu 7 wait_acq call=1 reduce_idx=1 slot=1
+gpu 8 guard_copy_in call=1 reduce_idx=1 slot=1
+gpu 9 publish_ready_release call=1 reduce_idx=1 slot=1
+gpu 10 wait_done_gte call=1 reduce_idx=1 slot=1
+gpu 11 guard_copy_out call=1 reduce_idx=1 slot=1
+gpu 12 compute call=2 reduce_idx=2 slot=2
+gpu 13 wait_acq call=2 reduce_idx=2 slot=2
+gpu 14 guard_copy_in call=2 reduce_idx=2 slot=2
+gpu 15 publish_ready_release call=2 reduce_idx=2 slot=2
+gpu 16 wait_done_gte call=2 reduce_idx=2 slot=2
+gpu 17 guard_copy_out call=2 reduce_idx=2 slot=2
+gpu 18 wait_engram_gte call=3 reduce_idx=-1 slot=-1
+gpu 19 compute call=4 reduce_idx=3 slot=3
+gpu 20 wait_acq call=4 reduce_idx=3 slot=3
+gpu 21 guard_copy_in call=4 reduce_idx=3 slot=3
+gpu 22 publish_ready_release call=4 reduce_idx=3 slot=3
+gpu 23 wait_done_gte call=4 reduce_idx=3 slot=3
+gpu 24 guard_copy_out call=4 reduce_idx=3 slot=3
+gpu 25 compute call=5 reduce_idx=4 slot=4
+gpu 26 wait_acq call=5 reduce_idx=4 slot=4
+gpu 27 guard_copy_in call=5 reduce_idx=4 slot=4
+gpu 28 publish_ready_release call=5 reduce_idx=4 slot=4
+gpu 29 wait_done_gte call=5 reduce_idx=4 slot=4
+gpu 30 guard_copy_out call=5 reduce_idx=4 slot=4
+gpu 31 compute call=6 reduce_idx=5 slot=5
+gpu 32 wait_acq call=6 reduce_idx=5 slot=5
+gpu 33 guard_copy_in call=6 reduce_idx=5 slot=5
+gpu 34 publish_ready_release call=6 reduce_idx=5 slot=5
+gpu 35 wait_done_gte call=6 reduce_idx=5 slot=5
+gpu 36 guard_copy_out call=6 reduce_idx=5 slot=5
+gpu 37 compute call=7 reduce_idx=6 slot=6
+gpu 38 wait_acq call=7 reduce_idx=6 slot=6
+gpu 39 guard_copy_in call=7 reduce_idx=6 slot=6
+gpu 40 publish_ready_release call=7 reduce_idx=6 slot=6
+gpu 41 wait_done_gte call=7 reduce_idx=6 slot=6
+gpu 42 guard_copy_out call=7 reduce_idx=6 slot=6
+gpu 43 compute call=8 reduce_idx=7 slot=7
+gpu 44 wait_acq call=8 reduce_idx=7 slot=7
+gpu 45 guard_copy_in call=8 reduce_idx=7 slot=7
+gpu 46 publish_ready_release call=8 reduce_idx=7 slot=7
+gpu 47 wait_done_gte call=8 reduce_idx=7 slot=7
+gpu 48 guard_copy_out call=8 reduce_idx=7 slot=7
+gpu 49 compute call=9 reduce_idx=8 slot=0
+gpu 50 wait_acq call=9 reduce_idx=8 slot=0
+gpu 51 guard_copy_in call=9 reduce_idx=8 slot=0
+gpu 52 publish_ready_release call=9 reduce_idx=8 slot=0
+gpu 53 wait_done_gte call=9 reduce_idx=8 slot=0
+gpu 54 guard_copy_out call=9 reduce_idx=8 slot=0
+gpu 55 compute call=10 reduce_idx=9 slot=1
+gpu 56 wait_acq call=10 reduce_idx=9 slot=1
+gpu 57 guard_copy_in call=10 reduce_idx=9 slot=1
+gpu 58 publish_ready_release call=10 reduce_idx=9 slot=1
+gpu 59 wait_done_gte call=10 reduce_idx=9 slot=1
+gpu 60 guard_copy_out call=10 reduce_idx=9 slot=1
+gpu 61 compute call=11 reduce_idx=10 slot=2
+gpu 62 wait_acq call=11 reduce_idx=10 slot=2
+gpu 63 guard_copy_in call=11 reduce_idx=10 slot=2
+gpu 64 publish_ready_release call=11 reduce_idx=10 slot=2
+gpu 65 wait_done_gte call=11 reduce_idx=10 slot=2
+gpu 66 guard_copy_out call=11 reduce_idx=10 slot=2
+gpu 67 compute call=12 reduce_idx=11 slot=3
+gpu 68 wait_acq call=12 reduce_idx=11 slot=3
+gpu 69 guard_copy_in call=12 reduce_idx=11 slot=3
+gpu 70 publish_ready_release call=12 reduce_idx=11 slot=3
+gpu 71 wait_done_gte call=12 reduce_idx=11 slot=3
+gpu 72 guard_copy_out call=12 reduce_idx=11 slot=3
+gpu 73 compute call=13 reduce_idx=12 slot=4
+gpu 74 wait_acq call=13 reduce_idx=12 slot=4
+gpu 75 guard_copy_in call=13 reduce_idx=12 slot=4
+gpu 76 publish_ready_release call=13 reduce_idx=12 slot=4
+gpu 77 wait_done_gte call=13 reduce_idx=12 slot=4
+gpu 78 guard_copy_out call=13 reduce_idx=12 slot=4
+gpu 79 compute call=14 reduce_idx=13 slot=5
+gpu 80 wait_acq call=14 reduce_idx=13 slot=5
+gpu 81 guard_copy_in call=14 reduce_idx=13 slot=5
+gpu 82 publish_ready_release call=14 reduce_idx=13 slot=5
+gpu 83 wait_done_gte call=14 reduce_idx=13 slot=5
+gpu 84 guard_copy_out call=14 reduce_idx=13 slot=5
+gpu 85 compute call=15 reduce_idx=14 slot=6
+gpu 86 wait_acq call=15 reduce_idx=14 slot=6
+gpu 87 guard_copy_in call=15 reduce_idx=14 slot=6
+gpu 88 publish_ready_release call=15 reduce_idx=14 slot=6
+gpu 89 wait_done_gte call=15 reduce_idx=14 slot=6
+gpu 90 guard_copy_out call=15 reduce_idx=14 slot=6
+gpu 91 compute call=16 reduce_idx=15 slot=7
+gpu 92 wait_acq call=16 reduce_idx=15 slot=7
+gpu 93 guard_copy_in call=16 reduce_idx=15 slot=7
+gpu 94 publish_ready_release call=16 reduce_idx=15 slot=7
+gpu 95 wait_done_gte call=16 reduce_idx=15 slot=7
+gpu 96 guard_copy_out call=16 reduce_idx=15 slot=7
+gpu 97 compute call=17 reduce_idx=16 slot=0
+gpu 98 wait_acq call=17 reduce_idx=16 slot=0
+gpu 99 guard_copy_in call=17 reduce_idx=16 slot=0
+gpu 100 publish_ready_release call=17 reduce_idx=16 slot=0
+gpu 101 wait_done_gte call=17 reduce_idx=16 slot=0
+gpu 102 guard_copy_out call=17 reduce_idx=16 slot=0
+gpu 103 compute call=18 reduce_idx=17 slot=1
+gpu 104 wait_acq call=18 reduce_idx=17 slot=1
+gpu 105 guard_copy_in call=18 reduce_idx=17 slot=1
+gpu 106 publish_ready_release call=18 reduce_idx=17 slot=1
+gpu 107 wait_done_gte call=18 reduce_idx=17 slot=1
+gpu 108 guard_copy_out call=18 reduce_idx=17 slot=1
+gpu 109 compute call=19 reduce_idx=18 slot=2
+gpu 110 wait_acq call=19 reduce_idx=18 slot=2
+gpu 111 guard_copy_in call=19 reduce_idx=18 slot=2
+gpu 112 publish_ready_release call=19 reduce_idx=18 slot=2
+gpu 113 wait_done_gte call=19 reduce_idx=18 slot=2
+gpu 114 guard_copy_out call=19 reduce_idx=18 slot=2
+gpu 115 compute call=20 reduce_idx=19 slot=3
+gpu 116 wait_acq call=20 reduce_idx=19 slot=3
+gpu 117 guard_copy_in call=20 reduce_idx=19 slot=3
+gpu 118 publish_ready_release call=20 reduce_idx=19 slot=3
+gpu 119 wait_done_gte call=20 reduce_idx=19 slot=3
+gpu 120 guard_copy_out call=20 reduce_idx=19 slot=3
+gpu 121 compute call=21 reduce_idx=20 slot=4
+gpu 122 wait_acq call=21 reduce_idx=20 slot=4
+gpu 123 guard_copy_in call=21 reduce_idx=20 slot=4
+gpu 124 publish_ready_release call=21 reduce_idx=20 slot=4
+gpu 125 wait_done_gte call=21 reduce_idx=20 slot=4
+gpu 126 guard_copy_out call=21 reduce_idx=20 slot=4
+gpu 127 compute call=22 reduce_idx=21 slot=5
+gpu 128 wait_acq call=22 reduce_idx=21 slot=5
+gpu 129 guard_copy_in call=22 reduce_idx=21 slot=5
+gpu 130 publish_ready_release call=22 reduce_idx=21 slot=5
+gpu 131 wait_done_gte call=22 reduce_idx=21 slot=5
+gpu 132 guard_copy_out call=22 reduce_idx=21 slot=5
+gpu 133 compute call=23 reduce_idx=22 slot=6
+gpu 134 wait_acq call=23 reduce_idx=22 slot=6
+gpu 135 guard_copy_in call=23 reduce_idx=22 slot=6
+gpu 136 publish_ready_release call=23 reduce_idx=22 slot=6
+gpu 137 wait_done_gte call=23 reduce_idx=22 slot=6
+gpu 138 guard_copy_out call=23 reduce_idx=22 slot=6
+gpu 139 compute call=24 reduce_idx=23 slot=7
+gpu 140 wait_acq call=24 reduce_idx=23 slot=7
+gpu 141 guard_copy_in call=24 reduce_idx=23 slot=7
+gpu 142 publish_ready_release call=24 reduce_idx=23 slot=7
+gpu 143 wait_done_gte call=24 reduce_idx=23 slot=7
+gpu 144 guard_copy_out call=24 reduce_idx=23 slot=7
+gpu 145 compute call=25 reduce_idx=24 slot=0
+gpu 146 wait_acq call=25 reduce_idx=24 slot=0
+gpu 147 guard_copy_in call=25 reduce_idx=24 slot=0
+gpu 148 publish_ready_release call=25 reduce_idx=24 slot=0
+gpu 149 wait_done_gte call=25 reduce_idx=24 slot=0
+gpu 150 guard_copy_out call=25 reduce_idx=24 slot=0
+gpu 151 compute call=26 reduce_idx=25 slot=1
+gpu 152 wait_acq call=26 reduce_idx=25 slot=1
+gpu 153 guard_copy_in call=26 reduce_idx=25 slot=1
+gpu 154 publish_ready_release call=26 reduce_idx=25 slot=1
+gpu 155 wait_done_gte call=26 reduce_idx=25 slot=1
+gpu 156 guard_copy_out call=26 reduce_idx=25 slot=1
+gpu 157 compute call=27 reduce_idx=26 slot=2
+gpu 158 wait_acq call=27 reduce_idx=26 slot=2
+gpu 159 guard_copy_in call=27 reduce_idx=26 slot=2
+gpu 160 publish_ready_release call=27 reduce_idx=26 slot=2
+gpu 161 wait_done_gte call=27 reduce_idx=26 slot=2
+gpu 162 guard_copy_out call=27 reduce_idx=26 slot=2
+gpu 163 compute call=28 reduce_idx=27 slot=3
+gpu 164 wait_acq call=28 reduce_idx=27 slot=3
+gpu 165 guard_copy_in call=28 reduce_idx=27 slot=3
+gpu 166 publish_ready_release call=28 reduce_idx=27 slot=3
+gpu 167 wait_done_gte call=28 reduce_idx=27 slot=3
+gpu 168 guard_copy_out call=28 reduce_idx=27 slot=3
+gpu 169 compute call=29 reduce_idx=28 slot=4
+gpu 170 wait_acq call=29 reduce_idx=28 slot=4
+gpu 171 guard_copy_in call=29 reduce_idx=28 slot=4
+gpu 172 publish_ready_release call=29 reduce_idx=28 slot=4
+gpu 173 wait_done_gte call=29 reduce_idx=28 slot=4
+gpu 174 guard_copy_out call=29 reduce_idx=28 slot=4
+gpu 175 compute call=30 reduce_idx=29 slot=5
+gpu 176 wait_acq call=30 reduce_idx=29 slot=5
+gpu 177 guard_copy_in call=30 reduce_idx=29 slot=5
+gpu 178 publish_ready_release call=30 reduce_idx=29 slot=5
+gpu 179 wait_done_gte call=30 reduce_idx=29 slot=5
+gpu 180 guard_copy_out call=30 reduce_idx=29 slot=5
+gpu 181 wait_engram_gte call=31 reduce_idx=-1 slot=-1
+gpu 182 compute call=32 reduce_idx=30 slot=6
+gpu 183 wait_acq call=32 reduce_idx=30 slot=6
+gpu 184 guard_copy_in call=32 reduce_idx=30 slot=6
+gpu 185 publish_ready_release call=32 reduce_idx=30 slot=6
+gpu 186 wait_done_gte call=32 reduce_idx=30 slot=6
+gpu 187 guard_copy_out call=32 reduce_idx=30 slot=6
+gpu 188 compute call=33 reduce_idx=31 slot=7
+gpu 189 wait_acq call=33 reduce_idx=31 slot=7
+gpu 190 guard_copy_in call=33 reduce_idx=31 slot=7
+gpu 191 publish_ready_release call=33 reduce_idx=31 slot=7
+gpu 192 wait_done_gte call=33 reduce_idx=31 slot=7
+gpu 193 guard_copy_out call=33 reduce_idx=31 slot=7
+gpu 194 compute call=34 reduce_idx=32 slot=0
+gpu 195 wait_acq call=34 reduce_idx=32 slot=0
+gpu 196 guard_copy_in call=34 reduce_idx=32 slot=0
+gpu 197 publish_ready_release call=34 reduce_idx=32 slot=0
+gpu 198 wait_done_gte call=34 reduce_idx=32 slot=0
+gpu 199 guard_copy_out call=34 reduce_idx=32 slot=0
+gpu 200 compute call=35 reduce_idx=33 slot=1
+gpu 201 wait_acq call=35 reduce_idx=33 slot=1
+gpu 202 guard_copy_in call=35 reduce_idx=33 slot=1
+gpu 203 publish_ready_release call=35 reduce_idx=33 slot=1
+gpu 204 wait_done_gte call=35 reduce_idx=33 slot=1
+gpu 205 guard_copy_out call=35 reduce_idx=33 slot=1
+gpu 206 compute call=36 reduce_idx=34 slot=2
+gpu 207 wait_acq call=36 reduce_idx=34 slot=2
+gpu 208 guard_copy_in call=36 reduce_idx=34 slot=2
+gpu 209 publish_ready_release call=36 reduce_idx=34 slot=2
+gpu 210 wait_done_gte call=36 reduce_idx=34 slot=2
+gpu 211 guard_copy_out call=36 reduce_idx=34 slot=2
+gpu 212 compute call=37 reduce_idx=35 slot=3
+gpu 213 wait_acq call=37 reduce_idx=35 slot=3
+gpu 214 guard_copy_in call=37 reduce_idx=35 slot=3
+gpu 215 publish_ready_release call=37 reduce_idx=35 slot=3
+gpu 216 wait_done_gte call=37 reduce_idx=35 slot=3
+gpu 217 guard_copy_out call=37 reduce_idx=35 slot=3
+gpu 218 compute call=38 reduce_idx=36 slot=4
+gpu 219 wait_acq call=38 reduce_idx=36 slot=4
+gpu 220 guard_copy_in call=38 reduce_idx=36 slot=4
+gpu 221 publish_ready_release call=38 reduce_idx=36 slot=4
+gpu 222 wait_done_gte call=38 reduce_idx=36 slot=4
+gpu 223 guard_copy_out call=38 reduce_idx=36 slot=4
+gpu 224 compute call=39 reduce_idx=37 slot=5
+gpu 225 wait_acq call=39 reduce_idx=37 slot=5
+gpu 226 guard_copy_in call=39 reduce_idx=37 slot=5
+gpu 227 publish_ready_release call=39 reduce_idx=37 slot=5
+gpu 228 wait_done_gte call=39 reduce_idx=37 slot=5
+gpu 229 guard_copy_out call=39 reduce_idx=37 slot=5
+gpu 230 compute call=40 reduce_idx=38 slot=6
+gpu 231 wait_acq call=40 reduce_idx=38 slot=6
+gpu 232 guard_copy_in call=40 reduce_idx=38 slot=6
+gpu 233 publish_ready_release call=40 reduce_idx=38 slot=6
+gpu 234 wait_done_gte call=40 reduce_idx=38 slot=6
+gpu 235 guard_copy_out call=40 reduce_idx=38 slot=6
+gpu 236 compute call=41 reduce_idx=39 slot=7
+gpu 237 wait_acq call=41 reduce_idx=39 slot=7
+gpu 238 guard_copy_in call=41 reduce_idx=39 slot=7
+gpu 239 publish_ready_release call=41 reduce_idx=39 slot=7
+gpu 240 wait_done_gte call=41 reduce_idx=39 slot=7
+gpu 241 guard_copy_out call=41 reduce_idx=39 slot=7
+gpu 242 compute call=42 reduce_idx=40 slot=0
+gpu 243 wait_acq call=42 reduce_idx=40 slot=0
+gpu 244 guard_copy_in call=42 reduce_idx=40 slot=0
+gpu 245 publish_ready_release call=42 reduce_idx=40 slot=0
+gpu 246 wait_done_gte call=42 reduce_idx=40 slot=0
+gpu 247 guard_copy_out call=42 reduce_idx=40 slot=0
+gpu 248 compute call=43 reduce_idx=41 slot=1
+gpu 249 wait_acq call=43 reduce_idx=41 slot=1
+gpu 250 guard_copy_in call=43 reduce_idx=41 slot=1
+gpu 251 publish_ready_release call=43 reduce_idx=41 slot=1
+gpu 252 wait_done_gte call=43 reduce_idx=41 slot=1
+gpu 253 guard_copy_out call=43 reduce_idx=41 slot=1
+gpu 254 compute call=44 reduce_idx=42 slot=2
+gpu 255 wait_acq call=44 reduce_idx=42 slot=2
+gpu 256 guard_copy_in call=44 reduce_idx=42 slot=2
+gpu 257 publish_ready_release call=44 reduce_idx=42 slot=2
+gpu 258 wait_done_gte call=44 reduce_idx=42 slot=2
+gpu 259 guard_copy_out call=44 reduce_idx=42 slot=2
+gpu 260 compute call=45 reduce_idx=43 slot=3
+gpu 261 wait_acq call=45 reduce_idx=43 slot=3
+gpu 262 guard_copy_in call=45 reduce_idx=43 slot=3
+gpu 263 publish_ready_release call=45 reduce_idx=43 slot=3
+gpu 264 wait_done_gte call=45 reduce_idx=43 slot=3
+gpu 265 guard_copy_out call=45 reduce_idx=43 slot=3
+gpu 266 compute call=46 reduce_idx=44 slot=4
+gpu 267 wait_acq call=46 reduce_idx=44 slot=4
+gpu 268 guard_copy_in call=46 reduce_idx=44 slot=4
+gpu 269 publish_ready_release call=46 reduce_idx=44 slot=4
+gpu 270 wait_done_gte call=46 reduce_idx=44 slot=4
+gpu 271 guard_copy_out call=46 reduce_idx=44 slot=4
+gpu 272 compute call=47 reduce_idx=45 slot=5
+gpu 273 wait_acq call=47 reduce_idx=45 slot=5
+gpu 274 guard_copy_in call=47 reduce_idx=45 slot=5
+gpu 275 publish_ready_release call=47 reduce_idx=45 slot=5
+gpu 276 wait_done_gte call=47 reduce_idx=45 slot=5
+gpu 277 guard_copy_out call=47 reduce_idx=45 slot=5
+gpu 278 compute call=48 reduce_idx=46 slot=6
+gpu 279 wait_acq call=48 reduce_idx=46 slot=6
+gpu 280 guard_copy_in call=48 reduce_idx=46 slot=6
+gpu 281 publish_ready_release call=48 reduce_idx=46 slot=6
+gpu 282 wait_done_gte call=48 reduce_idx=46 slot=6
+gpu 283 guard_copy_out call=48 reduce_idx=46 slot=6
+gpu 284 compute call=49 reduce_idx=47 slot=7
+gpu 285 wait_acq call=49 reduce_idx=47 slot=7
+gpu 286 guard_copy_in call=49 reduce_idx=47 slot=7
+gpu 287 publish_ready_release call=49 reduce_idx=47 slot=7
+gpu 288 wait_done_gte call=49 reduce_idx=47 slot=7
+gpu 289 guard_copy_out call=49 reduce_idx=47 slot=7
+gpu 290 compute call=50 reduce_idx=48 slot=0
+gpu 291 wait_acq call=50 reduce_idx=48 slot=0
+gpu 292 guard_copy_in call=50 reduce_idx=48 slot=0
+gpu 293 publish_ready_release call=50 reduce_idx=48 slot=0
+gpu 294 wait_done_gte call=50 reduce_idx=48 slot=0
+gpu 295 guard_copy_out call=50 reduce_idx=48 slot=0
+gpu 296 compute call=51 reduce_idx=49 slot=1
+gpu 297 wait_acq call=51 reduce_idx=49 slot=1
+gpu 298 guard_copy_in call=51 reduce_idx=49 slot=1
+gpu 299 publish_ready_release call=51 reduce_idx=49 slot=1
+gpu 300 wait_done_gte call=51 reduce_idx=49 slot=1
+gpu 301 guard_copy_out call=51 reduce_idx=49 slot=1
+gpu 302 compute call=52 reduce_idx=50 slot=2
+gpu 303 wait_acq call=52 reduce_idx=50 slot=2
+gpu 304 guard_copy_in call=52 reduce_idx=50 slot=2
+gpu 305 publish_ready_release call=52 reduce_idx=50 slot=2
+gpu 306 wait_done_gte call=52 reduce_idx=50 slot=2
+gpu 307 guard_copy_out call=52 reduce_idx=50 slot=2
+gpu 308 compute call=53 reduce_idx=51 slot=3
+gpu 309 wait_acq call=53 reduce_idx=51 slot=3
+gpu 310 guard_copy_in call=53 reduce_idx=51 slot=3
+gpu 311 publish_ready_release call=53 reduce_idx=51 slot=3
+gpu 312 wait_done_gte call=53 reduce_idx=51 slot=3
+gpu 313 guard_copy_out call=53 reduce_idx=51 slot=3
+gpu 314 compute call=54 reduce_idx=52 slot=4
+gpu 315 wait_acq call=54 reduce_idx=52 slot=4
+gpu 316 guard_copy_in call=54 reduce_idx=52 slot=4
+gpu 317 publish_ready_release call=54 reduce_idx=52 slot=4
+gpu 318 wait_done_gte call=54 reduce_idx=52 slot=4
+gpu 319 guard_copy_out call=54 reduce_idx=52 slot=4
+gpu 320 compute call=55 reduce_idx=53 slot=5
+gpu 321 wait_acq call=55 reduce_idx=53 slot=5
+gpu 322 guard_copy_in call=55 reduce_idx=53 slot=5
+gpu 323 publish_ready_release call=55 reduce_idx=53 slot=5
+gpu 324 wait_done_gte call=55 reduce_idx=53 slot=5
+gpu 325 guard_copy_out call=55 reduce_idx=53 slot=5
+gpu 326 compute call=56 reduce_idx=54 slot=6
+gpu 327 wait_acq call=56 reduce_idx=54 slot=6
+gpu 328 guard_copy_in call=56 reduce_idx=54 slot=6
+gpu 329 publish_ready_release call=56 reduce_idx=54 slot=6
+gpu 330 wait_done_gte call=56 reduce_idx=54 slot=6
+gpu 331 guard_copy_out call=56 reduce_idx=54 slot=6
+gpu 332 compute call=57 reduce_idx=55 slot=7
+gpu 333 wait_acq call=57 reduce_idx=55 slot=7
+gpu 334 guard_copy_in call=57 reduce_idx=55 slot=7
+gpu 335 publish_ready_release call=57 reduce_idx=55 slot=7
+gpu 336 wait_done_gte call=57 reduce_idx=55 slot=7
+gpu 337 guard_copy_out call=57 reduce_idx=55 slot=7
+gpu 338 compute call=58 reduce_idx=56 slot=0
+gpu 339 wait_acq call=58 reduce_idx=56 slot=0
+gpu 340 guard_copy_in call=58 reduce_idx=56 slot=0
+gpu 341 publish_ready_release call=58 reduce_idx=56 slot=0
+gpu 342 wait_done_gte call=58 reduce_idx=56 slot=0
+gpu 343 guard_copy_out call=58 reduce_idx=56 slot=0
+gpu 344 compute call=59 reduce_idx=57 slot=1
+gpu 345 wait_acq call=59 reduce_idx=57 slot=1
+gpu 346 guard_copy_in call=59 reduce_idx=57 slot=1
+gpu 347 publish_ready_release call=59 reduce_idx=57 slot=1
+gpu 348 wait_done_gte call=59 reduce_idx=57 slot=1
+gpu 349 guard_copy_out call=59 reduce_idx=57 slot=1
+gpu 350 compute call=60 reduce_idx=58 slot=2
+gpu 351 wait_acq call=60 reduce_idx=58 slot=2
+gpu 352 guard_copy_in call=60 reduce_idx=58 slot=2
+gpu 353 publish_ready_release call=60 reduce_idx=58 slot=2
+gpu 354 wait_done_gte call=60 reduce_idx=58 slot=2
+gpu 355 guard_copy_out call=60 reduce_idx=58 slot=2
+gpu 356 compute call=61 reduce_idx=59 slot=3
+gpu 357 wait_acq call=61 reduce_idx=59 slot=3
+gpu 358 guard_copy_in call=61 reduce_idx=59 slot=3
+gpu 359 publish_ready_release call=61 reduce_idx=59 slot=3
+gpu 360 wait_done_gte call=61 reduce_idx=59 slot=3
+gpu 361 guard_copy_out call=61 reduce_idx=59 slot=3
+gpu 362 compute call=62 reduce_idx=60 slot=4
+gpu 363 wait_acq call=62 reduce_idx=60 slot=4
+gpu 364 guard_copy_in call=62 reduce_idx=60 slot=4
+gpu 365 publish_ready_release call=62 reduce_idx=60 slot=4
+gpu 366 wait_done_gte call=62 reduce_idx=60 slot=4
+gpu 367 guard_copy_out call=62 reduce_idx=60 slot=4
+gpu 368 compute call=63 reduce_idx=61 slot=5
+gpu 369 wait_acq call=63 reduce_idx=61 slot=5
+gpu 370 guard_copy_in call=63 reduce_idx=61 slot=5
+gpu 371 publish_ready_release call=63 reduce_idx=61 slot=5
+gpu 372 wait_done_gte call=63 reduce_idx=61 slot=5
+gpu 373 guard_copy_out call=63 reduce_idx=61 slot=5
+gpu 374 compute call=64 reduce_idx=62 slot=6
+gpu 375 wait_acq call=64 reduce_idx=62 slot=6
+gpu 376 guard_copy_in call=64 reduce_idx=62 slot=6
+gpu 377 publish_ready_release call=64 reduce_idx=62 slot=6
+gpu 378 wait_done_gte call=64 reduce_idx=62 slot=6
+gpu 379 guard_copy_out call=64 reduce_idx=62 slot=6
+gpu 380 compute call=65 reduce_idx=63 slot=7
+gpu 381 wait_acq call=65 reduce_idx=63 slot=7
+gpu 382 guard_copy_in call=65 reduce_idx=63 slot=7
+gpu 383 publish_ready_release call=65 reduce_idx=63 slot=7
+gpu 384 wait_done_gte call=65 reduce_idx=63 slot=7
+gpu 385 guard_copy_out call=65 reduce_idx=63 slot=7
+gpu 386 compute call=66 reduce_idx=64 slot=0
+gpu 387 wait_acq call=66 reduce_idx=64 slot=0
+gpu 388 guard_copy_in call=66 reduce_idx=64 slot=0
+gpu 389 publish_ready_release call=66 reduce_idx=64 slot=0
+gpu 390 wait_done_gte call=66 reduce_idx=64 slot=0
+gpu 391 guard_copy_out call=66 reduce_idx=64 slot=0
+gpu 392 compute call=67 reduce_idx=65 slot=1
+gpu 393 wait_acq call=67 reduce_idx=65 slot=1
+gpu 394 guard_copy_in call=67 reduce_idx=65 slot=1
+gpu 395 publish_ready_release call=67 reduce_idx=65 slot=1
+gpu 396 wait_done_gte call=67 reduce_idx=65 slot=1
+gpu 397 guard_copy_out call=67 reduce_idx=65 slot=1
+gpu 398 compute call=68 reduce_idx=66 slot=2
+gpu 399 wait_acq call=68 reduce_idx=66 slot=2
+gpu 400 guard_copy_in call=68 reduce_idx=66 slot=2
+gpu 401 publish_ready_release call=68 reduce_idx=66 slot=2
+gpu 402 wait_done_gte call=68 reduce_idx=66 slot=2
+gpu 403 guard_copy_out call=68 reduce_idx=66 slot=2
+gpu 404 compute call=69 reduce_idx=67 slot=3
+gpu 405 wait_acq call=69 reduce_idx=67 slot=3
+gpu 406 guard_copy_in call=69 reduce_idx=67 slot=3
+gpu 407 publish_ready_release call=69 reduce_idx=67 slot=3
+gpu 408 wait_done_gte call=69 reduce_idx=67 slot=3
+gpu 409 guard_copy_out call=69 reduce_idx=67 slot=3
+gpu 410 compute call=70 reduce_idx=68 slot=4
+gpu 411 wait_acq call=70 reduce_idx=68 slot=4
+gpu 412 guard_copy_in call=70 reduce_idx=68 slot=4
+gpu 413 publish_ready_release call=70 reduce_idx=68 slot=4
+gpu 414 wait_done_gte call=70 reduce_idx=68 slot=4
+gpu 415 guard_copy_out call=70 reduce_idx=68 slot=4
+gpu 416 compute call=71 reduce_idx=69 slot=5
+gpu 417 wait_acq call=71 reduce_idx=69 slot=5
+gpu 418 guard_copy_in call=71 reduce_idx=69 slot=5
+gpu 419 publish_ready_release call=71 reduce_idx=69 slot=5
+gpu 420 wait_done_gte call=71 reduce_idx=69 slot=5
+gpu 421 guard_copy_out call=71 reduce_idx=69 slot=5
+gpu 422 compute call=72 reduce_idx=70 slot=6
+gpu 423 wait_acq call=72 reduce_idx=70 slot=6
+gpu 424 guard_copy_in call=72 reduce_idx=70 slot=6
+gpu 425 publish_ready_release call=72 reduce_idx=70 slot=6
+gpu 426 wait_done_gte call=72 reduce_idx=70 slot=6
+gpu 427 guard_copy_out call=72 reduce_idx=70 slot=6
+gpu 428 compute call=73 reduce_idx=71 slot=7
+gpu 429 wait_acq call=73 reduce_idx=71 slot=7
+gpu 430 guard_copy_in call=73 reduce_idx=71 slot=7
+gpu 431 publish_ready_release call=73 reduce_idx=71 slot=7
+gpu 432 wait_done_gte call=73 reduce_idx=71 slot=7
+gpu 433 guard_copy_out call=73 reduce_idx=71 slot=7
+gpu 434 compute call=74 reduce_idx=72 slot=0
+gpu 435 wait_acq call=74 reduce_idx=72 slot=0
+gpu 436 guard_copy_in call=74 reduce_idx=72 slot=0
+gpu 437 publish_ready_release call=74 reduce_idx=72 slot=0
+gpu 438 wait_done_gte call=74 reduce_idx=72 slot=0
+gpu 439 guard_copy_out call=74 reduce_idx=72 slot=0
+gpu 440 compute call=75 reduce_idx=73 slot=1
+gpu 441 wait_acq call=75 reduce_idx=73 slot=1
+gpu 442 guard_copy_in call=75 reduce_idx=73 slot=1
+gpu 443 publish_ready_release call=75 reduce_idx=73 slot=1
+gpu 444 wait_done_gte call=75 reduce_idx=73 slot=1
+gpu 445 guard_copy_out call=75 reduce_idx=73 slot=1
+gpu 446 compute call=76 reduce_idx=74 slot=2
+gpu 447 wait_acq call=76 reduce_idx=74 slot=2
+gpu 448 guard_copy_in call=76 reduce_idx=74 slot=2
+gpu 449 publish_ready_release call=76 reduce_idx=74 slot=2
+gpu 450 wait_done_gte call=76 reduce_idx=74 slot=2
+gpu 451 guard_copy_out call=76 reduce_idx=74 slot=2
+gpu 452 compute call=77 reduce_idx=75 slot=3
+gpu 453 wait_acq call=77 reduce_idx=75 slot=3
+gpu 454 guard_copy_in call=77 reduce_idx=75 slot=3
+gpu 455 publish_ready_release call=77 reduce_idx=75 slot=3
+gpu 456 wait_done_gte call=77 reduce_idx=75 slot=3
+gpu 457 guard_copy_out call=77 reduce_idx=75 slot=3
+gpu 458 compute call=78 reduce_idx=76 slot=4
+gpu 459 wait_acq call=78 reduce_idx=76 slot=4
+gpu 460 guard_copy_in call=78 reduce_idx=76 slot=4
+gpu 461 publish_ready_release call=78 reduce_idx=76 slot=4
+gpu 462 wait_done_gte call=78 reduce_idx=76 slot=4
+gpu 463 guard_copy_out call=78 reduce_idx=76 slot=4
+gpu 464 compute call=79 reduce_idx=77 slot=5
+gpu 465 wait_acq call=79 reduce_idx=77 slot=5
+gpu 466 guard_copy_in call=79 reduce_idx=77 slot=5
+gpu 467 publish_ready_release call=79 reduce_idx=77 slot=5
+gpu 468 wait_done_gte call=79 reduce_idx=77 slot=5
+gpu 469 guard_copy_out call=79 reduce_idx=77 slot=5
+gpu 470 compute call=80 reduce_idx=78 slot=6
+gpu 471 wait_acq call=80 reduce_idx=78 slot=6
+gpu 472 guard_copy_in call=80 reduce_idx=78 slot=6
+gpu 473 publish_ready_release call=80 reduce_idx=78 slot=6
+gpu 474 wait_done_gte call=80 reduce_idx=78 slot=6
+gpu 475 guard_copy_out call=80 reduce_idx=78 slot=6
+gpu 476 compute call=81 reduce_idx=79 slot=7
+gpu 477 wait_acq call=81 reduce_idx=79 slot=7
+gpu 478 guard_copy_in call=81 reduce_idx=79 slot=7
+gpu 479 publish_ready_release call=81 reduce_idx=79 slot=7
+gpu 480 wait_done_gte call=81 reduce_idx=79 slot=7
+gpu 481 guard_copy_out call=81 reduce_idx=79 slot=7
+gpu 482 compute call=82 reduce_idx=80 slot=0
+gpu 483 wait_acq call=82 reduce_idx=80 slot=0
+gpu 484 guard_copy_in call=82 reduce_idx=80 slot=0
+gpu 485 publish_ready_release call=82 reduce_idx=80 slot=0
+gpu 486 wait_done_gte call=82 reduce_idx=80 slot=0
+gpu 487 guard_copy_out call=82 reduce_idx=80 slot=0
+gpu 488 compute call=83 reduce_idx=81 slot=1
+gpu 489 wait_acq call=83 reduce_idx=81 slot=1
+gpu 490 guard_copy_in call=83 reduce_idx=81 slot=1
+gpu 491 publish_ready_release call=83 reduce_idx=81 slot=1
+gpu 492 wait_done_gte call=83 reduce_idx=81 slot=1
+gpu 493 guard_copy_out call=83 reduce_idx=81 slot=1
+gpu 494 compute call=84 reduce_idx=82 slot=2
+gpu 495 wait_acq call=84 reduce_idx=82 slot=2
+gpu 496 guard_copy_in call=84 reduce_idx=82 slot=2
+gpu 497 publish_ready_release call=84 reduce_idx=82 slot=2
+gpu 498 wait_done_gte call=84 reduce_idx=82 slot=2
+gpu 499 guard_copy_out call=84 reduce_idx=82 slot=2
+edges_count=1232
+edge stream_order 0 -> 1
+edge stream_order 1 -> 2
+edge stream_order 2 -> 3
+edge stream_order 3 -> 4
+edge stream_order 4 -> 5
+edge transport_order 100000 -> 100001
+edge transport_order 100001 -> 100002
+edge transport_order 100002 -> 100003
+edge transport_order 100003 -> 100004
+edge gpu_to_transport 3 -> 100002
+edge transport_to_gpu 100001 -> 1
+edge transport_to_gpu 100004 -> 4
+edge stream_order 5 -> 6
+edge stream_order 6 -> 7
+edge stream_order 7 -> 8
+edge stream_order 8 -> 9
+edge stream_order 9 -> 10
+edge stream_order 10 -> 11
+edge transport_order 100005 -> 100006
+edge transport_order 100006 -> 100007
+edge transport_order 100007 -> 100008
+edge transport_order 100008 -> 100009
+edge gpu_to_transport 9 -> 100007
+edge transport_to_gpu 100006 -> 7
+edge transport_to_gpu 100009 -> 10
+edge stream_order 11 -> 12
+edge stream_order 12 -> 13
+edge stream_order 13 -> 14
+edge stream_order 14 -> 15
+edge stream_order 15 -> 16
+edge stream_order 16 -> 17
+edge transport_order 100010 -> 100011
+edge transport_order 100011 -> 100012
+edge transport_order 100012 -> 100013
+edge transport_order 100013 -> 100014
+edge gpu_to_transport 15 -> 100012
+edge transport_to_gpu 100011 -> 13
+edge transport_to_gpu 100014 -> 16
+edge stream_order 17 -> 18
+edge transport_to_gpu 100015 -> 18
+edge stream_order 18 -> 19
+edge stream_order 19 -> 20
+edge stream_order 20 -> 21
+edge stream_order 21 -> 22
+edge stream_order 22 -> 23
+edge stream_order 23 -> 24
+edge transport_order 100016 -> 100017
+edge transport_order 100017 -> 100018
+edge transport_order 100018 -> 100019
+edge transport_order 100019 -> 100020
+edge gpu_to_transport 22 -> 100018
+edge transport_to_gpu 100017 -> 20
+edge transport_to_gpu 100020 -> 23
+edge stream_order 24 -> 25
+edge stream_order 25 -> 26
+edge stream_order 26 -> 27
+edge stream_order 27 -> 28
+edge stream_order 28 -> 29
+edge stream_order 29 -> 30
+edge transport_order 100021 -> 100022
+edge transport_order 100022 -> 100023
+edge transport_order 100023 -> 100024
+edge transport_order 100024 -> 100025
+edge gpu_to_transport 28 -> 100023
+edge transport_to_gpu 100022 -> 26
+edge transport_to_gpu 100025 -> 29
+edge stream_order 30 -> 31
+edge stream_order 31 -> 32
+edge stream_order 32 -> 33
+edge stream_order 33 -> 34
+edge stream_order 34 -> 35
+edge stream_order 35 -> 36
+edge transport_order 100026 -> 100027
+edge transport_order 100027 -> 100028
+edge transport_order 100028 -> 100029
+edge transport_order 100029 -> 100030
+edge gpu_to_transport 34 -> 100028
+edge transport_to_gpu 100027 -> 32
+edge transport_to_gpu 100030 -> 35
+edge stream_order 36 -> 37
+edge stream_order 37 -> 38
+edge stream_order 38 -> 39
+edge stream_order 39 -> 40
+edge stream_order 40 -> 41
+edge stream_order 41 -> 42
+edge transport_order 100031 -> 100032
+edge transport_order 100032 -> 100033
+edge transport_order 100033 -> 100034
+edge transport_order 100034 -> 100035
+edge gpu_to_transport 40 -> 100033
+edge transport_to_gpu 100032 -> 38
+edge transport_to_gpu 100035 -> 41
+edge stream_order 42 -> 43
+edge stream_order 43 -> 44
+edge stream_order 44 -> 45
+edge stream_order 45 -> 46
+edge stream_order 46 -> 47
+edge stream_order 47 -> 48
+edge transport_order 100036 -> 100037
+edge transport_order 100037 -> 100038
+edge transport_order 100038 -> 100039
+edge transport_order 100039 -> 100040
+edge gpu_to_transport 46 -> 100038
+edge transport_to_gpu 100037 -> 44
+edge transport_to_gpu 100040 -> 47
+edge stream_order 48 -> 49
+edge stream_order 49 -> 50
+edge stream_order 50 -> 51
+edge stream_order 51 -> 52
+edge stream_order 52 -> 53
+edge stream_order 53 -> 54
+edge transport_order 100041 -> 100042
+edge transport_order 100042 -> 100043
+edge transport_order 100043 -> 100044
+edge transport_order 100044 -> 100045
+edge gpu_to_transport 52 -> 100043
+edge transport_to_gpu 100042 -> 50
+edge transport_to_gpu 100045 -> 53
+edge retire_consumed 5 -> 100041
+edge retire_done 100004 -> 100041
+edge stream_order 54 -> 55
+edge stream_order 55 -> 56
+edge stream_order 56 -> 57
+edge stream_order 57 -> 58
+edge stream_order 58 -> 59
+edge stream_order 59 -> 60
+edge transport_order 100046 -> 100047
+edge transport_order 100047 -> 100048
+edge transport_order 100048 -> 100049
+edge transport_order 100049 -> 100050
+edge gpu_to_transport 58 -> 100048
+edge transport_to_gpu 100047 -> 56
+edge transport_to_gpu 100050 -> 59
+edge retire_consumed 11 -> 100046
+edge retire_done 100009 -> 100046
+edge stream_order 60 -> 61
+edge stream_order 61 -> 62
+edge stream_order 62 -> 63
+edge stream_order 63 -> 64
+edge stream_order 64 -> 65
+edge stream_order 65 -> 66
+edge transport_order 100051 -> 100052
+edge transport_order 100052 -> 100053
+edge transport_order 100053 -> 100054
+edge transport_order 100054 -> 100055
+edge gpu_to_transport 64 -> 100053
+edge transport_to_gpu 100052 -> 62
+edge transport_to_gpu 100055 -> 65
+edge retire_consumed 17 -> 100051
+edge retire_done 100014 -> 100051
+edge stream_order 66 -> 67
+edge stream_order 67 -> 68
+edge stream_order 68 -> 69
+edge stream_order 69 -> 70
+edge stream_order 70 -> 71
+edge stream_order 71 -> 72
+edge transport_order 100056 -> 100057
+edge transport_order 100057 -> 100058
+edge transport_order 100058 -> 100059
+edge transport_order 100059 -> 100060
+edge gpu_to_transport 70 -> 100058
+edge transport_to_gpu 100057 -> 68
+edge transport_to_gpu 100060 -> 71
+edge retire_consumed 24 -> 100056
+edge retire_done 100020 -> 100056
+edge stream_order 72 -> 73
+edge stream_order 73 -> 74
+edge stream_order 74 -> 75
+edge stream_order 75 -> 76
+edge stream_order 76 -> 77
+edge stream_order 77 -> 78
+edge transport_order 100061 -> 100062
+edge transport_order 100062 -> 100063
+edge transport_order 100063 -> 100064
+edge transport_order 100064 -> 100065
+edge gpu_to_transport 76 -> 100063
+edge transport_to_gpu 100062 -> 74
+edge transport_to_gpu 100065 -> 77
+edge retire_consumed 30 -> 100061
+edge retire_done 100025 -> 100061
+edge stream_order 78 -> 79
+edge stream_order 79 -> 80
+edge stream_order 80 -> 81
+edge stream_order 81 -> 82
+edge stream_order 82 -> 83
+edge stream_order 83 -> 84
+edge transport_order 100066 -> 100067
+edge transport_order 100067 -> 100068
+edge transport_order 100068 -> 100069
+edge transport_order 100069 -> 100070
+edge gpu_to_transport 82 -> 100068
+edge transport_to_gpu 100067 -> 80
+edge transport_to_gpu 100070 -> 83
+edge retire_consumed 36 -> 100066
+edge retire_done 100030 -> 100066
+edge stream_order 84 -> 85
+edge stream_order 85 -> 86
+edge stream_order 86 -> 87
+edge stream_order 87 -> 88
+edge stream_order 88 -> 89
+edge stream_order 89 -> 90
+edge transport_order 100071 -> 100072
+edge transport_order 100072 -> 100073
+edge transport_order 100073 -> 100074
+edge transport_order 100074 -> 100075
+edge gpu_to_transport 88 -> 100073
+edge transport_to_gpu 100072 -> 86
+edge transport_to_gpu 100075 -> 89
+edge retire_consumed 42 -> 100071
+edge retire_done 100035 -> 100071
+edge stream_order 90 -> 91
+edge stream_order 91 -> 92
+edge stream_order 92 -> 93
+edge stream_order 93 -> 94
+edge stream_order 94 -> 95
+edge stream_order 95 -> 96
+edge transport_order 100076 -> 100077
+edge transport_order 100077 -> 100078
+edge transport_order 100078 -> 100079
+edge transport_order 100079 -> 100080
+edge gpu_to_transport 94 -> 100078
+edge transport_to_gpu 100077 -> 92
+edge transport_to_gpu 100080 -> 95
+edge retire_consumed 48 -> 100076
+edge retire_done 100040 -> 100076
+edge stream_order 96 -> 97
+edge stream_order 97 -> 98
+edge stream_order 98 -> 99
+edge stream_order 99 -> 100
+edge stream_order 100 -> 101
+edge stream_order 101 -> 102
+edge transport_order 100081 -> 100082
+edge transport_order 100082 -> 100083
+edge transport_order 100083 -> 100084
+edge transport_order 100084 -> 100085
+edge gpu_to_transport 100 -> 100083
+edge transport_to_gpu 100082 -> 98
+edge transport_to_gpu 100085 -> 101
+edge retire_consumed 54 -> 100081
+edge retire_done 100045 -> 100081
+edge stream_order 102 -> 103
+edge stream_order 103 -> 104
+edge stream_order 104 -> 105
+edge stream_order 105 -> 106
+edge stream_order 106 -> 107
+edge stream_order 107 -> 108
+edge transport_order 100086 -> 100087
+edge transport_order 100087 -> 100088
+edge transport_order 100088 -> 100089
+edge transport_order 100089 -> 100090
+edge gpu_to_transport 106 -> 100088
+edge transport_to_gpu 100087 -> 104
+edge transport_to_gpu 100090 -> 107
+edge retire_consumed 60 -> 100086
+edge retire_done 100050 -> 100086
+edge stream_order 108 -> 109
+edge stream_order 109 -> 110
+edge stream_order 110 -> 111
+edge stream_order 111 -> 112
+edge stream_order 112 -> 113
+edge stream_order 113 -> 114
+edge transport_order 100091 -> 100092
+edge transport_order 100092 -> 100093
+edge transport_order 100093 -> 100094
+edge transport_order 100094 -> 100095
+edge gpu_to_transport 112 -> 100093
+edge transport_to_gpu 100092 -> 110
+edge transport_to_gpu 100095 -> 113
+edge retire_consumed 66 -> 100091
+edge retire_done 100055 -> 100091
+edge stream_order 114 -> 115
+edge stream_order 115 -> 116
+edge stream_order 116 -> 117
+edge stream_order 117 -> 118
+edge stream_order 118 -> 119
+edge stream_order 119 -> 120
+edge transport_order 100096 -> 100097
+edge transport_order 100097 -> 100098
+edge transport_order 100098 -> 100099
+edge transport_order 100099 -> 100100
+edge gpu_to_transport 118 -> 100098
+edge transport_to_gpu 100097 -> 116
+edge transport_to_gpu 100100 -> 119
+edge retire_consumed 72 -> 100096
+edge retire_done 100060 -> 100096
+edge stream_order 120 -> 121
+edge stream_order 121 -> 122
+edge stream_order 122 -> 123
+edge stream_order 123 -> 124
+edge stream_order 124 -> 125
+edge stream_order 125 -> 126
+edge transport_order 100101 -> 100102
+edge transport_order 100102 -> 100103
+edge transport_order 100103 -> 100104
+edge transport_order 100104 -> 100105
+edge gpu_to_transport 124 -> 100103
+edge transport_to_gpu 100102 -> 122
+edge transport_to_gpu 100105 -> 125
+edge retire_consumed 78 -> 100101
+edge retire_done 100065 -> 100101
+edge stream_order 126 -> 127
+edge stream_order 127 -> 128
+edge stream_order 128 -> 129
+edge stream_order 129 -> 130
+edge stream_order 130 -> 131
+edge stream_order 131 -> 132
+edge transport_order 100106 -> 100107
+edge transport_order 100107 -> 100108
+edge transport_order 100108 -> 100109
+edge transport_order 100109 -> 100110
+edge gpu_to_transport 130 -> 100108
+edge transport_to_gpu 100107 -> 128
+edge transport_to_gpu 100110 -> 131
+edge retire_consumed 84 -> 100106
+edge retire_done 100070 -> 100106
+edge stream_order 132 -> 133
+edge stream_order 133 -> 134
+edge stream_order 134 -> 135
+edge stream_order 135 -> 136
+edge stream_order 136 -> 137
+edge stream_order 137 -> 138
+edge transport_order 100111 -> 100112
+edge transport_order 100112 -> 100113
+edge transport_order 100113 -> 100114
+edge transport_order 100114 -> 100115
+edge gpu_to_transport 136 -> 100113
+edge transport_to_gpu 100112 -> 134
+edge transport_to_gpu 100115 -> 137
+edge retire_consumed 90 -> 100111
+edge retire_done 100075 -> 100111
+edge stream_order 138 -> 139
+edge stream_order 139 -> 140
+edge stream_order 140 -> 141
+edge stream_order 141 -> 142
+edge stream_order 142 -> 143
+edge stream_order 143 -> 144
+edge transport_order 100116 -> 100117
+edge transport_order 100117 -> 100118
+edge transport_order 100118 -> 100119
+edge transport_order 100119 -> 100120
+edge gpu_to_transport 142 -> 100118
+edge transport_to_gpu 100117 -> 140
+edge transport_to_gpu 100120 -> 143
+edge retire_consumed 96 -> 100116
+edge retire_done 100080 -> 100116
+edge stream_order 144 -> 145
+edge stream_order 145 -> 146
+edge stream_order 146 -> 147
+edge stream_order 147 -> 148
+edge stream_order 148 -> 149
+edge stream_order 149 -> 150
+edge transport_order 100121 -> 100122
+edge transport_order 100122 -> 100123
+edge transport_order 100123 -> 100124
+edge transport_order 100124 -> 100125
+edge gpu_to_transport 148 -> 100123
+edge transport_to_gpu 100122 -> 146
+edge transport_to_gpu 100125 -> 149
+edge retire_consumed 102 -> 100121
+edge retire_done 100085 -> 100121
+edge stream_order 150 -> 151
+edge stream_order 151 -> 152
+edge stream_order 152 -> 153
+edge stream_order 153 -> 154
+edge stream_order 154 -> 155
+edge stream_order 155 -> 156
+edge transport_order 100126 -> 100127
+edge transport_order 100127 -> 100128
+edge transport_order 100128 -> 100129
+edge transport_order 100129 -> 100130
+edge gpu_to_transport 154 -> 100128
+edge transport_to_gpu 100127 -> 152
+edge transport_to_gpu 100130 -> 155
+edge retire_consumed 108 -> 100126
+edge retire_done 100090 -> 100126
+edge stream_order 156 -> 157
+edge stream_order 157 -> 158
+edge stream_order 158 -> 159
+edge stream_order 159 -> 160
+edge stream_order 160 -> 161
+edge stream_order 161 -> 162
+edge transport_order 100131 -> 100132
+edge transport_order 100132 -> 100133
+edge transport_order 100133 -> 100134
+edge transport_order 100134 -> 100135
+edge gpu_to_transport 160 -> 100133
+edge transport_to_gpu 100132 -> 158
+edge transport_to_gpu 100135 -> 161
+edge retire_consumed 114 -> 100131
+edge retire_done 100095 -> 100131
+edge stream_order 162 -> 163
+edge stream_order 163 -> 164
+edge stream_order 164 -> 165
+edge stream_order 165 -> 166
+edge stream_order 166 -> 167
+edge stream_order 167 -> 168
+edge transport_order 100136 -> 100137
+edge transport_order 100137 -> 100138
+edge transport_order 100138 -> 100139
+edge transport_order 100139 -> 100140
+edge gpu_to_transport 166 -> 100138
+edge transport_to_gpu 100137 -> 164
+edge transport_to_gpu 100140 -> 167
+edge retire_consumed 120 -> 100136
+edge retire_done 100100 -> 100136
+edge stream_order 168 -> 169
+edge stream_order 169 -> 170
+edge stream_order 170 -> 171
+edge stream_order 171 -> 172
+edge stream_order 172 -> 173
+edge stream_order 173 -> 174
+edge transport_order 100141 -> 100142
+edge transport_order 100142 -> 100143
+edge transport_order 100143 -> 100144
+edge transport_order 100144 -> 100145
+edge gpu_to_transport 172 -> 100143
+edge transport_to_gpu 100142 -> 170
+edge transport_to_gpu 100145 -> 173
+edge retire_consumed 126 -> 100141
+edge retire_done 100105 -> 100141
+edge stream_order 174 -> 175
+edge stream_order 175 -> 176
+edge stream_order 176 -> 177
+edge stream_order 177 -> 178
+edge stream_order 178 -> 179
+edge stream_order 179 -> 180
+edge transport_order 100146 -> 100147
+edge transport_order 100147 -> 100148
+edge transport_order 100148 -> 100149
+edge transport_order 100149 -> 100150
+edge gpu_to_transport 178 -> 100148
+edge transport_to_gpu 100147 -> 176
+edge transport_to_gpu 100150 -> 179
+edge retire_consumed 132 -> 100146
+edge retire_done 100110 -> 100146
+edge stream_order 180 -> 181
+edge transport_to_gpu 100151 -> 181
+edge stream_order 181 -> 182
+edge stream_order 182 -> 183
+edge stream_order 183 -> 184
+edge stream_order 184 -> 185
+edge stream_order 185 -> 186
+edge stream_order 186 -> 187
+edge transport_order 100152 -> 100153
+edge transport_order 100153 -> 100154
+edge transport_order 100154 -> 100155
+edge transport_order 100155 -> 100156
+edge gpu_to_transport 185 -> 100154
+edge transport_to_gpu 100153 -> 183
+edge transport_to_gpu 100156 -> 186
+edge retire_consumed 138 -> 100152
+edge retire_done 100115 -> 100152
+edge stream_order 187 -> 188
+edge stream_order 188 -> 189
+edge stream_order 189 -> 190
+edge stream_order 190 -> 191
+edge stream_order 191 -> 192
+edge stream_order 192 -> 193
+edge transport_order 100157 -> 100158
+edge transport_order 100158 -> 100159
+edge transport_order 100159 -> 100160
+edge transport_order 100160 -> 100161
+edge gpu_to_transport 191 -> 100159
+edge transport_to_gpu 100158 -> 189
+edge transport_to_gpu 100161 -> 192
+edge retire_consumed 144 -> 100157
+edge retire_done 100120 -> 100157
+edge stream_order 193 -> 194
+edge stream_order 194 -> 195
+edge stream_order 195 -> 196
+edge stream_order 196 -> 197
+edge stream_order 197 -> 198
+edge stream_order 198 -> 199
+edge transport_order 100162 -> 100163
+edge transport_order 100163 -> 100164
+edge transport_order 100164 -> 100165
+edge transport_order 100165 -> 100166
+edge gpu_to_transport 197 -> 100164
+edge transport_to_gpu 100163 -> 195
+edge transport_to_gpu 100166 -> 198
+edge retire_consumed 150 -> 100162
+edge retire_done 100125 -> 100162
+edge stream_order 199 -> 200
+edge stream_order 200 -> 201
+edge stream_order 201 -> 202
+edge stream_order 202 -> 203
+edge stream_order 203 -> 204
+edge stream_order 204 -> 205
+edge transport_order 100167 -> 100168
+edge transport_order 100168 -> 100169
+edge transport_order 100169 -> 100170
+edge transport_order 100170 -> 100171
+edge gpu_to_transport 203 -> 100169
+edge transport_to_gpu 100168 -> 201
+edge transport_to_gpu 100171 -> 204
+edge retire_consumed 156 -> 100167
+edge retire_done 100130 -> 100167
+edge stream_order 205 -> 206
+edge stream_order 206 -> 207
+edge stream_order 207 -> 208
+edge stream_order 208 -> 209
+edge stream_order 209 -> 210
+edge stream_order 210 -> 211
+edge transport_order 100172 -> 100173
+edge transport_order 100173 -> 100174
+edge transport_order 100174 -> 100175
+edge transport_order 100175 -> 100176
+edge gpu_to_transport 209 -> 100174
+edge transport_to_gpu 100173 -> 207
+edge transport_to_gpu 100176 -> 210
+edge retire_consumed 162 -> 100172
+edge retire_done 100135 -> 100172
+edge stream_order 211 -> 212
+edge stream_order 212 -> 213
+edge stream_order 213 -> 214
+edge stream_order 214 -> 215
+edge stream_order 215 -> 216
+edge stream_order 216 -> 217
+edge transport_order 100177 -> 100178
+edge transport_order 100178 -> 100179
+edge transport_order 100179 -> 100180
+edge transport_order 100180 -> 100181
+edge gpu_to_transport 215 -> 100179
+edge transport_to_gpu 100178 -> 213
+edge transport_to_gpu 100181 -> 216
+edge retire_consumed 168 -> 100177
+edge retire_done 100140 -> 100177
+edge stream_order 217 -> 218
+edge stream_order 218 -> 219
+edge stream_order 219 -> 220
+edge stream_order 220 -> 221
+edge stream_order 221 -> 222
+edge stream_order 222 -> 223
+edge transport_order 100182 -> 100183
+edge transport_order 100183 -> 100184
+edge transport_order 100184 -> 100185
+edge transport_order 100185 -> 100186
+edge gpu_to_transport 221 -> 100184
+edge transport_to_gpu 100183 -> 219
+edge transport_to_gpu 100186 -> 222
+edge retire_consumed 174 -> 100182
+edge retire_done 100145 -> 100182
+edge stream_order 223 -> 224
+edge stream_order 224 -> 225
+edge stream_order 225 -> 226
+edge stream_order 226 -> 227
+edge stream_order 227 -> 228
+edge stream_order 228 -> 229
+edge transport_order 100187 -> 100188
+edge transport_order 100188 -> 100189
+edge transport_order 100189 -> 100190
+edge transport_order 100190 -> 100191
+edge gpu_to_transport 227 -> 100189
+edge transport_to_gpu 100188 -> 225
+edge transport_to_gpu 100191 -> 228
+edge retire_consumed 180 -> 100187
+edge retire_done 100150 -> 100187
+edge stream_order 229 -> 230
+edge stream_order 230 -> 231
+edge stream_order 231 -> 232
+edge stream_order 232 -> 233
+edge stream_order 233 -> 234
+edge stream_order 234 -> 235
+edge transport_order 100192 -> 100193
+edge transport_order 100193 -> 100194
+edge transport_order 100194 -> 100195
+edge transport_order 100195 -> 100196
+edge gpu_to_transport 233 -> 100194
+edge transport_to_gpu 100193 -> 231
+edge transport_to_gpu 100196 -> 234
+edge retire_consumed 187 -> 100192
+edge retire_done 100156 -> 100192
+edge stream_order 235 -> 236
+edge stream_order 236 -> 237
+edge stream_order 237 -> 238
+edge stream_order 238 -> 239
+edge stream_order 239 -> 240
+edge stream_order 240 -> 241
+edge transport_order 100197 -> 100198
+edge transport_order 100198 -> 100199
+edge transport_order 100199 -> 100200
+edge transport_order 100200 -> 100201
+edge gpu_to_transport 239 -> 100199
+edge transport_to_gpu 100198 -> 237
+edge transport_to_gpu 100201 -> 240
+edge retire_consumed 193 -> 100197
+edge retire_done 100161 -> 100197
+edge stream_order 241 -> 242
+edge stream_order 242 -> 243
+edge stream_order 243 -> 244
+edge stream_order 244 -> 245
+edge stream_order 245 -> 246
+edge stream_order 246 -> 247
+edge transport_order 100202 -> 100203
+edge transport_order 100203 -> 100204
+edge transport_order 100204 -> 100205
+edge transport_order 100205 -> 100206
+edge gpu_to_transport 245 -> 100204
+edge transport_to_gpu 100203 -> 243
+edge transport_to_gpu 100206 -> 246
+edge retire_consumed 199 -> 100202
+edge retire_done 100166 -> 100202
+edge stream_order 247 -> 248
+edge stream_order 248 -> 249
+edge stream_order 249 -> 250
+edge stream_order 250 -> 251
+edge stream_order 251 -> 252
+edge stream_order 252 -> 253
+edge transport_order 100207 -> 100208
+edge transport_order 100208 -> 100209
+edge transport_order 100209 -> 100210
+edge transport_order 100210 -> 100211
+edge gpu_to_transport 251 -> 100209
+edge transport_to_gpu 100208 -> 249
+edge transport_to_gpu 100211 -> 252
+edge retire_consumed 205 -> 100207
+edge retire_done 100171 -> 100207
+edge stream_order 253 -> 254
+edge stream_order 254 -> 255
+edge stream_order 255 -> 256
+edge stream_order 256 -> 257
+edge stream_order 257 -> 258
+edge stream_order 258 -> 259
+edge transport_order 100212 -> 100213
+edge transport_order 100213 -> 100214
+edge transport_order 100214 -> 100215
+edge transport_order 100215 -> 100216
+edge gpu_to_transport 257 -> 100214
+edge transport_to_gpu 100213 -> 255
+edge transport_to_gpu 100216 -> 258
+edge retire_consumed 211 -> 100212
+edge retire_done 100176 -> 100212
+edge stream_order 259 -> 260
+edge stream_order 260 -> 261
+edge stream_order 261 -> 262
+edge stream_order 262 -> 263
+edge stream_order 263 -> 264
+edge stream_order 264 -> 265
+edge transport_order 100217 -> 100218
+edge transport_order 100218 -> 100219
+edge transport_order 100219 -> 100220
+edge transport_order 100220 -> 100221
+edge gpu_to_transport 263 -> 100219
+edge transport_to_gpu 100218 -> 261
+edge transport_to_gpu 100221 -> 264
+edge retire_consumed 217 -> 100217
+edge retire_done 100181 -> 100217
+edge stream_order 265 -> 266
+edge stream_order 266 -> 267
+edge stream_order 267 -> 268
+edge stream_order 268 -> 269
+edge stream_order 269 -> 270
+edge stream_order 270 -> 271
+edge transport_order 100222 -> 100223
+edge transport_order 100223 -> 100224
+edge transport_order 100224 -> 100225
+edge transport_order 100225 -> 100226
+edge gpu_to_transport 269 -> 100224
+edge transport_to_gpu 100223 -> 267
+edge transport_to_gpu 100226 -> 270
+edge retire_consumed 223 -> 100222
+edge retire_done 100186 -> 100222
+edge stream_order 271 -> 272
+edge stream_order 272 -> 273
+edge stream_order 273 -> 274
+edge stream_order 274 -> 275
+edge stream_order 275 -> 276
+edge stream_order 276 -> 277
+edge transport_order 100227 -> 100228
+edge transport_order 100228 -> 100229
+edge transport_order 100229 -> 100230
+edge transport_order 100230 -> 100231
+edge gpu_to_transport 275 -> 100229
+edge transport_to_gpu 100228 -> 273
+edge transport_to_gpu 100231 -> 276
+edge retire_consumed 229 -> 100227
+edge retire_done 100191 -> 100227
+edge stream_order 277 -> 278
+edge stream_order 278 -> 279
+edge stream_order 279 -> 280
+edge stream_order 280 -> 281
+edge stream_order 281 -> 282
+edge stream_order 282 -> 283
+edge transport_order 100232 -> 100233
+edge transport_order 100233 -> 100234
+edge transport_order 100234 -> 100235
+edge transport_order 100235 -> 100236
+edge gpu_to_transport 281 -> 100234
+edge transport_to_gpu 100233 -> 279
+edge transport_to_gpu 100236 -> 282
+edge retire_consumed 235 -> 100232
+edge retire_done 100196 -> 100232
+edge stream_order 283 -> 284
+edge stream_order 284 -> 285
+edge stream_order 285 -> 286
+edge stream_order 286 -> 287
+edge stream_order 287 -> 288
+edge stream_order 288 -> 289
+edge transport_order 100237 -> 100238
+edge transport_order 100238 -> 100239
+edge transport_order 100239 -> 100240
+edge transport_order 100240 -> 100241
+edge gpu_to_transport 287 -> 100239
+edge transport_to_gpu 100238 -> 285
+edge transport_to_gpu 100241 -> 288
+edge retire_consumed 241 -> 100237
+edge retire_done 100201 -> 100237
+edge stream_order 289 -> 290
+edge stream_order 290 -> 291
+edge stream_order 291 -> 292
+edge stream_order 292 -> 293
+edge stream_order 293 -> 294
+edge stream_order 294 -> 295
+edge transport_order 100242 -> 100243
+edge transport_order 100243 -> 100244
+edge transport_order 100244 -> 100245
+edge transport_order 100245 -> 100246
+edge gpu_to_transport 293 -> 100244
+edge transport_to_gpu 100243 -> 291
+edge transport_to_gpu 100246 -> 294
+edge retire_consumed 247 -> 100242
+edge retire_done 100206 -> 100242
+edge stream_order 295 -> 296
+edge stream_order 296 -> 297
+edge stream_order 297 -> 298
+edge stream_order 298 -> 299
+edge stream_order 299 -> 300
+edge stream_order 300 -> 301
+edge transport_order 100247 -> 100248
+edge transport_order 100248 -> 100249
+edge transport_order 100249 -> 100250
+edge transport_order 100250 -> 100251
+edge gpu_to_transport 299 -> 100249
+edge transport_to_gpu 100248 -> 297
+edge transport_to_gpu 100251 -> 300
+edge retire_consumed 253 -> 100247
+edge retire_done 100211 -> 100247
+edge stream_order 301 -> 302
+edge stream_order 302 -> 303
+edge stream_order 303 -> 304
+edge stream_order 304 -> 305
+edge stream_order 305 -> 306
+edge stream_order 306 -> 307
+edge transport_order 100252 -> 100253
+edge transport_order 100253 -> 100254
+edge transport_order 100254 -> 100255
+edge transport_order 100255 -> 100256
+edge gpu_to_transport 305 -> 100254
+edge transport_to_gpu 100253 -> 303
+edge transport_to_gpu 100256 -> 306
+edge retire_consumed 259 -> 100252
+edge retire_done 100216 -> 100252
+edge stream_order 307 -> 308
+edge stream_order 308 -> 309
+edge stream_order 309 -> 310
+edge stream_order 310 -> 311
+edge stream_order 311 -> 312
+edge stream_order 312 -> 313
+edge transport_order 100257 -> 100258
+edge transport_order 100258 -> 100259
+edge transport_order 100259 -> 100260
+edge transport_order 100260 -> 100261
+edge gpu_to_transport 311 -> 100259
+edge transport_to_gpu 100258 -> 309
+edge transport_to_gpu 100261 -> 312
+edge retire_consumed 265 -> 100257
+edge retire_done 100221 -> 100257
+edge stream_order 313 -> 314
+edge stream_order 314 -> 315
+edge stream_order 315 -> 316
+edge stream_order 316 -> 317
+edge stream_order 317 -> 318
+edge stream_order 318 -> 319
+edge transport_order 100262 -> 100263
+edge transport_order 100263 -> 100264
+edge transport_order 100264 -> 100265
+edge transport_order 100265 -> 100266
+edge gpu_to_transport 317 -> 100264
+edge transport_to_gpu 100263 -> 315
+edge transport_to_gpu 100266 -> 318
+edge retire_consumed 271 -> 100262
+edge retire_done 100226 -> 100262
+edge stream_order 319 -> 320
+edge stream_order 320 -> 321
+edge stream_order 321 -> 322
+edge stream_order 322 -> 323
+edge stream_order 323 -> 324
+edge stream_order 324 -> 325
+edge transport_order 100267 -> 100268
+edge transport_order 100268 -> 100269
+edge transport_order 100269 -> 100270
+edge transport_order 100270 -> 100271
+edge gpu_to_transport 323 -> 100269
+edge transport_to_gpu 100268 -> 321
+edge transport_to_gpu 100271 -> 324
+edge retire_consumed 277 -> 100267
+edge retire_done 100231 -> 100267
+edge stream_order 325 -> 326
+edge stream_order 326 -> 327
+edge stream_order 327 -> 328
+edge stream_order 328 -> 329
+edge stream_order 329 -> 330
+edge stream_order 330 -> 331
+edge transport_order 100272 -> 100273
+edge transport_order 100273 -> 100274
+edge transport_order 100274 -> 100275
+edge transport_order 100275 -> 100276
+edge gpu_to_transport 329 -> 100274
+edge transport_to_gpu 100273 -> 327
+edge transport_to_gpu 100276 -> 330
+edge retire_consumed 283 -> 100272
+edge retire_done 100236 -> 100272
+edge stream_order 331 -> 332
+edge stream_order 332 -> 333
+edge stream_order 333 -> 334
+edge stream_order 334 -> 335
+edge stream_order 335 -> 336
+edge stream_order 336 -> 337
+edge transport_order 100277 -> 100278
+edge transport_order 100278 -> 100279
+edge transport_order 100279 -> 100280
+edge transport_order 100280 -> 100281
+edge gpu_to_transport 335 -> 100279
+edge transport_to_gpu 100278 -> 333
+edge transport_to_gpu 100281 -> 336
+edge retire_consumed 289 -> 100277
+edge retire_done 100241 -> 100277
+edge stream_order 337 -> 338
+edge stream_order 338 -> 339
+edge stream_order 339 -> 340
+edge stream_order 340 -> 341
+edge stream_order 341 -> 342
+edge stream_order 342 -> 343
+edge transport_order 100282 -> 100283
+edge transport_order 100283 -> 100284
+edge transport_order 100284 -> 100285
+edge transport_order 100285 -> 100286
+edge gpu_to_transport 341 -> 100284
+edge transport_to_gpu 100283 -> 339
+edge transport_to_gpu 100286 -> 342
+edge retire_consumed 295 -> 100282
+edge retire_done 100246 -> 100282
+edge stream_order 343 -> 344
+edge stream_order 344 -> 345
+edge stream_order 345 -> 346
+edge stream_order 346 -> 347
+edge stream_order 347 -> 348
+edge stream_order 348 -> 349
+edge transport_order 100287 -> 100288
+edge transport_order 100288 -> 100289
+edge transport_order 100289 -> 100290
+edge transport_order 100290 -> 100291
+edge gpu_to_transport 347 -> 100289
+edge transport_to_gpu 100288 -> 345
+edge transport_to_gpu 100291 -> 348
+edge retire_consumed 301 -> 100287
+edge retire_done 100251 -> 100287
+edge stream_order 349 -> 350
+edge stream_order 350 -> 351
+edge stream_order 351 -> 352
+edge stream_order 352 -> 353
+edge stream_order 353 -> 354
+edge stream_order 354 -> 355
+edge transport_order 100292 -> 100293
+edge transport_order 100293 -> 100294
+edge transport_order 100294 -> 100295
+edge transport_order 100295 -> 100296
+edge gpu_to_transport 353 -> 100294
+edge transport_to_gpu 100293 -> 351
+edge transport_to_gpu 100296 -> 354
+edge retire_consumed 307 -> 100292
+edge retire_done 100256 -> 100292
+edge stream_order 355 -> 356
+edge stream_order 356 -> 357
+edge stream_order 357 -> 358
+edge stream_order 358 -> 359
+edge stream_order 359 -> 360
+edge stream_order 360 -> 361
+edge transport_order 100297 -> 100298
+edge transport_order 100298 -> 100299
+edge transport_order 100299 -> 100300
+edge transport_order 100300 -> 100301
+edge gpu_to_transport 359 -> 100299
+edge transport_to_gpu 100298 -> 357
+edge transport_to_gpu 100301 -> 360
+edge retire_consumed 313 -> 100297
+edge retire_done 100261 -> 100297
+edge stream_order 361 -> 362
+edge stream_order 362 -> 363
+edge stream_order 363 -> 364
+edge stream_order 364 -> 365
+edge stream_order 365 -> 366
+edge stream_order 366 -> 367
+edge transport_order 100302 -> 100303
+edge transport_order 100303 -> 100304
+edge transport_order 100304 -> 100305
+edge transport_order 100305 -> 100306
+edge gpu_to_transport 365 -> 100304
+edge transport_to_gpu 100303 -> 363
+edge transport_to_gpu 100306 -> 366
+edge retire_consumed 319 -> 100302
+edge retire_done 100266 -> 100302
+edge stream_order 367 -> 368
+edge stream_order 368 -> 369
+edge stream_order 369 -> 370
+edge stream_order 370 -> 371
+edge stream_order 371 -> 372
+edge stream_order 372 -> 373
+edge transport_order 100307 -> 100308
+edge transport_order 100308 -> 100309
+edge transport_order 100309 -> 100310
+edge transport_order 100310 -> 100311
+edge gpu_to_transport 371 -> 100309
+edge transport_to_gpu 100308 -> 369
+edge transport_to_gpu 100311 -> 372
+edge retire_consumed 325 -> 100307
+edge retire_done 100271 -> 100307
+edge stream_order 373 -> 374
+edge stream_order 374 -> 375
+edge stream_order 375 -> 376
+edge stream_order 376 -> 377
+edge stream_order 377 -> 378
+edge stream_order 378 -> 379
+edge transport_order 100312 -> 100313
+edge transport_order 100313 -> 100314
+edge transport_order 100314 -> 100315
+edge transport_order 100315 -> 100316
+edge gpu_to_transport 377 -> 100314
+edge transport_to_gpu 100313 -> 375
+edge transport_to_gpu 100316 -> 378
+edge retire_consumed 331 -> 100312
+edge retire_done 100276 -> 100312
+edge stream_order 379 -> 380
+edge stream_order 380 -> 381
+edge stream_order 381 -> 382
+edge stream_order 382 -> 383
+edge stream_order 383 -> 384
+edge stream_order 384 -> 385
+edge transport_order 100317 -> 100318
+edge transport_order 100318 -> 100319
+edge transport_order 100319 -> 100320
+edge transport_order 100320 -> 100321
+edge gpu_to_transport 383 -> 100319
+edge transport_to_gpu 100318 -> 381
+edge transport_to_gpu 100321 -> 384
+edge retire_consumed 337 -> 100317
+edge retire_done 100281 -> 100317
+edge stream_order 385 -> 386
+edge stream_order 386 -> 387
+edge stream_order 387 -> 388
+edge stream_order 388 -> 389
+edge stream_order 389 -> 390
+edge stream_order 390 -> 391
+edge transport_order 100322 -> 100323
+edge transport_order 100323 -> 100324
+edge transport_order 100324 -> 100325
+edge transport_order 100325 -> 100326
+edge gpu_to_transport 389 -> 100324
+edge transport_to_gpu 100323 -> 387
+edge transport_to_gpu 100326 -> 390
+edge retire_consumed 343 -> 100322
+edge retire_done 100286 -> 100322
+edge stream_order 391 -> 392
+edge stream_order 392 -> 393
+edge stream_order 393 -> 394
+edge stream_order 394 -> 395
+edge stream_order 395 -> 396
+edge stream_order 396 -> 397
+edge transport_order 100327 -> 100328
+edge transport_order 100328 -> 100329
+edge transport_order 100329 -> 100330
+edge transport_order 100330 -> 100331
+edge gpu_to_transport 395 -> 100329
+edge transport_to_gpu 100328 -> 393
+edge transport_to_gpu 100331 -> 396
+edge retire_consumed 349 -> 100327
+edge retire_done 100291 -> 100327
+edge stream_order 397 -> 398
+edge stream_order 398 -> 399
+edge stream_order 399 -> 400
+edge stream_order 400 -> 401
+edge stream_order 401 -> 402
+edge stream_order 402 -> 403
+edge transport_order 100332 -> 100333
+edge transport_order 100333 -> 100334
+edge transport_order 100334 -> 100335
+edge transport_order 100335 -> 100336
+edge gpu_to_transport 401 -> 100334
+edge transport_to_gpu 100333 -> 399
+edge transport_to_gpu 100336 -> 402
+edge retire_consumed 355 -> 100332
+edge retire_done 100296 -> 100332
+edge stream_order 403 -> 404
+edge stream_order 404 -> 405
+edge stream_order 405 -> 406
+edge stream_order 406 -> 407
+edge stream_order 407 -> 408
+edge stream_order 408 -> 409
+edge transport_order 100337 -> 100338
+edge transport_order 100338 -> 100339
+edge transport_order 100339 -> 100340
+edge transport_order 100340 -> 100341
+edge gpu_to_transport 407 -> 100339
+edge transport_to_gpu 100338 -> 405
+edge transport_to_gpu 100341 -> 408
+edge retire_consumed 361 -> 100337
+edge retire_done 100301 -> 100337
+edge stream_order 409 -> 410
+edge stream_order 410 -> 411
+edge stream_order 411 -> 412
+edge stream_order 412 -> 413
+edge stream_order 413 -> 414
+edge stream_order 414 -> 415
+edge transport_order 100342 -> 100343
+edge transport_order 100343 -> 100344
+edge transport_order 100344 -> 100345
+edge transport_order 100345 -> 100346
+edge gpu_to_transport 413 -> 100344
+edge transport_to_gpu 100343 -> 411
+edge transport_to_gpu 100346 -> 414
+edge retire_consumed 367 -> 100342
+edge retire_done 100306 -> 100342
+edge stream_order 415 -> 416
+edge stream_order 416 -> 417
+edge stream_order 417 -> 418
+edge stream_order 418 -> 419
+edge stream_order 419 -> 420
+edge stream_order 420 -> 421
+edge transport_order 100347 -> 100348
+edge transport_order 100348 -> 100349
+edge transport_order 100349 -> 100350
+edge transport_order 100350 -> 100351
+edge gpu_to_transport 419 -> 100349
+edge transport_to_gpu 100348 -> 417
+edge transport_to_gpu 100351 -> 420
+edge retire_consumed 373 -> 100347
+edge retire_done 100311 -> 100347
+edge stream_order 421 -> 422
+edge stream_order 422 -> 423
+edge stream_order 423 -> 424
+edge stream_order 424 -> 425
+edge stream_order 425 -> 426
+edge stream_order 426 -> 427
+edge transport_order 100352 -> 100353
+edge transport_order 100353 -> 100354
+edge transport_order 100354 -> 100355
+edge transport_order 100355 -> 100356
+edge gpu_to_transport 425 -> 100354
+edge transport_to_gpu 100353 -> 423
+edge transport_to_gpu 100356 -> 426
+edge retire_consumed 379 -> 100352
+edge retire_done 100316 -> 100352
+edge stream_order 427 -> 428
+edge stream_order 428 -> 429
+edge stream_order 429 -> 430
+edge stream_order 430 -> 431
+edge stream_order 431 -> 432
+edge stream_order 432 -> 433
+edge transport_order 100357 -> 100358
+edge transport_order 100358 -> 100359
+edge transport_order 100359 -> 100360
+edge transport_order 100360 -> 100361
+edge gpu_to_transport 431 -> 100359
+edge transport_to_gpu 100358 -> 429
+edge transport_to_gpu 100361 -> 432
+edge retire_consumed 385 -> 100357
+edge retire_done 100321 -> 100357
+edge stream_order 433 -> 434
+edge stream_order 434 -> 435
+edge stream_order 435 -> 436
+edge stream_order 436 -> 437
+edge stream_order 437 -> 438
+edge stream_order 438 -> 439
+edge transport_order 100362 -> 100363
+edge transport_order 100363 -> 100364
+edge transport_order 100364 -> 100365
+edge transport_order 100365 -> 100366
+edge gpu_to_transport 437 -> 100364
+edge transport_to_gpu 100363 -> 435
+edge transport_to_gpu 100366 -> 438
+edge retire_consumed 391 -> 100362
+edge retire_done 100326 -> 100362
+edge stream_order 439 -> 440
+edge stream_order 440 -> 441
+edge stream_order 441 -> 442
+edge stream_order 442 -> 443
+edge stream_order 443 -> 444
+edge stream_order 444 -> 445
+edge transport_order 100367 -> 100368
+edge transport_order 100368 -> 100369
+edge transport_order 100369 -> 100370
+edge transport_order 100370 -> 100371
+edge gpu_to_transport 443 -> 100369
+edge transport_to_gpu 100368 -> 441
+edge transport_to_gpu 100371 -> 444
+edge retire_consumed 397 -> 100367
+edge retire_done 100331 -> 100367
+edge stream_order 445 -> 446
+edge stream_order 446 -> 447
+edge stream_order 447 -> 448
+edge stream_order 448 -> 449
+edge stream_order 449 -> 450
+edge stream_order 450 -> 451
+edge transport_order 100372 -> 100373
+edge transport_order 100373 -> 100374
+edge transport_order 100374 -> 100375
+edge transport_order 100375 -> 100376
+edge gpu_to_transport 449 -> 100374
+edge transport_to_gpu 100373 -> 447
+edge transport_to_gpu 100376 -> 450
+edge retire_consumed 403 -> 100372
+edge retire_done 100336 -> 100372
+edge stream_order 451 -> 452
+edge stream_order 452 -> 453
+edge stream_order 453 -> 454
+edge stream_order 454 -> 455
+edge stream_order 455 -> 456
+edge stream_order 456 -> 457
+edge transport_order 100377 -> 100378
+edge transport_order 100378 -> 100379
+edge transport_order 100379 -> 100380
+edge transport_order 100380 -> 100381
+edge gpu_to_transport 455 -> 100379
+edge transport_to_gpu 100378 -> 453
+edge transport_to_gpu 100381 -> 456
+edge retire_consumed 409 -> 100377
+edge retire_done 100341 -> 100377
+edge stream_order 457 -> 458
+edge stream_order 458 -> 459
+edge stream_order 459 -> 460
+edge stream_order 460 -> 461
+edge stream_order 461 -> 462
+edge stream_order 462 -> 463
+edge transport_order 100382 -> 100383
+edge transport_order 100383 -> 100384
+edge transport_order 100384 -> 100385
+edge transport_order 100385 -> 100386
+edge gpu_to_transport 461 -> 100384
+edge transport_to_gpu 100383 -> 459
+edge transport_to_gpu 100386 -> 462
+edge retire_consumed 415 -> 100382
+edge retire_done 100346 -> 100382
+edge stream_order 463 -> 464
+edge stream_order 464 -> 465
+edge stream_order 465 -> 466
+edge stream_order 466 -> 467
+edge stream_order 467 -> 468
+edge stream_order 468 -> 469
+edge transport_order 100387 -> 100388
+edge transport_order 100388 -> 100389
+edge transport_order 100389 -> 100390
+edge transport_order 100390 -> 100391
+edge gpu_to_transport 467 -> 100389
+edge transport_to_gpu 100388 -> 465
+edge transport_to_gpu 100391 -> 468
+edge retire_consumed 421 -> 100387
+edge retire_done 100351 -> 100387
+edge stream_order 469 -> 470
+edge stream_order 470 -> 471
+edge stream_order 471 -> 472
+edge stream_order 472 -> 473
+edge stream_order 473 -> 474
+edge stream_order 474 -> 475
+edge transport_order 100392 -> 100393
+edge transport_order 100393 -> 100394
+edge transport_order 100394 -> 100395
+edge transport_order 100395 -> 100396
+edge gpu_to_transport 473 -> 100394
+edge transport_to_gpu 100393 -> 471
+edge transport_to_gpu 100396 -> 474
+edge retire_consumed 427 -> 100392
+edge retire_done 100356 -> 100392
+edge stream_order 475 -> 476
+edge stream_order 476 -> 477
+edge stream_order 477 -> 478
+edge stream_order 478 -> 479
+edge stream_order 479 -> 480
+edge stream_order 480 -> 481
+edge transport_order 100397 -> 100398
+edge transport_order 100398 -> 100399
+edge transport_order 100399 -> 100400
+edge transport_order 100400 -> 100401
+edge gpu_to_transport 479 -> 100399
+edge transport_to_gpu 100398 -> 477
+edge transport_to_gpu 100401 -> 480
+edge retire_consumed 433 -> 100397
+edge retire_done 100361 -> 100397
+edge stream_order 481 -> 482
+edge stream_order 482 -> 483
+edge stream_order 483 -> 484
+edge stream_order 484 -> 485
+edge stream_order 485 -> 486
+edge stream_order 486 -> 487
+edge transport_order 100402 -> 100403
+edge transport_order 100403 -> 100404
+edge transport_order 100404 -> 100405
+edge transport_order 100405 -> 100406
+edge gpu_to_transport 485 -> 100404
+edge transport_to_gpu 100403 -> 483
+edge transport_to_gpu 100406 -> 486
+edge retire_consumed 439 -> 100402
+edge retire_done 100366 -> 100402
+edge stream_order 487 -> 488
+edge stream_order 488 -> 489
+edge stream_order 489 -> 490
+edge stream_order 490 -> 491
+edge stream_order 491 -> 492
+edge stream_order 492 -> 493
+edge transport_order 100407 -> 100408
+edge transport_order 100408 -> 100409
+edge transport_order 100409 -> 100410
+edge transport_order 100410 -> 100411
+edge gpu_to_transport 491 -> 100409
+edge transport_to_gpu 100408 -> 489
+edge transport_to_gpu 100411 -> 492
+edge retire_consumed 445 -> 100407
+edge retire_done 100371 -> 100407
+edge stream_order 493 -> 494
+edge stream_order 494 -> 495
+edge stream_order 495 -> 496
+edge stream_order 496 -> 497
+edge stream_order 497 -> 498
+edge stream_order 498 -> 499
+edge transport_order 100412 -> 100413
+edge transport_order 100413 -> 100414
+edge transport_order 100414 -> 100415
+edge transport_order 100415 -> 100416
+edge gpu_to_transport 497 -> 100414
+edge transport_to_gpu 100413 -> 495
+edge transport_to_gpu 100416 -> 498
+edge retire_consumed 451 -> 100412
+edge retire_done 100376 -> 100412

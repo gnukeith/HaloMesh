@@ -1,0 +1,8 @@
+
+=== session and cache isolation, including cancellation ===
+rows=16  cancelled slot contributes 0 rows
+structural violations: 0
+rows in two dispatches of one layer: 0   rows outside the plan: 0
+mutant: cancelled session keeps 2 rows -> 80 leaked row slots, structural violations over the live set = 1
+step_plan_build pushes SlotMeta for a kind==3 slot and continues before any
+RowPlan, so a cancelled session contributes no row and no KV work.

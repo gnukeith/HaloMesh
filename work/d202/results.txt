@@ -1,0 +1,39 @@
+D202 joined producer->HMNL masked/dense2 differential
+ACCOUNT U=1 S=4 Rlay=1 bytes_setup=5963776 bytes_pack=35095168 bytes_validate=41060992 bytes_adapter=46798208 logical_live=29508136 logical_peak=29508136 adapter_asc=3584 adapter_dense_lay=23396864
+PRODUCER_STATS U=1 raw_bytes=114688 act_bytes=114688 scale_bytes=896 mask_bytes=2688 rec_writes=8 force_words=224 groups=224
+VALIDATE U=1 errors_before_publish=0 producer_verify=0 adapter_scale=0 rec_epoch=0 mask_parity=0 record_deep_failures=0
+WITNESS U=1 raw03125=1495 raw_neg=8540 raw_sub=449 raw_negzero=1404 bf16_subnormal=132 pre_round_zero=2832 tie_scale127=2641 e4m3_subnormal=1353 scale_zero=12 scale_non127=57 force_only_bits=32 producer_words=30472
+FIXTURE U=1 M=4 top_k=1 S=4 Rlay=1 mode=0 words=6144 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+FIXTURE U=1 M=4 top_k=1 S=4 Rlay=1 mode=1 words=6144 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+FIXTURE U=1 M=4 top_k=1 S=4 Rlay=1 mode=2 words=6144 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+FIXTURE U=1 M=4 top_k=1 S=4 Rlay=1 mode=3 words=6144 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+TIME_MS U=1 setup=9.79 pack=38.26 produce=0.65 adapter=3.67 masked=1393.34 dense2=1418.43 dense=1253.15 oracle=1055.32
+ACCOUNT U=2 S=4 Rlay=2 bytes_setup=11812864 bytes_pack=70190336 bytes_validate=82007296 bytes_adapter=46798208 logical_live=35360936 logical_peak=35360936 adapter_asc=3584 adapter_dense_lay=23396864
+PRODUCER_STATS U=2 raw_bytes=114688 act_bytes=114688 scale_bytes=896 mask_bytes=5376 rec_writes=8 force_words=448 groups=448
+VALIDATE U=2 errors_before_publish=0 producer_verify=0 adapter_scale=0 rec_epoch=0 mask_parity=0 record_deep_failures=0
+WITNESS U=2 raw03125=1495 raw_neg=8540 raw_sub=449 raw_negzero=1404 bf16_subnormal=132 pre_round_zero=2832 tie_scale127=2641 e4m3_subnormal=1353 scale_zero=12 scale_non127=57 force_only_bits=64 producer_words=31368
+FIXTURE U=2 M=2 top_k=2 S=4 Rlay=2 mode=3 words=6144 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+TIME_MS U=2 setup=27.75 pack=103.13 produce=0.78 adapter=5.67 masked=203.38 dense2=217.43 dense=204.74 oracle=234.81
+ACCOUNT U=4 S=8 Rlay=4 bytes_setup=23625728 bytes_pack=140380672 bytes_validate=164014592 bytes_adapter=93596416 logical_live=70721864 logical_peak=70721864 adapter_asc=7168 adapter_dense_lay=46793728
+PRODUCER_STATS U=4 raw_bytes=229376 act_bytes=229376 scale_bytes=1792 mask_bytes=10752 rec_writes=16 force_words=896 groups=896
+VALIDATE U=4 errors_before_publish=0 producer_verify=0 adapter_scale=0 rec_epoch=0 mask_parity=0 record_deep_failures=0
+WITNESS U=4 raw03125=2991 raw_neg=17134 raw_sub=895 raw_negzero=2835 bf16_subnormal=264 pre_round_zero=5693 tie_scale127=5324 e4m3_subnormal=2678 scale_zero=24 scale_non127=108 force_only_bits=128 producer_words=62736
+FIXTURE U=4 M=4 top_k=2 S=8 Rlay=4 mode=3 words=12288 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+TIME_MS U=4 setup=60.27 pack=208.63 produce=1.44 adapter=9.71 masked=224.19 dense2=256.43 dense=226.91 oracle=370.29
+ACCOUNT U=8 S=16 Rlay=8 bytes_setup=47251456 bytes_pack=280761344 bytes_validate=328029184 bytes_adapter=187192832 logical_live=141443720 logical_peak=141443720 adapter_asc=14336 adapter_dense_lay=93587456
+PRODUCER_STATS U=8 raw_bytes=458752 act_bytes=458752 scale_bytes=3584 mask_bytes=21504 rec_writes=32 force_words=1792 groups=1792
+VALIDATE U=8 errors_before_publish=0 producer_verify=0 adapter_scale=0 rec_epoch=0 mask_parity=0 record_deep_failures=0
+WITNESS U=8 raw03125=5944 raw_neg=34232 raw_sub=1818 raw_negzero=5647 bf16_subnormal=528 pre_round_zero=11413 tie_scale127=10671 e4m3_subnormal=5481 scale_zero=48 scale_non127=212 force_only_bits=256 producer_words=125472
+FIXTURE U=8 M=4 top_k=4 S=16 Rlay=8 mode=3 words=24576 err=masked:0,dense2:0,dense:0,oracle:0 mismatches=0
+TIME_MS U=8 setup=82.31 pack=313.58 produce=2.58 adapter=22.51 masked=440.23 dense2=517.37 dense=461.69 oracle=662.55
+NEG_STALE_MASK_EXTRA g=0 j=1 pre_publish_err=8192 kernel_err=0 kernel_clean_rejected=1
+NEG_STALE_MASK_CLEAR g=0 j=0 pre_publish_err=8192 kernel_err=2 activity=1
+NEG_INACTIVE_SCALE group=3 typed255_pre_publish_err=512 float0_err=masked:4,dense2:4,oracle:4 floatinf_err=masked:12,dense2:12
+NEG_SLOT_PERMUTATION pre_publish_err=16 kernel_err=2 mismatched_words=3072
+NEG_WEIGHT_SCALE_255 masked_err=12 dense2_err=12 oracle_err=12 scale_flag=1
+MISMATCH first_mismatch tag=selftest_one_bit word=7 a=0x00000000 b=0x00000001
+MISMATCH first_status_mismatch tag=selftest_status a=0 b=4
+SELF_TEST one_bit_mismatches=1 status_mismatches=1
+COMPETITOR_PREROUNDED official_mask=0xae12d801 pre_mask=0xae92d823 mask_diff=0x00800022 pre_publish_err=8192 mask_swap_y_equal=1 official_y0=0x00000000 old_y0=0x3a800000 old_diff=1
+SUMMARY fixtures=4 shared_U=1,2,4,8 modes=0..3(U1)+3(U2,4,8) words_compared=67584 producer_words=250048 peak_logical_bytes=141443720 cumulative_logical_bytes=277034656 checks=289920
+PASS d202 checks=289920 words=67584 fixtures=4

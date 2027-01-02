@@ -1,0 +1,6 @@
+FAIL line 170: line.find('\n') == line.size() - 1u
+FAIL line 616: agg.find("\"by_S\":{\"1\":{\"steps\":1") != std::string::npos
+FAIL line 617: agg.find("\"9\":{\"steps\":1") != std::string::npos
+FAIL line 2000: lines.front().size() <= 4096u
+FAIL line 2004: lines[i].size() <= 4096u
+checks=108440 failures=5

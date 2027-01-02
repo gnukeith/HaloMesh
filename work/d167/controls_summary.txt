@@ -1,0 +1,90 @@
+## logs/v1.log
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+VAR=1 checks=800070 failures=9
+## logs/v2.log
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+VAR=2 checks=800070 failures=9
+## logs/v3.log
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+VAR=3 checks=800070 failures=6
+## logs/v5.log
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=80000000 eq=0
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+VAR=5 checks=800070 failures=3
+## logs/v9.log
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+VAR=9 checks=800070 failures=0
+## logs/v7.log
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+VAR=7 checks=800070 failures=0

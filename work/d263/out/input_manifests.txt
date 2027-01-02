@@ -1,0 +1,8 @@
+9e63199a404b44c67ab454136d7560cf63077725e9970380e99bdd71f8854b9a  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d241/manifest.sha256
+4ce50a9a216103cf33cecf00d5bda3cb83455292485439cf86880d9f2632efa7  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d242/manifest.sha256
+2c490b4df7864a34d7ccda2db85c122eb80373759e1efdc928ee128bbcd2f771  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d236/manifest.sha256
+04126ce372a59365711950cf7c50b83d5e5f247a496462816dbcaf9971f5ed8b  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d253/manifest.sha256
+c52bd5ea3e932b3c734565c690d4d3f39d5d861ecabeb4632dfe5c97556476b5  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/mf8/manifest.sha256
+a47d79dc5bd00ab817b7c8dd5b3490ea3c6af74c499f3a52313fd0a0a8492540  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d236/supplement.sha256
+9c90f74c9147a96a90c445ec90b48500dbd16234c8e285eb6f4a6c2f57d83910  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d253/supplement.sha256
+5f8cee64b24b73c9f060687bcae5654b7c0ec7f1829aaf4935f25af0672e235a  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/f20/manifest.sha256

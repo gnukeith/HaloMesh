@@ -1,0 +1,31 @@
+
+=== reads per layer vs rows in one dispatch (v8 rule, uniform routing) ===
+  rows   tile  distinct    routed     shared     MiB/rank  reads/row
+     1      1         6         6          1         47.1      6.000
+     2     64        11        11          1         77.0      5.500
+     4     64        22        22          1        142.7      5.500
+     8     64        45        45          1        280.2      5.625
+    16     64        88        88          1        537.2      5.500
+    32     64       155       155          1        937.6      4.844
+    64     64       258       258          1       1553.2      4.031
+    72     16       271       271          2       1642.2      3.764
+   128     16       334       334          2       2018.7      2.609
+   256     16       379       379          4       2310.2      1.480
+   512     16       384       385          8       2391.1      0.752
+  1024     16       384       557         16       3509.1      0.544
+  2048     64       384       384         32       2655.4      0.188
+  4096     64       384       561         64       4073.6      0.137
+
+(72 rows is 8 sessions x 9 rows, the most a step carries with kMaxDraftBlock=8)
+
+routing-mode sensitivity at 8 rows and 72 rows
+  rows mode       distinct    routed     MiB/rank
+     8 uniform          45        45        280.2
+     8 zipf             27        27        172.6
+     8 skew              6         6         47.1
+    72 uniform         271       271       1642.2
+    72 zipf            144       151        925.0
+    72 skew              6        30        201.8
+
+Divergent experts: 8 sessions whose routes are pairwise disjoint.
+  disjoint 8 rows: distinct 48 routed 48 shared 1 = 298.1 MiB/rank, 6.000 reads/row (no rendezvous can help)

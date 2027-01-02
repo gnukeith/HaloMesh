@@ -1,0 +1,2 @@
+COST arm=cand steps=31 step_median_us=2158.2 step_min_us=2094.9 step_max_us=2825.5 auth_rounds=31 auth_calls=31 auth_bytes_per_step=36 h_callbacks=186
+COST_ROUND arm=cand rounds=31 median_us=23.0 min_us=21.4 max_us=48.7 bytes_per_round=36

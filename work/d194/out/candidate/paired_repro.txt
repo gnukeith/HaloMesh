@@ -1,0 +1,35 @@
+mode/class                   host_hist host_ack host_ref host_del_acc | cons_comm cons_acc cons_ref cons_sup cons_una | steps h/f/s | verdict d90 | first_discrepancy
+normal/complete-inline               4        4        0            4 |         4        4        0        0        0 | 1/0/0 | clean   0 | none
+split/complete-split                96       96        0           96 |        96       96        0        0        0 | 1/0/0 | clean   0 | none
+reuse/complete-two-step              8        8        0            8 |         8        8        0        0        0 | 2/0/0 | clean   0 | none
+refuse/refused                       4        1        1            1 |         4        1        1        2        0 | 1/1/0 | clean   0 | none
+throw/interrupted                    6        6        0            6 |         4        4        0        0        0 | 1/1/1 | clean   0 | history_len: host=6 observed=4 [missing_unknown]
+    note: failed record committed=null; totals sum completed records only; host history per stream [[4, 2]]; consumer unattributed_commits_unknown=0
+absent/partial-callback-absent         4        0        0            0 |         4        0        0        0        4 | 1/0/0 | clean   0 | none
+incomplete/partial-capture-complete-false         4        4        0            4 |         4        4        0        0        0 | 1/0/0 | errors  0 | drain_frame_complete: host=False observed=None [missing_frame]
+    note: emit_drain(complete=false) returned false and emitted no drain frame; snapshot drain_ok=False final_complete=False; consumer reports missing_terminal/errors
+prefill/partial-prefill              1        1        0            1 |         0        0        0        0        0 | 0/0/0 | clean   0 | history_len: host=1 observed=0 [missing_rendered_as_zero]
+    note: no step frame emitted; consumer accounting committed_tokens=0, snapshot steps=0/committed=0
+first_discrepancy_overall: {'mode': 'throw', 'class': 'interrupted', 'field': 'history_len', 'host': 6, 'observed': 4, 'status': 'missing_unknown', 'source': 'frames.steps.committed', 'note': 'failed record committed=null; totals sum completed records only; host history per stream [[4, 2]]; consumer unattributed_commits_unknown=0'}
+client_evidence_rival_disproved: True
+rerun_count_stability: True
+mutations: 65/65 matched expectation; accepted_clean_gaps=36; d90_accepted=65/65, d90_missed_checked=29/29
+failures: 0
+
+== paired repro: base (mf3 v2) vs repaired (d194 v4) on d140's own inputs ==
+mode        base    v4      valid    elig   exit task  unk  base_unattrib v4_unattrib  v4_run_total src
+normal      clean   clean   valid    True   0    None  0    0             0            4            terminal_frame
+split       clean   clean   valid    True   0    None  0    0             0            96           terminal_frame
+reuse       clean   clean   valid    True   0    None  0    0             0            8            terminal_frame
+refuse      clean   clean   valid    False  0    None  0    0             0            4            terminal_frame
+throw       clean   clean   valid    False  0    None  1    0             None         None         terminal_frame
+absent      clean   clean   valid    False  0    None  0    0             0            4            terminal_frame
+incomplete  errors  errors  invalid  False  1    None  0    0             0            4            step_fold
+prefill     clean   clean   valid    False  0    None  2    0             0            None         terminal_frame
+
+mutations: 65 cases; previously-rejected still rejected: 29; mutated gaps now refused as errors: 33; still clean: 3
+   still clean: normal_rebuild_control clean
+   still clean: split_rebuild_control clean
+   still clean: throw_rebuild_control clean
+d90 accepted 65/65 mutations
+failures: 0

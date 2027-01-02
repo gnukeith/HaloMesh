@@ -1,0 +1,1 @@
+D324 cases=87 checks=19744 failed=0 elapsed_ns=3402130044 peak_rss_kib=334572 joined_burst_median_ns=129605728

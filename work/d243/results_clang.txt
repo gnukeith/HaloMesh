@@ -1,0 +1,227 @@
+D243 run: core=0 lock=limits/0 cycle=/tmp/hm-delivery-study.CoKUaGGX/review/cycle
+manifests OK: d202(+sup) d204(+sup) d207(+sup) d185 d186 d187 e224 e-match
+inputs OK: 15 hashes
+host: g++ 16.2.1 clang++ 23.1.8
+source hashes:
+dfbda09b8e19c664eefa08e184054df5486c90c855d6081cab2c4a19a7083594  d243_bridge.hpp
+86ed1682e002f8ea174bb9b278f77e08c518f869748382cc90419eded776a9df  d243_join_check.cpp
+559695b17869c93e0c71ad2bb733129d3415cdda73e08f4ea6e3f6b5c1062332  run.sh
+d8bfc5561e8680fd192d4ccd53e97ede9a1289c7376417d9240954122189aae1  PLAN.md
+D243 joined activation/loader route: D186 -> D204/D207 -> dense4/masked/D5
+ROWMAP case=C1_share1 order=gslot=token*topk+k tokens=3 topk=1 routes=3 windows=1 active=3
+ROW case=C1_share1 gslot=0 token=0 k=0 expert=0 rank=0 local_rec=0
+ROW case=C1_share1 gslot=1 token=1 k=0 expert=170 rank=0 local_rec=170
+ROW case=C1_share1 gslot=2 token=2 k=0 expert=171 rank=1 local_rec=0
+OUTROWS case=C1_share1 rows=3 cols=1536 order=token*topk+k fnv_masked=bc76d182e457ad0b fnv_dense4=bc76d182e457ad0b fnv_d5=bc76d182e457ad0b fnv_oracle=bc76d182e457ad0b
+STEP case=C1_share1 tokens=3 routes=3 active=3 sharedCmax=1 win=1 clean=1 words=13824 pre_rows=3 post_rows=3 hmnl_pre_B=408 hmnl_post_B=408 d5_pre_B=2832 d5_post_B=144 d5_pre_asc_B=2688
+HOT case=C1_share1 hm_pre_B=408 hm_post_B=408 hm_phase_per_row=136 hm_begin_asc_per_row=896 hm_begin_hdr_per_row=128 d5_pre_meta_B=144 d5_post_meta_B=144 d5_meta_per_row=48 d5_pre_asc_B=2688 d5_pre_asc_per_row=896 d5_deep_fnv_per_row=5849088 fastscan_full_rec=5849216
+LOAD case=C1_share1 hm_build_read=17547264 hm_verify_read=17547264 hm_fnv=17547264 hm_rec_write=17547648 hm_chunk_peak=243712 d5_loads=3 d5_reuses=0 d5_span_read=17547264 d5_rec_write=17547264 d5_inv_read=17547264 d5_scrub=731136 d5_bind_fnv=17547264 force_scan=17547264
+WITNESS case=C1_share1 raw03125=1129 raw_neg=6372 raw_sub=338 raw_negzero=1042 bf16_sub=99 pre_round_zero=2145 tie127=2007 e4m3_sub=1022 scale_zero=9 scale_non127=41 force_only=96
+TIME_MS case=C1_share1 producer=59.46 setup_load=151.77 clean_replay=255.13
+COPY_RATE case=C1_share1 scale_adapter  ops=672 bytes=3360 per_token_B=1120 per_route_B=1120
+COPY_RATE case=C1_share1 row_mask       ops=3 bytes=2688 per_token_B=896 per_route_B=896
+COPY_RATE case=C1_share1 row_act        ops=3 bytes=86016 per_token_B=28672 per_route_B=28672
+COPY_RATE case=C1_share1 row_asc_init   ops=672 bytes=2688 per_token_B=896 per_route_B=896
+COPY_RATE case=C1_share1 row_asc_real   ops=672 bytes=5376 per_token_B=1792 per_route_B=1792
+COPY_RATE case=C1_share1 row_y_sentinel ops=18432 bytes=73728 per_token_B=24576 per_route_B=24576
+COPY_RATE case=C1_share1 gather_masked  ops=3 bytes=18432 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C1_share1 gather_dense4  ops=3 bytes=18432 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C1_share1 gather_d5      ops=3 bytes=18432 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C1_share1 publish_masked ops=3 bytes=18432 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C1_share1 publish_dense4 ops=3 bytes=18432 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C1_share1 publish_d5     ops=3 bytes=18432 per_token_B=6144 per_route_B=6144
+PER_TOKEN_COPIES case=C1_share1 tokens=3 routes=3 total_ops=20472 total_bytes=284448 per_token_ops=6824 per_token_B=94816 per_route_B=94816 (excludes one-time loads/producer)
+OMITTED_GROUP case=C1_share1 g=3 union_mask=0 act=0 expert=0 gslot=0
+NEG_OMITTED_FLOAT_ASC case=C1_share1 g=3 val=0.0 err=masked:4,dense4:4,d5:4
+NEG_OMITTED_FLOAT_ASC case=C1_share1 g=3 val=1.5 err=masked:4,dense4:4,d5:4
+NEG_OMITTED_FLOAT_ASC case=C1_share1 g=3 val=+inf err=masked:12,dense4:12,d5:12
+NEG_OMITTED_PRELAUNCH case=C1_share1 g=3 hmnl_begin=scale d5_check=scale launched=0
+NEG_TYPED255 case=C1_share1 g=3 pre_publish_err=512 scale=1
+NEG_WEIGHT_SCALE_255_OMITTED case=C1_share1 g=3 err=masked:12,dense4:12,d5:12
+NEG_D5_LOADER_SCALE255 case=C1_share1 g=3 detail=0x30000 published=0 reload=ok
+SWAP_TABLE case=C1_share1 bind_err=seal_mismatch check_err=digest_mismatch both_deep_valid=1 published=0
+FIRST_MISMATCH tag=naive_swap_m word=0 a=0x49874267 b=0x4a1599d8
+SWAP_ARENA case=C1_share1 both_deep_valid=1 precheck=arena_mismatch naive_words_diff=masked:3072,dense4:3072
+FIRST_MISMATCH tag=naive_swap_d5 word=0 a=0x49874267 b=0x4a1599d8
+SWAP_D5_ARENA case=C1_share1 meta=ok deep=arena_mismatch naive_words_diff=3072 deep_bytes=5849088
+SWAP_D5_LOADER case=C1_share1 old_stamp_err=digest_mismatch
+CASE_RESULT case=C1_share1 active=3 sharedCmax=1 tokens=3 routes=3 checks=28288 words=13824
+ROWMAP case=C2_share2 order=gslot=token*topk+k tokens=3 topk=2 routes=6 windows=1 active=3
+ROW case=C2_share2 gslot=0 token=0 k=0 expert=341 rank=1 local_rec=170
+ROW case=C2_share2 gslot=1 token=0 k=1 expert=342 rank=2 local_rec=0
+ROW case=C2_share2 gslot=2 token=1 k=0 expert=341 rank=1 local_rec=170
+ROW case=C2_share2 gslot=3 token=1 k=1 expert=170 rank=0 local_rec=170
+ROW case=C2_share2 gslot=4 token=2 k=0 expert=342 rank=2 local_rec=0
+ROW case=C2_share2 gslot=5 token=2 k=1 expert=170 rank=0 local_rec=170
+OUTROWS case=C2_share2 rows=6 cols=1536 order=token*topk+k fnv_masked=678adb5a9bad795b fnv_dense4=678adb5a9bad795b fnv_d5=678adb5a9bad795b fnv_oracle=678adb5a9bad795b
+STEP case=C2_share2 tokens=3 routes=6 active=3 sharedCmax=2 win=1 clean=1 words=27648 pre_rows=6 post_rows=6 hmnl_pre_B=816 hmnl_post_B=816 d5_pre_B=5664 d5_post_B=288 d5_pre_asc_B=5376
+HOT case=C2_share2 hm_pre_B=816 hm_post_B=816 hm_phase_per_row=136 hm_begin_asc_per_row=896 hm_begin_hdr_per_row=128 d5_pre_meta_B=288 d5_post_meta_B=288 d5_meta_per_row=48 d5_pre_asc_B=5376 d5_pre_asc_per_row=896 d5_deep_fnv_per_row=5849088 fastscan_full_rec=5849216
+LOAD case=C2_share2 hm_build_read=17547264 hm_verify_read=17547264 hm_fnv=17547264 hm_rec_write=17547648 hm_chunk_peak=243712 d5_loads=6 d5_reuses=0 d5_span_read=35094528 d5_rec_write=35094528 d5_inv_read=35094528 d5_scrub=1462272 d5_bind_fnv=35094528 force_scan=17547264
+WITNESS case=C2_share2 raw03125=2233 raw_neg=12816 raw_sub=677 raw_negzero=2154 bf16_sub=198 pre_round_zero=4238 tie127=3961 e4m3_sub=2045 scale_zero=18 scale_non127=81 force_only=96
+TIME_MS case=C2_share2 producer=67.35 setup_load=294.55 clean_replay=579.62
+COPY_RATE case=C2_share2 scale_adapter  ops=1344 bytes=6720 per_token_B=2240 per_route_B=1120
+COPY_RATE case=C2_share2 row_mask       ops=6 bytes=5376 per_token_B=1792 per_route_B=896
+COPY_RATE case=C2_share2 row_act        ops=6 bytes=172032 per_token_B=57344 per_route_B=28672
+COPY_RATE case=C2_share2 row_asc_init   ops=1344 bytes=5376 per_token_B=1792 per_route_B=896
+COPY_RATE case=C2_share2 row_asc_real   ops=1344 bytes=10752 per_token_B=3584 per_route_B=1792
+COPY_RATE case=C2_share2 row_y_sentinel ops=36864 bytes=147456 per_token_B=49152 per_route_B=24576
+COPY_RATE case=C2_share2 gather_masked  ops=6 bytes=36864 per_token_B=12288 per_route_B=6144
+COPY_RATE case=C2_share2 gather_dense4  ops=6 bytes=36864 per_token_B=12288 per_route_B=6144
+COPY_RATE case=C2_share2 gather_d5      ops=6 bytes=36864 per_token_B=12288 per_route_B=6144
+COPY_RATE case=C2_share2 publish_masked ops=6 bytes=36864 per_token_B=12288 per_route_B=6144
+COPY_RATE case=C2_share2 publish_dense4 ops=6 bytes=36864 per_token_B=12288 per_route_B=6144
+COPY_RATE case=C2_share2 publish_d5     ops=6 bytes=36864 per_token_B=12288 per_route_B=6144
+PER_TOKEN_COPIES case=C2_share2 tokens=3 routes=6 total_ops=40944 total_bytes=568896 per_token_ops=13648 per_token_B=189632 per_route_B=94816 (excludes one-time loads/producer)
+STALE_PRECHECK case=C2_share2 err=stale_publication launched=0 published=0
+POST_STALE_HMNL case=C2_share2 complete_y_ready=1 post=stale_publication gate=0 published=0
+POST_STALE_D5 case=C2_share2 hmnl_gate=1 d5_post=stale_publication gate=0 published=0
+POST_ARENA case=C2_share2 post=arena_mismatch gate=0 published=0
+CASE_RESULT case=C2_share2 active=3 sharedCmax=2 tokens=3 routes=6 checks=52545 words=27648
+ROWMAP case=C4_share4 order=gslot=token*topk+k tokens=4 topk=3 routes=12 windows=1 active=3
+ROW case=C4_share4 gslot=0 token=0 k=0 expert=170 rank=0 local_rec=170
+ROW case=C4_share4 gslot=1 token=0 k=1 expert=171 rank=1 local_rec=0
+ROW case=C4_share4 gslot=2 token=0 k=2 expert=342 rank=2 local_rec=0
+ROW case=C4_share4 gslot=3 token=1 k=0 expert=170 rank=0 local_rec=170
+ROW case=C4_share4 gslot=4 token=1 k=1 expert=171 rank=1 local_rec=0
+ROW case=C4_share4 gslot=5 token=1 k=2 expert=342 rank=2 local_rec=0
+ROW case=C4_share4 gslot=6 token=2 k=0 expert=170 rank=0 local_rec=170
+ROW case=C4_share4 gslot=7 token=2 k=1 expert=171 rank=1 local_rec=0
+ROW case=C4_share4 gslot=8 token=2 k=2 expert=342 rank=2 local_rec=0
+ROW case=C4_share4 gslot=9 token=3 k=0 expert=170 rank=0 local_rec=170
+ROW case=C4_share4 gslot=10 token=3 k=1 expert=171 rank=1 local_rec=0
+ROW case=C4_share4 gslot=11 token=3 k=2 expert=342 rank=2 local_rec=0
+OUTROWS case=C4_share4 rows=12 cols=1536 order=token*topk+k fnv_masked=3821429f24e9e879 fnv_dense4=3821429f24e9e879 fnv_d5=3821429f24e9e879 fnv_oracle=3821429f24e9e879
+STEP case=C4_share4 tokens=4 routes=12 active=3 sharedCmax=4 win=1 clean=1 words=55296 pre_rows=12 post_rows=12 hmnl_pre_B=1632 hmnl_post_B=1632 d5_pre_B=11328 d5_post_B=576 d5_pre_asc_B=10752
+HOT case=C4_share4 hm_pre_B=1632 hm_post_B=1632 hm_phase_per_row=136 hm_begin_asc_per_row=896 hm_begin_hdr_per_row=128 d5_pre_meta_B=576 d5_post_meta_B=576 d5_meta_per_row=48 d5_pre_asc_B=10752 d5_pre_asc_per_row=896 d5_deep_fnv_per_row=5849088 fastscan_full_rec=5849216
+LOAD case=C4_share4 hm_build_read=17547264 hm_verify_read=17547264 hm_fnv=17547264 hm_rec_write=17547648 hm_chunk_peak=243712 d5_loads=12 d5_reuses=0 d5_span_read=70189056 d5_rec_write=70189056 d5_inv_read=70189056 d5_scrub=2924544 d5_bind_fnv=70189056 force_scan=17547264
+WITNESS case=C4_share4 raw03125=4474 raw_neg=25729 raw_sub=1339 raw_negzero=4226 bf16_sub=396 pre_round_zero=8587 tie127=8020 e4m3_sub=4107 scale_zero=36 scale_non127=162 force_only=96
+TIME_MS case=C4_share4 producer=83.88 setup_load=589.93 clean_replay=1172.32
+COPY_RATE case=C4_share4 scale_adapter  ops=2688 bytes=13440 per_token_B=3360 per_route_B=1120
+COPY_RATE case=C4_share4 row_mask       ops=12 bytes=10752 per_token_B=2688 per_route_B=896
+COPY_RATE case=C4_share4 row_act        ops=12 bytes=344064 per_token_B=86016 per_route_B=28672
+COPY_RATE case=C4_share4 row_asc_init   ops=2688 bytes=10752 per_token_B=2688 per_route_B=896
+COPY_RATE case=C4_share4 row_asc_real   ops=2688 bytes=21504 per_token_B=5376 per_route_B=1792
+COPY_RATE case=C4_share4 row_y_sentinel ops=73728 bytes=294912 per_token_B=73728 per_route_B=24576
+COPY_RATE case=C4_share4 gather_masked  ops=12 bytes=73728 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C4_share4 gather_dense4  ops=12 bytes=73728 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C4_share4 gather_d5      ops=12 bytes=73728 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C4_share4 publish_masked ops=12 bytes=73728 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C4_share4 publish_dense4 ops=12 bytes=73728 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C4_share4 publish_d5     ops=12 bytes=73728 per_token_B=18432 per_route_B=6144
+PER_TOKEN_COPIES case=C4_share4 tokens=4 routes=12 total_ops=81888 total_bytes=1137792 per_token_ops=20472 per_token_B=284448 per_route_B=94816 (excludes one-time loads/producer)
+CASE_RESULT case=C4_share4 active=3 sharedCmax=4 tokens=4 routes=12 checks=100808 words=55296
+ROWMAP case=C8_share8 order=gslot=token*topk+k tokens=8 topk=3 routes=24 windows=1 active=3
+ROW case=C8_share8 gslot=0 token=0 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=1 token=0 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=2 token=0 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=3 token=1 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=4 token=1 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=5 token=1 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=6 token=2 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=7 token=2 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=8 token=2 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=9 token=3 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=10 token=3 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=11 token=3 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=12 token=4 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=13 token=4 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=14 token=4 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=15 token=5 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=16 token=5 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=17 token=5 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=18 token=6 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=19 token=6 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=20 token=6 k=2 expert=342 rank=2 local_rec=0
+ROW case=C8_share8 gslot=21 token=7 k=0 expert=170 rank=0 local_rec=170
+ROW case=C8_share8 gslot=22 token=7 k=1 expert=171 rank=1 local_rec=0
+ROW case=C8_share8 gslot=23 token=7 k=2 expert=342 rank=2 local_rec=0
+OUTROWS case=C8_share8 rows=24 cols=1536 order=token*topk+k fnv_masked=91a8540ccb69839b fnv_dense4=91a8540ccb69839b fnv_d5=91a8540ccb69839b fnv_oracle=91a8540ccb69839b
+STEP case=C8_share8 tokens=8 routes=24 active=3 sharedCmax=8 win=1 clean=1 words=110592 pre_rows=24 post_rows=24 hmnl_pre_B=3264 hmnl_post_B=3264 d5_pre_B=22656 d5_post_B=1152 d5_pre_asc_B=21504
+HOT case=C8_share8 hm_pre_B=3264 hm_post_B=3264 hm_phase_per_row=136 hm_begin_asc_per_row=896 hm_begin_hdr_per_row=128 d5_pre_meta_B=1152 d5_post_meta_B=1152 d5_meta_per_row=48 d5_pre_asc_B=21504 d5_pre_asc_per_row=896 d5_deep_fnv_per_row=5849088 fastscan_full_rec=5849216
+LOAD case=C8_share8 hm_build_read=17547264 hm_verify_read=17547264 hm_fnv=17547264 hm_rec_write=17547648 hm_chunk_peak=243712 d5_loads=24 d5_reuses=0 d5_span_read=140378112 d5_rec_write=140378112 d5_inv_read=140378112 d5_scrub=5849088 d5_bind_fnv=140378112 force_scan=17547264
+WITNESS case=C8_share8 raw03125=8825 raw_neg=51090 raw_sub=2751 raw_negzero=8565 bf16_sub=792 pre_round_zero=17053 tie127=15926 e4m3_sub=8316 scale_zero=72 scale_non127=331 force_only=96
+TIME_MS case=C8_share8 producer=120.72 setup_load=1201.73 clean_replay=2677.74
+COPY_RATE case=C8_share8 scale_adapter  ops=5376 bytes=26880 per_token_B=3360 per_route_B=1120
+COPY_RATE case=C8_share8 row_mask       ops=24 bytes=21504 per_token_B=2688 per_route_B=896
+COPY_RATE case=C8_share8 row_act        ops=24 bytes=688128 per_token_B=86016 per_route_B=28672
+COPY_RATE case=C8_share8 row_asc_init   ops=5376 bytes=21504 per_token_B=2688 per_route_B=896
+COPY_RATE case=C8_share8 row_asc_real   ops=5376 bytes=43008 per_token_B=5376 per_route_B=1792
+COPY_RATE case=C8_share8 row_y_sentinel ops=147456 bytes=589824 per_token_B=73728 per_route_B=24576
+COPY_RATE case=C8_share8 gather_masked  ops=24 bytes=147456 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C8_share8 gather_dense4  ops=24 bytes=147456 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C8_share8 gather_d5      ops=24 bytes=147456 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C8_share8 publish_masked ops=24 bytes=147456 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C8_share8 publish_dense4 ops=24 bytes=147456 per_token_B=18432 per_route_B=6144
+COPY_RATE case=C8_share8 publish_d5     ops=24 bytes=147456 per_token_B=18432 per_route_B=6144
+PER_TOKEN_COPIES case=C8_share8 tokens=8 routes=24 total_ops=163776 total_bytes=2275584 per_token_ops=20472 per_token_B=284448 per_route_B=94816 (excludes one-time loads/producer)
+CASE_RESULT case=C8_share8 active=3 sharedCmax=8 tokens=8 routes=24 checks=198993 words=110592
+ROWMAP case=C8_single511 order=gslot=token*topk+k tokens=8 topk=1 routes=8 windows=1 active=1
+ROW case=C8_single511 gslot=0 token=0 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=1 token=1 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=2 token=2 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=3 token=3 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=4 token=4 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=5 token=5 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=6 token=6 k=0 expert=511 rank=2 local_rec=169
+ROW case=C8_single511 gslot=7 token=7 k=0 expert=511 rank=2 local_rec=169
+OUTROWS case=C8_single511 rows=8 cols=1536 order=token*topk+k fnv_masked=3906632feef53e21 fnv_dense4=3906632feef53e21 fnv_d5=3906632feef53e21 fnv_oracle=3906632feef53e21
+STEP case=C8_single511 tokens=8 routes=8 active=1 sharedCmax=8 win=1 clean=1 words=36864 pre_rows=8 post_rows=8 hmnl_pre_B=1088 hmnl_post_B=1088 d5_pre_B=7552 d5_post_B=384 d5_pre_asc_B=7168
+HOT case=C8_single511 hm_pre_B=1088 hm_post_B=1088 hm_phase_per_row=136 hm_begin_asc_per_row=896 hm_begin_hdr_per_row=128 d5_pre_meta_B=384 d5_post_meta_B=384 d5_meta_per_row=48 d5_pre_asc_B=7168 d5_pre_asc_per_row=896 d5_deep_fnv_per_row=5849088 fastscan_full_rec=5849216
+LOAD case=C8_single511 hm_build_read=5849088 hm_verify_read=5849088 hm_fnv=5849088 hm_rec_write=5849216 hm_chunk_peak=243712 d5_loads=8 d5_reuses=0 d5_span_read=46792704 d5_rec_write=46792704 d5_inv_read=46792704 d5_scrub=1949696 d5_bind_fnv=46792704 force_scan=5849088
+WITNESS case=C8_single511 raw03125=2991 raw_neg=17134 raw_sub=895 raw_negzero=2835 bf16_sub=264 pre_round_zero=5693 tie127=5324 e4m3_sub=2678 scale_zero=24 scale_non127=108 force_only=32
+TIME_MS case=C8_single511 producer=41.01 setup_load=387.10 clean_replay=873.70
+COPY_RATE case=C8_single511 scale_adapter  ops=1792 bytes=8960 per_token_B=1120 per_route_B=1120
+COPY_RATE case=C8_single511 row_mask       ops=8 bytes=7168 per_token_B=896 per_route_B=896
+COPY_RATE case=C8_single511 row_act        ops=8 bytes=229376 per_token_B=28672 per_route_B=28672
+COPY_RATE case=C8_single511 row_asc_init   ops=1792 bytes=7168 per_token_B=896 per_route_B=896
+COPY_RATE case=C8_single511 row_asc_real   ops=1792 bytes=14336 per_token_B=1792 per_route_B=1792
+COPY_RATE case=C8_single511 row_y_sentinel ops=49152 bytes=196608 per_token_B=24576 per_route_B=24576
+COPY_RATE case=C8_single511 gather_masked  ops=8 bytes=49152 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C8_single511 gather_dense4  ops=8 bytes=49152 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C8_single511 gather_d5      ops=8 bytes=49152 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C8_single511 publish_masked ops=8 bytes=49152 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C8_single511 publish_dense4 ops=8 bytes=49152 per_token_B=6144 per_route_B=6144
+COPY_RATE case=C8_single511 publish_d5     ops=8 bytes=49152 per_token_B=6144 per_route_B=6144
+PER_TOKEN_COPIES case=C8_single511 tokens=8 routes=8 total_ops=54592 total_bytes=758528 per_token_ops=6824 per_token_B=94816 per_route_B=94816 (excludes one-time loads/producer)
+CASE_RESULT case=C8_single511 active=1 sharedCmax=8 tokens=8 routes=8 checks=66721 words=36864
+ROWMAP case=W2_win4 order=gslot=token*topk+k tokens=8 topk=2 routes=16 windows=2 active=3
+ROW case=W2_win4 gslot=0 token=0 k=0 expert=0 rank=0 local_rec=0
+ROW case=W2_win4 gslot=1 token=0 k=1 expert=171 rank=1 local_rec=0
+ROW case=W2_win4 gslot=2 token=1 k=0 expert=0 rank=0 local_rec=0
+ROW case=W2_win4 gslot=3 token=1 k=1 expert=511 rank=2 local_rec=169
+ROW case=W2_win4 gslot=4 token=2 k=0 expert=171 rank=1 local_rec=0
+ROW case=W2_win4 gslot=5 token=2 k=1 expert=511 rank=2 local_rec=169
+ROW case=W2_win4 gslot=6 token=3 k=0 expert=0 rank=0 local_rec=0
+ROW case=W2_win4 gslot=7 token=3 k=1 expert=171 rank=1 local_rec=0
+ROW case=W2_win4 gslot=8 token=4 k=0 expert=0 rank=0 local_rec=0
+ROW case=W2_win4 gslot=9 token=4 k=1 expert=511 rank=2 local_rec=169
+ROW case=W2_win4 gslot=10 token=5 k=0 expert=171 rank=1 local_rec=0
+ROW case=W2_win4 gslot=11 token=5 k=1 expert=511 rank=2 local_rec=169
+ROW case=W2_win4 gslot=12 token=6 k=0 expert=0 rank=0 local_rec=0
+ROW case=W2_win4 gslot=13 token=6 k=1 expert=171 rank=1 local_rec=0
+ROW case=W2_win4 gslot=14 token=7 k=0 expert=0 rank=0 local_rec=0
+ROW case=W2_win4 gslot=15 token=7 k=1 expert=511 rank=2 local_rec=169
+OUTROWS case=W2_win4 rows=16 cols=1536 order=token*topk+k fnv_masked=0f19d3834a28e0c0 fnv_dense4=0f19d3834a28e0c0 fnv_d5=0f19d3834a28e0c0 fnv_oracle=0f19d3834a28e0c0
+STEP case=W2_win4 tokens=8 routes=16 active=3 sharedCmax=3 win=2 clean=1 words=73728 pre_rows=16 post_rows=16 hmnl_pre_B=2176 hmnl_post_B=2176 d5_pre_B=15104 d5_post_B=768 d5_pre_asc_B=14336
+HOT case=W2_win4 hm_pre_B=2176 hm_post_B=2176 hm_phase_per_row=136 hm_begin_asc_per_row=896 hm_begin_hdr_per_row=128 d5_pre_meta_B=768 d5_post_meta_B=768 d5_meta_per_row=48 d5_pre_asc_B=14336 d5_pre_asc_per_row=896 d5_deep_fnv_per_row=5849088 fastscan_full_rec=5849216
+LOAD case=W2_win4 hm_build_read=17547264 hm_verify_read=17547264 hm_fnv=17547264 hm_rec_write=17547648 hm_chunk_peak=243712 d5_loads=9 d5_reuses=7 d5_span_read=52641792 d5_rec_write=52641792 d5_inv_read=52641792 d5_scrub=2193408 d5_bind_fnv=93585408 force_scan=17547264
+WITNESS case=W2_win4 raw03125=5944 raw_neg=34232 raw_sub=1818 raw_negzero=5647 bf16_sub=528 pre_round_zero=11413 tie127=10671 e4m3_sub=5481 scale_zero=48 scale_non127=212 force_only=96
+TIME_MS case=W2_win4 producer=94.78 setup_load=583.29 clean_replay=1630.04
+COPY_RATE case=W2_win4 scale_adapter  ops=3584 bytes=17920 per_token_B=2240 per_route_B=1120
+COPY_RATE case=W2_win4 row_mask       ops=16 bytes=14336 per_token_B=1792 per_route_B=896
+COPY_RATE case=W2_win4 row_act        ops=16 bytes=458752 per_token_B=57344 per_route_B=28672
+COPY_RATE case=W2_win4 row_asc_init   ops=3584 bytes=14336 per_token_B=1792 per_route_B=896
+COPY_RATE case=W2_win4 row_asc_real   ops=3584 bytes=28672 per_token_B=3584 per_route_B=1792
+COPY_RATE case=W2_win4 row_y_sentinel ops=98304 bytes=393216 per_token_B=49152 per_route_B=24576
+COPY_RATE case=W2_win4 gather_masked  ops=16 bytes=98304 per_token_B=12288 per_route_B=6144
+COPY_RATE case=W2_win4 gather_dense4  ops=16 bytes=98304 per_token_B=12288 per_route_B=6144
+COPY_RATE case=W2_win4 gather_d5      ops=16 bytes=98304 per_token_B=12288 per_route_B=6144
+COPY_RATE case=W2_win4 publish_masked ops=16 bytes=98304 per_token_B=12288 per_route_B=6144
+COPY_RATE case=W2_win4 publish_dense4 ops=16 bytes=98304 per_token_B=12288 per_route_B=6144
+COPY_RATE case=W2_win4 publish_d5     ops=16 bytes=98304 per_token_B=12288 per_route_B=6144
+PER_TOKEN_COPIES case=W2_win4 tokens=8 routes=16 total_ops=109184 total_bytes=1517056 per_token_ops=13648 per_token_B=189632 per_route_B=94816 (excludes one-time loads/producer)
+CASE_RESULT case=W2_win4 active=3 sharedCmax=3 tokens=8 routes=16 checks=134483 words=73728
+KSHARD case=75/75/74 N=65 rows_differ=seq:51,right:49 of 65 seed=377815040 whole_K=7168 whole_rec=5849216 shard_recs=1958528,1932416 reject_production=1
+SELF_TEST one_bit_mismatches=1
+SUMMARY cases=6 checks=581853 words_compared=317952 shared=1,2,4,8 active=1..3 K=7168 ranks=171/171/170 readers=dense4,masked_hmnl,d5
+PASS d243 checks=581853 cases=6

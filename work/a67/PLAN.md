@@ -1,0 +1,8 @@
+# A67 • Rolling delivery proof plan
+
+Trace offer, queue, pure decode and mixed prefill, burst commit, transport and visibility in the supplied v3d source. Evidence is limited to the brief, d57 and local code. The brief's unqualified slowest S8 prose 8.64 and edit 6.53 tok/s leave factors 40/8.64 and 40/6.53 to the floor. Eight concurrent full windows require 3200 tokens per ten seconds. Hardware ceilings, stage costs and exact parity are unknown. A guard could remove unnecessary blocking or unsafe interference only if bounded spare service exists. It cannot create capacity.
+
+1. Determine clocks, credit and terminal rules. Try to break the estimator with a single delayed burst, including first mixed work. Preserve negative results and a passing control.
+2. Prove sufficient deadlines for all full half-open windows, with integer time or stronger, count ties individually and budget uncertainty. Test against an independent exhaustive small trace oracle. Separate model proof from Rust correspondence and capacity.
+3. Keep only proof, tests and records in this directory. No engine, model, precision, security or sampling changes. If finite service bounds are unavailable, test a monitor and report impossibility of certification from estimates.
+4. Later only after independent review and authorization, compare unchanged vs guarded schedules interleaved on eight independent 409600-token prompts, including starvation, actual tool completion, producer, arrival and visible clocks, TTFT cold/warm/queued, cold prefill, solo/aggregate/slowest decode, every window, p99 gaps, native memory and greedy and sampled exact parity. Retain only if repeatable with no hidden regressions. Otherwise revert and isolate the missing service bound. No deployment in this study.

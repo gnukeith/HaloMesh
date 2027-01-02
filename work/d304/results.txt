@@ -1,0 +1,47 @@
+ENV lane=work/d304 lock=7 core=7 strict_fp dev_cpu_only no_device_claim
+DECLARED_SHAPES D=5632 wq=[5120,5632] wk=[15360,5632] wv=[7680,5632] q_conv1d=[5120,4] head0_rows=704 q=128 k=384 v=192
+LAYOUT_PROVEN normed=[T][5632]bf16 token_major=1 source=ME17/results.txt:LAYOUT;D281/results.txt:INPUT_CONTRACT
+LINEAR_INPUT eager_equals_normed=1 source=official-wide_residual.txt:514-528; fused_quantized_refused=1
+ANCHOR_CLAIM d281_t1_read_fnv=5c1aecfa0cb8dd7f d281_t8_read_fnv=23f1055ebf2f95b2 (external claims; raw ME17/D281 bytes not present in named inputs, not fabricated)
+PROXY projection=d245_ordered_fp32_dot_single_bf16_cast source=d245/layer.cpp:87-96; weight_pack=host_pack_of_declared_head0_wq_wk_wv_rows NOT_native_wqkv_gate
+PROXY conv=oldest_to_current taps[0..2]=past[0..2],taps[3]=current; silu=f32(u)*f32(1/(1+exp(-double(u)))); narrow=BF16_RNE
+FIXTURE generated_seed=0x5731/0x58a7/0x7a95 T=2 D=5632 head0_rows=704 x0_fnv=5ef2933f24d8f2e0 x1_fnv=e1618e94754e6fc1 taps=3ebc,3f44,3f08,3db1
+BASE_SERIAL T=1 head0_x_fnv=0d6cecdf03c50c10 row0_fp=3fbf2de4 row0_bf=3fbf conv0_u=3e040f00 conv0_silu=3d8c8feb conv0_narrow=3d8d
+BASE_SERIAL T=2 token1 head0_x_fnv=0cb63d925a828291 row0_fp=c1c49c96 row0_bf=c1c5 conv0_u=bfaaf200 conv0_silu=be8e65a2 conv0_narrow=be8e
+LAYOUT_CHECK T1_vs_T2_token0 diff=0
+TILED T=1 tile=16 fp32_diff=680/704 bf16_diff=0/704 first=t0/r0 fp=3fbf2de4/3fbf2df2 bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2df2 row0_bf=3fbf/3fbf
+TILED T=2 tile=16 fp32_diff=1367/1408 bf16_diff=0/1408 first=t0/r0 fp=3fbf2de4/3fbf2df2 bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2df2 row0_bf=3fbf/3fbf
+TILED_CONV tile=16 T=2 conv0_t0_narrow=3d8d conv0_t1_narrow=be8e conv0_t0_u=3e040f00 conv0_t1_u=bfaaf200
+TILED T=1 tile=32 fp32_diff=678/704 bf16_diff=0/704 first=t0/r1 fp=bfa0a02a/bfa0a012 bf=bfa1/bfa1 row0_fp=3fbf2de4/3fbf2de4 row0_bf=3fbf/3fbf
+TILED T=2 tile=32 fp32_diff=1365/1408 bf16_diff=0/1408 first=t0/r1 fp=bfa0a02a/bfa0a012 bf=bfa1/bfa1 row0_fp=3fbf2de4/3fbf2de4 row0_bf=3fbf/3fbf
+TILED_CONV tile=32 T=2 conv0_t0_narrow=3d8d conv0_t1_narrow=be8e conv0_t0_u=3e040f00 conv0_t1_u=bfaaf200
+TILED T=1 tile=64 fp32_diff=684/704 bf16_diff=1/704 first=t0/r0 fp=3fbf2de4/3fbf2de2 bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2de2 row0_bf=3fbf/3fbf
+TILED T=2 tile=64 fp32_diff=1374/1408 bf16_diff=1/1408 first=t0/r0 fp=3fbf2de4/3fbf2de2 bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2de2 row0_bf=3fbf/3fbf
+TILED_CONV tile=64 T=2 conv0_t0_narrow=3d8d conv0_t1_narrow=be8e conv0_t0_u=3e040f00 conv0_t1_u=bfaaf200
+TILED T=1 tile=128 fp32_diff=684/704 bf16_diff=0/704 first=t0/r0 fp=3fbf2de4/3fbf2dde bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2dde row0_bf=3fbf/3fbf
+TILED T=2 tile=128 fp32_diff=1368/1408 bf16_diff=0/1408 first=t0/r0 fp=3fbf2de4/3fbf2dde bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2dde row0_bf=3fbf/3fbf
+TILED_CONV tile=128 T=2 conv0_t0_narrow=3d8d conv0_t1_narrow=be8e conv0_t0_u=3e040f00 conv0_t1_u=bfaaf200
+TILED T=1 tile=256 fp32_diff=674/704 bf16_diff=1/704 first=t0/r0 fp=3fbf2de4/3fbf2dee bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2dee row0_bf=3fbf/3fbf
+TILED T=2 tile=256 fp32_diff=1363/1408 bf16_diff=1/1408 first=t0/r0 fp=3fbf2de4/3fbf2dee bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2dee row0_bf=3fbf/3fbf
+TILED_CONV tile=256 T=2 conv0_t0_narrow=3d8d conv0_t1_narrow=be8e conv0_t0_u=3e040f00 conv0_t1_u=bfaaf200
+TILED T=1 tile=512 fp32_diff=673/704 bf16_diff=1/704 first=t0/r0 fp=3fbf2de4/3fbf2de0 bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2de0 row0_bf=3fbf/3fbf
+TILED T=2 tile=512 fp32_diff=1356/1408 bf16_diff=1/1408 first=t0/r0 fp=3fbf2de4/3fbf2de0 bf=3fbf/3fbf row0_fp=3fbf2de4/3fbf2de0 row0_bf=3fbf/3fbf
+TILED_CONV tile=512 T=2 conv0_t0_narrow=3d8d conv0_t1_narrow=be8e conv0_t0_u=3e040f00 conv0_t1_u=bfaaf200
+TILED_SUMMARY nonzero_fp32_tiles=6/6
+ROUND_FIRST_CHANNEL T=1 serial_row0_fp=3fbf2de4 tiled512_row0_fp=3fbf2de0 serial_row0_bf=3fbf tiled512_row0_bf=3fbf serial_conv0_narrow=3d8d tiled512_conv0_narrow=3d8d serial_conv0_u=3e040f00 tiled512_conv0_u=3e040f00
+CAST_PROJ_ROW0 T=1 rne=3fbf trunc=3fbf total_bf16_diff=329/704
+CONV0_ROUND T=1 u=3e040f00 silu=3d8c8feb narrow_rne=3d8d narrow_trunc=3d8c narrow_as_f32=3d8d0000 no_narrow_vs_narrow_bits=1 rev_taps_u=3f0c4400 rev_taps_narrow=3eb2
+CONV0_ROUND T=2 token1 u=bfaaf200 silu=be8e65a2 narrow_rne=be8e narrow_trunc=be8e narrow_as_f32=be8e0000 no_narrow_vs_narrow_bits=1 rev_taps_u=c0fcc900 rev_taps_narrow=bb40
+WRONG_STRIDE_W stride=5631 T=1 fp32_diff=703/704 bf16_diff=702/704 first=r1 row0_bf=3fbf/3fbf
+WRONG_STRIDE_W stride=5633 T=1 fp32_diff=703/704 bf16_diff=702/704 first=r1 row0_bf=3fbf/3fbf
+WRONG_STRIDE_X stride=5633 T=1_token0_diff=0 T=2_token1_diff=703 first_t1=r0 row0_bf=c1c5/befa
+MUT_LAST_X T=1 index=5631 old=bd53 new=3f80 bf16_diff=660/704 first=r0
+MUT_LAST_X T=2 index=11263 old=3d4b new=3f80 bf16_diff=643/704 first=r1
+MUT_GUARD_X index=11269 T1_diff=0 T2_diff=0
+MUT_FUTURE_X T1_diff=0 T1_conv0_narrow=3d8d/3d8d
+MUT_PAST_X T2_conv0_narrow=be8e/be8f T2_conv0_u=bfaaf200/bf9fca00
+MUT_LAST_W row=0 col=5631 old=bcfc new=3f80 bf16_diff=1/704 first=r0
+MUT_LAST_HEAD_ROW row=703 col=5631 bf16_diff=1 first=r703
+MUT_GUARD_W row=704 col=7 T1_diff=0
+ORACLE_FIXTURE inputs=/workspace/HaloMesh/work/d304/.scratch.57OBUk/oracle_inputs.bin expected=/workspace/HaloMesh/work/d304/.scratch.57OBUk/oracle_expected.txt
+RESULT: PASS checks=18 failures=0

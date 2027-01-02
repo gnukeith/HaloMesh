@@ -1,0 +1,77 @@
+== 1. pinned input checksums ==
+PASS  checksum src/http.rs
+PASS  checksum src/wire.rs
+PASS  checksum src/prefix.rs
+PASS  checksum src/scheduler.rs
+PASS  checksum src/ffi.rs
+PASS  checksum src/keys.rs
+PASS  checksum src/tokenizer.rs
+PASS  checksum src/session.rs
+== 2. patch shape ==
+PASS  patch present
+PASS  patch touches exactly one file
+PASS  patch targets src/http.rs
+PASS  patch only appends
+== 3. patch applies to a pristine copy ==
+PASS  patch -p1 --dry-run
+PASS  patched file ends with a closing brace
+== 4. source anchors the test binds to ==
+PASS  src/wire.rs:1076 pub fn build_prompt(
+PASS  src/wire.rs:1093 tool messages require tool_call_id
+PASS  src/wire.rs:1047 fn build_armor_authority(
+PASS  src/wire.rs:947 fn classify_user_message(
+PASS  src/wire.rs:1295 Reorder tool_result blocks to match preceding assistant tool_calls
+PASS  src/wire.rs:1649 pub struct ParsedToolCall {
+PASS  src/wire.rs:2089 pub fn validate_parsed_calls(
+PASS  src/wire.rs:19 pub const DSML
+PASS  src/wire.rs:1595 let prefix_boundaries = system_tools_page
+PASS  src/prefix.rs:32 pub const PAGE_TOKENS: usize = 128;
+PASS  src/prefix.rs:708 pub fn insert_checkpoint_with_images(
+PASS  src/prefix.rs:835 token_len: full_blocks * PAGE_TOKENS,
+PASS  src/prefix.rs:873 pub(crate) fn acquire_for_key(
+PASS  src/prefix.rs:1468 pub struct PrefixHit {
+PASS  src/http.rs:405 fn parse_session_request(
+PASS  src/http.rs:508 fn acquire_hit(
+PASS  src/http.rs:554 fn publish_checkpoint(
+PASS  src/http.rs:758 async fn armor_gate(
+PASS  src/http.rs:1333 let cached_tokens = if live_prefix_cache {
+PASS  src/http.rs:1896 if let Err(failure) = armor_gate(
+PASS  src/scheduler.rs:1228 pub fn submit_async_with_prefix_hints(
+PASS  src/scheduler.rs:897 pub type SchedulerCompletion =
+PASS  src/ffi.rs:5455 pub enum ArmorVerdict {
+PASS  src/ffi.rs:5503 pub trait ArmorGuard: Send + Sync {
+PASS  src/ffi.rs:6056 pub struct MockBackend {
+PASS  src/tokenizer.rs:45 pub fn from_file(
+PASS  src/session.rs:8 pub const SESSION_HEADER
+PASS  core/src/tenancy.rs:69 pub fn armor_decision(
+PASS  core/src/tenancy.rs:120 pub fn armor_final_decision(
+== 5. no fake approval, no guard bypass, no forbidden access ==
+PASS  absent: x-halomesh-armor-opt-out
+PASS  absent: parse_armor_opt_out
+PASS  absent: std::net
+PASS  absent: TcpListener
+PASS  absent: HALOMESH_TOKENIZER_PATH
+PASS  absent: hm_engine
+PASS  absent: std::process::Command
+PASS  absent: unsafe
+PASS  present: DecisionModelStub::denying()
+PASS  present: guard.allowed()
+PASS  present: permissive.consulted(),
+PASS  present: halomesh_core::armor_decision(
+PASS  present: halomesh_core::armor_final_decision(
+PASS  present: ArmorGateFailure::Denied
+PASS  present: ArmorGateFailure::AmbiguousHistory
+PASS  present: tool messages require tool_call_id
+PASS  present: acquire_for_key(
+PASS  present: publish_checkpoint(
+PASS  present: acquire_hit(
+PASS  present: submit_async_with_prefix_hints(
+== 6. artifact checksums ==
+e1da914b53cfcdf86e77e3b90b65e1e1764ddc326355f4a205e3b45000aba7fc  /workspace/HaloMesh/work/mf4/f4_transcript_resume.patch
+bb5b5a831e67b510718f6955ebf049bd6893293f1a5f27aff47286bb3317c603  /workspace/HaloMesh/work/mf4/f4_module.rs
+07f375d7543fa8a7952989a5f82f6f2eac7aa1ebaba4cf76e355fda8bf31ccf8  /workspace/HaloMesh/work/mf4/source_anchors.txt
+96a3837515c06ff35f9b8d9390fbd565b4da837e51070be136a43c2357aeca32  /workspace/HaloMesh/work/mf4/pinned_inputs.txt
+067ea9b59f1c954737eef557c86d0eef33be1b54c34542ea50bc9c05f34e2c3b  /workspace/HaloMesh/work/mf4/PLAN.md
+== summary ==
+pass=63 fail=0
+RESULT: OK

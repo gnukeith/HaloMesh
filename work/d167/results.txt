@@ -1,0 +1,48 @@
+CODES e4_enc=126 min=0.001953125(3b000000) max=448 e4_scaled_unique=2095 min=1.1479437e-41(00002000) max=3.19014719e+38 bf16_min=9.18354962e-41(00010000)
+GRID e4_scaled  max_unsafe_ef=4 safe_ef>=5 (2^-122) threshold_bits=0x02800000
+GRID bf16       max_unsafe_ef=8 safe_ef>=9 (2^-118) threshold_bits=0x04800000
+GRID e4_enc     max_unsafe_ef=-1 safe_ef>=0 (2^-127) threshold_bits=0x00000000
+GRID general    max_unsafe_ef=24 safe_ef>=25 (2^-102) threshold_bits=0x0c800000
+UNSAFE e4_scaled ef=4 x=02000000 x2=02100000 diff_bits=80400000 (subnormal residue)
+UNSAFE bf16 ef=8 x=04000000 x2=04010000 diff_bits=80400000 (subnormal residue)
+UNSAFE general ef=24 x=0c000000 x2=0c000001 diff_bits=80400000 (subnormal residue)
+INVARIANT checks=801338 closure=22101760 failures=0
+BFS native-guard m=0 cap at step 4 states=422827
+BFS native-guard mode=0 steps=8 transitions=84657664 states=422827
+BFS native-guard m=1 cap at step 3 states=258925
+BFS native-guard mode=1 steps=8 transitions=24159232 states=258925
+BFS native-guard m=2 cap at step 4 states=422829
+BFS native-guard mode=2 steps=8 transitions=84661248 states=422829
+BFS native-guard m=3 cap at step 3 states=264929
+BFS native-guard mode=3 steps=8 transitions=25419776 states=264929
+WITNESS wk=0 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=0 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=1 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=1 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+WITNESS wk=2 m=0 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=1 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=2 err=0 dense=00000000 kernel=00000000 eq=1
+WITNESS wk=2 m=3 err=0 dense=81080000 kernel=81080000 eq=1
+RANDOM iters=48 fails=0 style_fails=0,0,0,0
+REACH routed_bf16_out=8697 min=0001 subnormal_outs=127 negzero=0 witness_words: 1.0=1 1.015625=1 2^-126=1
+READS single-live-j0: encoded(any guard)=1 T122-group=32 T102-group=32 T122-perchain=8 noguard=1
+READS even-live-tiny: T122-group=32 T102-group=32 T122-perchain=32 noguard=4
+READS tiny-at-j31: T122-group=1
+READS legal_e4_scaled_values=31122 below_T102=3091(9.93%) below_T118=1075(3.45%) below_T122=616(1.98%)
+READS p=0.05 live=1.60 group_guard=16.68 perchain_guard=6.42 encoded_noguard=1.60
+READS p=0.10 live=3.20 group_guard=23.31 perchain_guard=11.50 encoded_noguard=3.20
+READS p=0.20 live=6.40 group_guard=28.00 perchain_guard=18.68 encoded_noguard=6.40
+READS p=0.50 live=16.00 group_guard=31.00 perchain_guard=28.02 encoded_noguard=16.00
+READS p=1.00 live=32.00 group_guard=32.00 perchain_guard=32.00 encoded_noguard=32.00
+REPR sc=0 asc=00400000 dense_diffs=7,6,7,0 kernel_diffs=7,6,7,0
+REPR sc=1 asc=00800000 dense_diffs=7,6,7,0 kernel_diffs=7,6,7,0
+REPR sc=2 asc=01000000 dense_diffs=7,6,7,0 kernel_diffs=7,6,7,0
+REPR sc=7 asc=03800000 dense_diffs=7,4,7,0 kernel_diffs=7,4,7,0
+REPR sc=246 asc=7b000000 dense_diffs=1,1,1,1 kernel_diffs=0,0,0,0
+REPR extra_subnormal_asc enc=00000001 scaled=00000000 diff=1
+REPR native_e8m0 configs=52 kernel_bit_diffs=78 extra_subnormal_asc_diffs=1
+VAR=0 checks=800072 failures=0

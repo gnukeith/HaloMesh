@@ -1,0 +1,19 @@
+plan_sweep: checks=276392056 fail=0
+run_cases: checks=328251105 fail=0
+guard_mismatch layer=3 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=4 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=5 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=6 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=7 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=9 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=10 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=11 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=12 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=13 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=15 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=16 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=17 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=18 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard_mismatch layer=19 idx_src=0 got_use=0 want_use=1 raw_gate=1
+guard: world3_mismatches=45 (per-rank 15 nonidx falsely gated; 3 idx layers gated intentionally) world2_mismatches=0
+CHECK_RESULT FAIL_PERF_GUARD only: non-index layers falsely gated under world=3; correctness/plan/staging/failure checks PASSED

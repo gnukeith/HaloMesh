@@ -1,0 +1,243 @@
+# D260 exact task-length sim; base F=0.099776 R=0.00199552 D=0.00069843 Qb=1.903e-09
+
+## CONTROLS
+ROLLING_TESTS_FAIL=0
+CLIP remaining2 rows=2 drafts=1 remaining1 rows=1 remaining0 rows=0 PASS
+NO_ORACLE_CONTROL same_prefix_two_futures_identical_offers=1 PASS
+
+===== PRIMARY g=0 GREEDY =====
+## g=0 greedy N=400 (N=400, commits=3200 exact)
+arm             steps    rows  r/comm  draftO  c/step   elap_s  ms/comm  agg_t/s  strmMin   w10act   w10@s  w10glob   p99gap  maxstal  tail_s
+ordinary          400    3200  1.0000       0   8.000   46.296  14.4675    69.12     8.64     86.0    0.00     86.0   0.1157   0.1157   0.000
+suffix_default    378    4254  1.3294      48   8.466   46.332  14.4788    69.07     8.63     68.0    3.08      0.0   0.1796   0.2115  34.333
+learned_k3        386   11051  3.4534     798   8.290   62.694  19.5919    51.04     6.38     24.0   13.44      0.0   0.6333   0.7923  42.245
+best2             386   11051  3.4534     798   8.290   62.694  19.5919    51.04     6.38     24.0   13.44      0.0   0.6333   0.7923  42.245
+rotation          384    3437  1.0741       0   8.333   45.173  14.1164    70.84     8.85     83.0    0.38     74.0   0.1477   0.1796   1.519
+
+## g=0 greedy N=400
+arm             offered realized accepted rejected   unused   clipUn refuse% rows=com+ dOff/waste       qMB  srcNone   srcSuf   srcLrn
+ordinary              0        0        0        0        0        0    0.00        OK    0.0000     0.000     3200        0        0
+suffix_default     2041     2041      987      142      912        0   12.58        OK    0.0150    47.344     2049      128       36
+learned_k3         8741     8741      890      691     7160        0   43.71        OK    0.2494   787.090     1587      123      600
+best2              8741     8741      890      691     7160        0   43.71        OK    0.2494   787.090     1587      123      600
+rotation            422      422      185       24      213        0   11.48        OK    0.0000     0.000     2987       28        0
+SRC ordinary       none=3200 suffix=0 learned=0 fin=[400..400] tail=0.000s active=[8..8]
+SRC suffix_default none=2049 suffix=128 learned=36 fin=[85..378] tail=34.333s active=[1..8]
+SRC learned_k3     none=1587 suffix=123 learned=600 fin=[88..386] tail=42.245s active=[1..8]
+SRC best2          none=1587 suffix=123 learned=600 fin=[88..386] tail=42.245s active=[1..8]
+SRC rotation       none=2987 suffix=28 learned=0 fin=[370..384] tail=1.519s active=[1..8]
+
+## g=0 greedy ordinary (N=400)
+arm            sid comm  finSt    fin_s    tok/s  w10act  p99gap  maxstl   drift   srcN   srcS   srcL
+ordinary         0  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         1  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         2  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         3  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         4  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         5  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         6  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+ordinary         7  400    400   46.296     8.64    86.0  0.1157  0.1157       0    400      0      0
+
+## g=0 greedy suffix_default (N=400)
+arm            sid comm  finSt    fin_s    tok/s  w10act  p99gap  maxstl   drift   srcN   srcS   srcL
+suffix_default   0  400    378   46.332     8.63    70.0  0.1796  0.2115       0    361      4     13
+suffix_default   1  400    377   46.230     8.65    73.0  0.1796  0.2115       0    360      5     12
+suffix_default   2  400    130   17.908    22.34   164.0  0.1796  0.2115       0    105     25      0
+suffix_default   3  400     85   11.999    33.34   228.0  0.1796  0.2115       0     58     27      0
+suffix_default   4  400    256   32.814    12.19    95.0  0.1796  0.2115       0    237     19      0
+suffix_default   5  400    283   35.851    11.16    79.0  0.1796  0.2115       0    257     26      0
+suffix_default   6  400    370   45.488     8.79    68.0  0.1796  0.2115       0    351      8     11
+suffix_default   7  400    334   41.353     9.67    80.0  0.1796  0.2115       0    320     14      0
+
+## g=0 greedy learned_k3 (N=400)
+arm            sid comm  finSt    fin_s    tok/s  w10act  p99gap  maxstl   drift   srcN   srcS   srcL
+learned_k3       0  400    386   62.694     6.38    24.0  0.6333  0.7923       0    281      6     99
+learned_k3       1  400    385   62.592     6.39    32.0  0.6333  0.7923       0    281      5     99
+learned_k3       2  400    134   29.047    13.77    77.0  0.6333  0.7923       0     80     20     34
+learned_k3       3  400     88   20.448    19.56   103.0  0.6333  0.7923       0     46     21     21
+learned_k3       4  400    280   50.468     7.93    24.0  0.6333  0.7923       0    182     22     76
+learned_k3       5  400    308   53.937     7.42    29.0  0.6333  0.7923       0    200     26     82
+learned_k3       6  400    378   61.856     6.47    24.0  0.6333  0.7923       0    272      8     98
+learned_k3       7  400    351   58.771     6.81    29.0  0.6333  0.7923       0    245     15     91
+
+## g=0 greedy best2 (N=400)
+arm            sid comm  finSt    fin_s    tok/s  w10act  p99gap  maxstl   drift   srcN   srcS   srcL
+best2            0  400    386   62.694     6.38    24.0  0.6333  0.7923       0    281      6     99
+best2            1  400    385   62.592     6.39    32.0  0.6333  0.7923       0    281      5     99
+best2            2  400    134   29.047    13.77    77.0  0.6333  0.7923       0     80     20     34
+best2            3  400     88   20.448    19.56   103.0  0.6333  0.7923       0     46     21     21
+best2            4  400    280   50.468     7.93    24.0  0.6333  0.7923       0    182     22     76
+best2            5  400    308   53.937     7.42    29.0  0.6333  0.7923       0    200     26     82
+best2            6  400    378   61.856     6.47    24.0  0.6333  0.7923       0    272      8     98
+best2            7  400    351   58.771     6.81    29.0  0.6333  0.7923       0    245     15     91
+
+## g=0 greedy rotation (N=400)
+arm            sid comm  finSt    fin_s    tok/s  w10act  p99gap  maxstl   drift   srcN   srcS   srcL
+rotation         0  400    384   45.173     8.85    84.0  0.1477  0.1796       0    382      2      0
+rotation         1  400    378   44.558     8.98    84.0  0.1477  0.1796       0    374      4      0
+rotation         2  400    379   44.664     8.96    84.0  0.1477  0.1796       0    376      3      0
+rotation         3  400    370   43.654     9.16    83.0  0.1477  0.1796       0    368      2      0
+rotation         4  400    379   44.664     8.96    83.0  0.1477  0.1796       0    377      2      0
+rotation         5  400    370   43.654     9.16    83.0  0.1477  0.1796       0    365      5      0
+rotation         6  400    378   44.558     8.98    83.0  0.1477  0.1796       0    373      5      0
+rotation         7  400    377   44.442     9.00    85.0  0.1477  0.1796       0    372      5      0
+
+## g=0 greedy N=1024 (N=1024, commits=8192 exact)
+arm             steps    rows  r/comm  draftO  c/step   elap_s  ms/comm  agg_t/s  strmMin   w10act   w10@s  w10glob   p99gap  maxstal  tail_s
+ordinary         1024    8192  1.0000       0   8.000  118.518  14.4675    69.12     8.64     86.0    0.00     86.0   0.1157   0.1157   0.000
+suffix_default    953   11091  1.3539     354   8.596  118.163  14.4242    69.33     8.67     64.0    7.67      0.0   0.2095   0.3612  88.120
+learned_k3        969   29874  3.6467    1956   8.454  161.513  19.7159    50.72     6.34     23.0   11.24      0.0   0.6313   0.7923 113.868
+best2             969   29874  3.6467    1956   8.454  161.513  19.7159    50.72     6.34     23.0   11.24      0.0   0.6313   0.7923 113.868
+rotation          958    9040  1.1035       0   8.551  113.625  13.8702    72.10     9.01     80.0   89.29     59.0   0.1477   0.1796   3.101
+
+## g=0 greedy N=1024
+arm             offered realized accepted rejected   unused   clipUn refuse% rows=com+ dOff/waste       qMB  srcNone   srcSuf   srcLrn
+ordinary              0        0        0        0        0        0    0.00        OK    0.0000     0.000     8192        0        0
+suffix_default     5782     5782     2883      390     2509        0   11.92        OK    0.0432   349.160     4852      331      126
+learned_k3        24335    24335     2653     1682    20000        0   38.80        OK    0.2388  1929.258     3770      320     1449
+best2             24335    24335     2653     1682    20000        0   38.80        OK    0.2388  1929.258     3770      320     1449
+rotation           1536     1536      688       86      762        0   11.11        OK    0.0000     0.000     7408       96        0
+SRC ordinary       none=8192 suffix=0 learned=0 fin=[1024..1024] tail=0.000s active=[8..8]
+SRC suffix_default none=4852 suffix=331 learned=126 fin=[213..953] tail=88.120s active=[1..8]
+SRC learned_k3     none=3770 suffix=320 learned=1449 fin=[209..969] tail=113.868s active=[1..8]
+SRC best2          none=3770 suffix=320 learned=1449 fin=[209..969] tail=113.868s active=[1..8]
+SRC rotation       none=7408 suffix=96 learned=0 fin=[929..958] tail=3.101s active=[1..8]
+POSTTERM clear_pending_mutant_digest_diff=1 PASS(detected)
+POSTTERM finished_plan_empty=1 PASS
+PREFIX400_IN_1024_MISMATCH=0 (expect 0)
+NOCLIP_MUTANT g=.2 N=400 commits=[400..401] streams_over=4 rows=10949 (clipped baseline rows below)
+CLIPPED_CONTROL g=.2 N=400 commits=[400..400] rows=10929
+K3_ONLY_CAP3 learned_offers=59 learned_src=36 suffix_src=128 learned_at_active>3=0 (must be 0)
+SUFFIX_DEFAULT learned_at_active>3=0 (must be 0)
+
+===== G SWEEP GREEDY (all arms, exact N) =====
+g        arm                N  steps    rows  r/comm   elap_s  ms/comm agg_t/s  w10act  w10glb  refus%  tail_s
+0.00     ordinary         400    400    3200  1.0000   46.296  14.4675   69.12    86.0    86.0    0.00   0.000
+0.00     suffix_default   400    378    4254  1.3294   46.332  14.4788   69.07    68.0     0.0   12.58  34.333
+0.00     learned_k3       400    386   11051  3.4534   62.694  19.5919   51.04    24.0     0.0   43.71  42.245
+0.00     best2            400    386   11051  3.4534   62.694  19.5919   51.04    24.0     0.0   43.71  42.245
+0.00     rotation         400    384    3437  1.0741   45.173  14.1164   70.84    83.0    74.0   11.48   1.519
+0.00     ordinary        1024   1024    8192  1.0000  118.518  14.4675   69.12    86.0    86.0    0.00   0.000
+0.00     suffix_default  1024    953   11091  1.3539  118.163  14.4242   69.33    64.0     0.0   11.92  88.120
+0.00     learned_k3      1024    969   29874  3.6467  161.513  19.7159   50.72    23.0     0.0   38.80 113.868
+0.00     best2           1024    969   29874  3.6467  161.513  19.7159   50.72    23.0     0.0   38.80 113.868
+0.00     rotation        1024    958    9040  1.1035  113.625  13.8702   72.10    80.0    59.0   11.11   3.101
+0.20     ordinary         400    400    3200  1.0000   46.296  14.4675   69.12    86.0    86.0    0.00   0.000
+0.20     suffix_default   400    386    4158  1.2994   47.064  14.7076   67.99    69.0     0.0   13.79  35.173
+0.20     learned_k3       400    377   10929  3.4153   61.998  19.3743   51.61    25.0     0.0   43.41  41.324
+0.20     best2            400    371   10925  3.4141   61.599  19.2498   51.95    25.0     0.0   43.26  41.035
+0.20     rotation         400    388    3420  1.0688   45.538  14.2305   70.27    83.0    74.0   12.23   1.485
+0.20     ordinary        1024   1024    8192  1.0000  118.518  14.4675   69.12    86.0    86.0    0.00   0.000
+0.20     suffix_default  1024    973   10906  1.3313  120.096  14.6601   68.21    64.0     0.0   12.43  89.293
+0.20     learned_k3      1024    952   28979  3.5375  159.361  19.4533   51.41    22.0     0.0   39.58 111.467
+0.20     best2           1024    934   29170  3.5608  158.395  19.3353   51.72    22.0     0.0   39.25 109.699
+0.20     rotation        1024    980    9020  1.1011  115.780  14.1333   70.75    80.0    54.0   12.76   3.608
+0.40     ordinary         400    400    3200  1.0000   46.296  14.4675   69.12    86.0    86.0    0.00   0.000
+0.40     suffix_default   400    389    3813  1.1916   46.502  14.5318   68.81    73.0     0.0   10.23  34.956
+0.40     learned_k3       400    355    8544  2.6700   55.611  17.3786   57.54    29.0     0.0   44.76  39.454
+0.40     best2            400    334    8732  2.7287   54.286  16.9644   58.95    28.0     0.0   43.15  37.417
+0.40     rotation         400    392    3361  1.0503   45.819  14.3185   69.84    84.0    69.0   11.90   1.990
+0.40     ordinary        1024   1024    8192  1.0000  118.518  14.4675   69.12    86.0    86.0    0.00   0.000
+0.40     suffix_default  1024    975   10398  1.2693  118.938  14.5187   68.88    70.0     0.0   12.56  84.605
+0.40     learned_k3      1024    899   24148  2.9478  146.121  17.8370   56.06    24.0     0.0   43.15 102.624
+0.40     best2           1024    837   23985  2.9279  140.572  17.1597   58.28    22.0     0.0   40.90  96.975
+0.40     rotation        1024    991    8742  1.0671  116.323  14.1995   70.42    83.0    77.0   13.16   1.373
+0.60     ordinary         400    400    3200  1.0000   46.296  14.4675   69.12    86.0    86.0    0.00   0.000
+0.60     suffix_default   400    400    3446  1.0769   46.835  14.6359   68.33    79.0     0.0    8.70  29.296
+0.60     learned_k3       400    333    7189  2.2466   51.568  16.1151   62.05    55.0     0.0   45.82  31.615
+0.60     best2            400    278    7214  2.2544   47.443  14.8258   67.45    55.0     0.0   37.34  28.962
+0.60     rotation         400    400    3246  1.0144   46.388  14.4962   68.98    85.0    72.0    9.09   1.752
+0.60     ordinary        1024   1024    8192  1.0000  118.518  14.4675   69.12    86.0    86.0    0.00   0.000
+0.60     suffix_default  1024   1005    9122  1.1135  118.811  14.5033   68.95    75.0     0.0   10.39  74.900
+0.60     learned_k3      1024    844   19458  2.3752  133.197  16.2594   61.50    41.0     0.0   43.97  82.176
+0.60     best2           1024    712   19496  2.3799  122.884  15.0004   66.66    36.0     0.0   36.91  73.514
+0.60     rotation        1024   1019    8367  1.0214  118.368  14.4492   69.21    85.0    76.0   15.62   1.191
+
+===== SAMPLED g=0.2 N=400/1024 pos-keyed (exact tape draws) =====
+arm                N  steps    rows   elap_s  ms/comm  agg_t/s   w10act  p99gap  maxstl   drift   modal%
+ordinary         400    400    3200   46.296  14.4675    69.12     86.0  0.1157  0.1157       0   85.56
+suffix_default   400    397    5007   49.704  15.5325    64.38     73.0  0.1796  0.2115       9   85.53
+learned_k3       400    391    8343   58.162  18.1757    55.02     54.0  0.3805  0.7923     206   84.88
+best2            400    395    8165   58.246  18.2019    54.94     56.0  0.3852  0.7923     202   84.53
+rotation         400    397    3514   46.623  14.5698    68.64     83.0  0.1477  0.1796       0   85.56
+ordinary        1024   1024    8192  118.518  14.4675    69.12     86.0  0.1157  0.1157       0   85.17
+suffix_default  1024   1012   13888  129.135  15.7635    63.44     70.0  0.1796  0.2435      11   85.16
+learned_k3      1024   1001   23893  153.664  18.7578    53.31     43.0  0.3852  0.7923     528   85.23
+best2           1024    994   23724  152.604  18.6284    53.68     45.0  0.4670  0.7923     511   85.23
+rotation        1024   1011    9317  119.466  14.5832    68.57     82.0  0.1477  0.1796       0   85.17
+
+===== SAMPLED g=0.2 V step-keyed RNG drift vs pos-keyed tape =====
+arm                N    drift   drift%   elap_s   w10act
+ordinary         400        0    0.00%   46.296     86.0
+suffix_default   400      803   25.09%   49.582     72.0
+learned_k3       400      786   24.56%   59.124     49.0
+best2            400      766   23.94%   58.659     50.0
+rotation         400      770   24.06%   46.248     83.0
+ordinary        1024        0    0.00%  118.518     86.0
+suffix_default  1024     2170   26.49%  126.912     68.0
+learned_k3      1024     2154   26.29%  157.321     41.0
+best2           1024     2121   25.89%  156.699     42.0
+rotation        1024     2099   25.62%  118.685     80.0
+
+===== COST SENSITIVITY (g=0.2 greedy; elapsed_s / ms per commit / w10act / agg t/s) =====
+COST g=0.0 N=400 base rho=.02   | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.332s 14.479ms 4254 68.0 | learned_k3 62.694s 19.592ms 11051 24.0 | best2 62.694s 19.592ms 11051 24.0 | rotation 45.173s 14.116ms 3437 83.0
+COST g=0.0 N=400 rho=.005       | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 44.470s 13.897ms 4254 80.0 | learned_k3 49.700s 15.531ms 11051 62.0 | best2 49.700s 15.531ms 11051 62.0 | rotation 44.647s 13.952ms 3437 85.0
+COST g=0.0 N=400 rho=.10        | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 52.071s 16.272ms 4254 39.0 | learned_k3 102.735s 32.105ms 11051 5.0 | best2 102.735s 32.105ms 11051 5.0 | rotation 46.791s 14.622ms 3437 75.0
+COST g=0.0 N=400 draftR=0       | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.299s 14.468ms 4254 68.0 | learned_k3 62.137s 19.418ms 11051 24.0 | best2 62.137s 19.418ms 11051 24.0 | rotation 45.173s 14.116ms 3437 83.0
+COST g=0.0 N=400 draftR=1       | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.394s 14.498ms 4254 68.0 | learned_k3 63.729s 19.915ms 11051 24.0 | best2 63.729s 19.915ms 11051 24.0 | rotation 45.173s 14.116ms 3437 83.0
+COST g=0.0 N=400 q=0            | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.238s 14.449ms 4254 68.0 | learned_k3 61.123s 19.101ms 11051 25.0 | best2 61.123s 19.101ms 11051 25.0 | rotation 45.173s 14.116ms 3437 83.0
+COST g=0.0 N=400 q=2x           | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.427s 14.508ms 4254 68.0 | learned_k3 64.265s 20.083ms 11051 24.0 | best2 64.265s 20.083ms 11051 24.0 | rotation 45.173s 14.116ms 3437 83.0
+COST g=0.0 N=400 p8merge        | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.334s 14.479ms 4254 68.0 | learned_k3 62.720s 19.600ms 11051 24.0 | best2 62.720s 19.600ms 11051 24.0 | rotation 45.173s 14.116ms 3437 83.0
+COST g=0.0 N=400 p8+rho=.005    | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 44.471s 13.897ms 4254 80.0 | learned_k3 49.726s 15.539ms 11051 62.0 | best2 49.726s 15.539ms 11051 62.0 | rotation 44.647s 13.952ms 3437 85.0
+COST g=0.0 N=1024 base rho=.02   | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 118.163s 14.424ms 11091 64.0 | learned_k3 161.513s 19.716ms 29874 23.0 | best2 161.513s 19.716ms 29874 23.0 | rotation 113.625s 13.870ms 9040 80.0
+COST g=0.0 N=1024 rho=.005       | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 112.493s 13.732ms 11091 79.0 | learned_k3 125.916s 15.371ms 29874 60.0 | best2 125.916s 15.371ms 29874 60.0 | rotation 111.645s 13.628ms 9040 84.0
+COST g=0.0 N=1024 rho=.10        | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 135.635s 16.557ms 11091 31.0 | learned_k3 271.204s 33.106ms 29874 5.0 | best2 271.204s 33.106ms 29874 5.0 | rotation 119.727s 14.615ms 9040 70.0
+COST g=0.0 N=1024 draftR=0       | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 117.915s 14.394ms 11091 64.0 | learned_k3 160.147s 19.549ms 29874 23.0 | best2 160.147s 19.549ms 29874 23.0 | rotation 113.625s 13.870ms 9040 80.0
+COST g=0.0 N=1024 draftR=1       | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 118.622s 14.480ms 11091 64.0 | learned_k3 164.050s 20.026ms 29874 23.0 | best2 164.050s 20.026ms 29874 23.0 | rotation 113.625s 13.870ms 9040 80.0
+COST g=0.0 N=1024 q=0            | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 117.466s 14.339ms 11091 64.0 | learned_k3 157.663s 19.246ms 29874 23.0 | best2 157.663s 19.246ms 29874 23.0 | rotation 113.625s 13.870ms 9040 80.0
+COST g=0.0 N=1024 q=2x           | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 118.859s 14.509ms 11091 64.0 | learned_k3 165.363s 20.186ms 29874 23.0 | best2 165.363s 20.186ms 29874 23.0 | rotation 113.625s 13.870ms 9040 80.0
+COST g=0.0 N=1024 p8merge        | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 118.168s 14.425ms 11091 64.0 | learned_k3 161.576s 19.724ms 29874 23.0 | best2 161.576s 19.724ms 29874 23.0 | rotation 113.625s 13.870ms 9040 80.0
+COST g=0.0 N=1024 p8+rho=.005    | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 112.498s 13.733ms 11091 79.0 | learned_k3 125.979s 15.378ms 29874 60.0 | best2 125.979s 15.378ms 29874 60.0 | rotation 111.645s 13.628ms 9040 84.0
+COST g=0.2 N=400 base rho=.02   | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 47.064s 14.708ms 4158 69.0 | learned_k3 61.998s 19.374ms 10929 25.0 | best2 61.599s 19.250ms 10925 25.0 | rotation 45.538s 14.231ms 3420 83.0
+COST g=0.2 N=400 rho=.005       | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 45.342s 14.169ms 4158 81.0 | learned_k3 48.755s 15.236ms 10929 64.0 | best2 48.143s 15.045ms 10925 66.0 | rotation 45.083s 14.088ms 3420 85.0
+COST g=0.2 N=400 rho=.10        | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 52.372s 16.366ms 4158 43.0 | learned_k3 102.806s 32.127ms 10929 5.0 | best2 103.065s 32.208ms 10925 5.0 | rotation 46.939s 14.668ms 3420 77.0
+COST g=0.2 N=400 draftR=0       | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.998s 14.687ms 4158 69.0 | learned_k3 61.324s 19.164ms 10929 26.0 | best2 60.871s 19.022ms 10925 26.0 | rotation 45.538s 14.231ms 3420 83.0
+COST g=0.2 N=400 draftR=1       | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 47.187s 14.746ms 4158 69.0 | learned_k3 63.250s 19.765ms 10929 25.0 | best2 62.952s 19.673ms 10925 25.0 | rotation 45.538s 14.231ms 3420 83.0
+COST g=0.2 N=400 q=0            | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 46.877s 14.649ms 4158 69.0 | learned_k3 60.098s 18.781ms 10929 26.0 | best2 59.546s 18.608ms 10925 26.0 | rotation 45.538s 14.231ms 3420 83.0
+COST g=0.2 N=400 q=2x           | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 47.251s 14.766ms 4158 69.0 | learned_k3 63.897s 19.968ms 10929 25.0 | best2 63.652s 19.891ms 10925 25.0 | rotation 45.538s 14.231ms 3420 83.0
+COST g=0.2 N=400 p8merge        | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 47.067s 14.708ms 4158 69.0 | learned_k3 62.030s 19.384ms 10929 25.0 | best2 61.633s 19.260ms 10925 25.0 | rotation 45.538s 14.231ms 3420 83.0
+COST g=0.2 N=400 p8+rho=.005    | ordinary 46.296s 14.468ms 3200 86.0 | suffix_default 45.344s 14.170ms 4158 81.0 | learned_k3 48.786s 15.246ms 10929 64.0 | best2 48.177s 15.055ms 10925 66.0 | rotation 45.083s 14.088ms 3420 85.0
+COST g=0.2 N=1024 base rho=.02   | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 120.096s 14.660ms 10906 64.0 | learned_k3 159.361s 19.453ms 28979 22.0 | best2 158.395s 19.335ms 29170 22.0 | rotation 115.780s 14.133ms 9020 80.0
+COST g=0.2 N=1024 rho=.005       | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 114.701s 14.002ms 10906 80.0 | learned_k3 123.897s 15.124ms 28979 61.0 | best2 122.125s 14.908ms 29170 63.0 | rotation 114.082s 13.926ms 9020 84.0
+COST g=0.2 N=1024 rho=.10        | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 136.719s 16.689ms 10906 35.0 | learned_k3 268.643s 32.793ms 28979 5.0 | best2 270.158s 32.978ms 29170 5.0 | rotation 121.013s 14.772ms 9020 69.0
+COST g=0.2 N=1024 draftR=0       | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 119.768s 14.620ms 10906 64.0 | learned_k3 157.647s 19.244ms 28979 23.0 | best2 156.563s 19.112ms 29170 23.0 | rotation 115.780s 14.133ms 9020 80.0
+COST g=0.2 N=1024 draftR=1       | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 120.704s 14.734ms 10906 64.0 | learned_k3 162.546s 19.842ms 28979 22.0 | best2 161.797s 19.751ms 29170 22.0 | rotation 115.780s 14.133ms 9020 80.0
+COST g=0.2 N=1024 q=0            | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 119.173s 14.547ms 10906 64.0 | learned_k3 154.529s 18.863ms 28979 23.0 | best2 153.232s 18.705ms 29170 23.0 | rotation 115.780s 14.133ms 9020 80.0
+COST g=0.2 N=1024 q=2x           | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 121.019s 14.773ms 10906 64.0 | learned_k3 164.193s 20.043ms 28979 22.0 | best2 163.557s 19.965ms 29170 21.0 | rotation 115.780s 14.133ms 9020 80.0
+COST g=0.2 N=1024 p8merge        | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 120.102s 14.661ms 10906 64.0 | learned_k3 159.439s 19.463ms 28979 22.0 | best2 158.478s 19.345ms 29170 22.0 | rotation 115.780s 14.133ms 9020 80.0
+COST g=0.2 N=1024 p8+rho=.005    | ordinary 118.518s 14.468ms 8192 86.0 | suffix_default 114.707s 14.002ms 10906 80.0 | learned_k3 123.975s 15.134ms 28979 61.0 | best2 122.208s 14.918ms 29170 63.0 | rotation 114.082s 13.926ms 9020 84.0
+
+===== ELAPSED DECOMPOSITION PER COMMIT (g=0.2 greedy N=1024, base rho=.02) =====
+arm            ms/comm    fixed      row    draft        q    merge      sum   rows/c
+ordinary       14.4675  12.4720   1.9955   0.0000   0.0000   0.0000  14.4675   1.0000
+suffix_default 14.6601  11.8508   2.6566   0.0400   0.1127   0.0000  14.6601   1.3313
+learned_k3     19.4533  11.5950   7.0591   0.2093   0.5898   0.0000  19.4533   3.5375
+best2          19.3353  11.3758   7.1056   0.2236   0.6302   0.0000  19.3353   3.5608
+rotation       14.1333  11.9361   2.1972   0.0000   0.0000   0.0000  14.1333   1.1011
+
+P8_HOST_MERGE_ADDON g=.2 N=1024 calls/merge_s (illustrative, host merge only):
+  ordinary       calls=0 merge_s=0.0000
+  suffix_default calls=106 merge_s=0.0064
+  learned_k3     calls=828 merge_s=0.0774
+  best2          calls=853 merge_s=0.0831
+  rotation       calls=0 merge_s=0.0000
+
+===== VERDICT SUMMARY base g=0.2 greedy N=1024 =====
+arm              elap_s  ms/comm  agg_t/s   w10act     rows   tail_s
+ordinary        118.518  14.4675    69.12     86.0     8192    0.000
+suffix_default  120.096  14.6601    68.21     64.0    10906   89.293
+learned_k3      159.361  19.4533    51.41     22.0    28979  111.467
+best2           158.395  19.3353    51.72     22.0    29170  109.699
+rotation        115.780  14.1333    70.75     80.0     9020    3.608
+
+CONTROL_FAILURES=0; RESULT: PASS

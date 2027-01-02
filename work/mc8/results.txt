@@ -1,0 +1,274 @@
+mc8 Engram legal-order replay -- COUNTS ONLY, no speed claim
+device model: parallel latency L per read at queue depth QD, optional serial transfer channel
+consumer model: chunk c of Engram layer 0 needed at A+S+c*Gc; layer 1 at A+14S+c*Gc
+every device and consumer number below is an ASSUMPTION, not a measurement
+
+layout rank=1 cols=2,5,9,12,15,16,19,22
+  engram_layer=0 local_rows=128002200 blocks=8533480 row_limit=128002200 file_bytes=34953134080
+  engram_layer=1 local_rows=128005700 blocks=8533714 row_limit=128005710 file_bytes=34954092544
+rank=0 cols_L0_sum_rows=128001934 cols_L1_sum_rows=128005438
+rank=1 cols_L0_sum_rows=128002200 cols_L1_sum_rows=128005700
+rank=2 cols_L0_sum_rows=128002034 cols_L1_sum_rows=128005544
+
+host_hash_cost rows=8192 ns_per_row=88.2 checksum=75498972251242 (dev CPU, NOT the target; 48 modulos per row)
+
+arm=solo8192-baseline sessions=1 history=409600 prefill_rows_step=8192 decode_rows_step=0 qd=64 lat_ns=100000 lead=0 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=0
+  steps=50 total_rows=409600
+  L0 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=3275929 dup_row_requests=871
+  L0 blocks_needed=3264307 submitted=3264307 from_lead=0 compulsory_distinct_blocks=2720821 dup_block_reads=543486 scatter_copies=3276800
+  L0 bytes_read=13370601472 peak_inflight_bytes=262144 mean_inflight_bytes=262015 device_ns=5103000000
+  L0 late_tokens=409600 late_chunks=1600 stall_ns=5103000000 stall_first_chunk_ns=160000000
+  L0 compulsory_over_submitted=0.833506
+  L0 per_step: first_chunk_ready_ns=3200000 device_busy_ns=102060000
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3200000 ns per step;
+       whole read set is free if GPU work per step >= 102060000 ns
+  L1 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=3275990 dup_row_requests=810
+  L1 blocks_needed=3264164 submitted=3264164 from_lead=0 compulsory_distinct_blocks=2720518 dup_block_reads=543646 scatter_copies=3276800
+  L1 bytes_read=13370015744 peak_inflight_bytes=262144 mean_inflight_bytes=261993 device_ns=5103200000
+  L1 late_tokens=409600 late_chunks=1600 stall_ns=5103200000 stall_first_chunk_ns=160000000
+  L1 compulsory_over_submitted=0.833450
+  L1 per_step: first_chunk_ready_ns=105260000 device_busy_ns=102064000
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 105260000 ns per step;
+       whole read set is free if GPU work per step >= 102064000 ns
+  lead_submitted=0 lead_hits=0
+
+arm=solo8192-lead8192 sessions=1 history=409600 prefill_rows_step=8192 decode_rows_step=0 qd=64 lat_ns=100000 lead=8192 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=0
+  steps=50 total_rows=409600
+  L0 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=3275929 dup_row_requests=871
+  L0 blocks_needed=3264307 submitted=3259706 from_lead=4601 compulsory_distinct_blocks=2717093 dup_block_reads=542613 scatter_copies=3276800
+  L0 bytes_read=13351755776 peak_inflight_bytes=262144 mean_inflight_bytes=262143 device_ns=5095600000
+  L0 late_tokens=409600 late_chunks=1600 stall_ns=5100500000 stall_first_chunk_ns=164900000
+  L0 compulsory_over_submitted=0.833539
+  L0 per_step: first_chunk_ready_ns=3298000 device_busy_ns=101912000
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3298000 ns per step;
+       whole read set is free if GPU work per step >= 101912000 ns
+  L1 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=3275990 dup_row_requests=810
+  L1 blocks_needed=3264164 submitted=3262836 from_lead=1328 compulsory_distinct_blocks=2719515 dup_block_reads=543321 scatter_copies=3276800
+  L1 bytes_read=13364576256 peak_inflight_bytes=262144 mean_inflight_bytes=262142 device_ns=5100300000
+  L1 late_tokens=409600 late_chunks=1600 stall_ns=5100300000 stall_first_chunk_ns=160000000
+  L1 compulsory_over_submitted=0.833482
+  L1 per_step: first_chunk_ready_ns=105210000 device_busy_ns=102006000
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 105210000 ns per step;
+       whole read set is free if GPU work per step >= 102006000 ns
+  lead_submitted=5929 lead_hits=5929
+
+arm=solo8192-allunique-control sessions=1 history=409600 prefill_rows_step=8192 decode_rows_step=0 qd=64 lat_ns=100000 lead=0 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=1
+  steps=50 total_rows=409600
+  L0 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=3276800 dup_row_requests=0
+  L0 blocks_needed=3276800 submitted=3276800 from_lead=0 compulsory_distinct_blocks=3276800 dup_block_reads=0 scatter_copies=3276800
+  L0 bytes_read=13421772800 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=5120000000
+  L0 late_tokens=409600 late_chunks=1600 stall_ns=5120000000 stall_first_chunk_ns=160000000
+  L0 compulsory_over_submitted=1.000000
+  L0 per_step: first_chunk_ready_ns=3200000 device_busy_ns=102400000
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3200000 ns per step;
+       whole read set is free if GPU work per step >= 102400000 ns
+  L1 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=3276800 dup_row_requests=0
+  L1 blocks_needed=3276800 submitted=3276800 from_lead=0 compulsory_distinct_blocks=3276800 dup_block_reads=0 scatter_copies=3276800
+  L1 bytes_read=13421772800 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=5120000000
+  L1 late_tokens=409600 late_chunks=1600 stall_ns=5120000000 stall_first_chunk_ns=160000000
+  L1 compulsory_over_submitted=1.000000
+  L1 per_step: first_chunk_ready_ns=105600000 device_busy_ns=102400000
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 105600000 ns per step;
+       whole read set is free if GPU work per step >= 102400000 ns
+  lead_submitted=0 lead_hits=0
+
+arm=solo8192-repetitive-control sessions=1 history=409600 prefill_rows_step=8192 decode_rows_step=0 qd=64 lat_ns=100000 lead=0 tier1=0 merge=0 urgency=0 repetitive=1 all_unique=0
+  steps=50 total_rows=409600
+  L0 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=25617 dup_row_requests=3251183
+  L0 blocks_needed=25617 submitted=25617 from_lead=0 compulsory_distinct_blocks=529 dup_block_reads=25088 scatter_copies=3276800
+  L0 bytes_read=104927232 peak_inflight_bytes=262144 mean_inflight_bytes=261664 device_ns=40100000
+  L0 late_tokens=409600 late_chunks=1600 stall_ns=40100000 stall_first_chunk_ns=40100000
+  L0 compulsory_over_submitted=0.020650
+  L0 per_step: first_chunk_ready_ns=802000 device_busy_ns=802000
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 802000 ns per step;
+       whole read set is free if GPU work per step >= 802000 ns
+  L1 requests=3276800 cold=3276800 tier1_served=0 distinct_rows=25617 dup_row_requests=3251183
+  L1 blocks_needed=25617 submitted=25617 from_lead=0 compulsory_distinct_blocks=529 dup_block_reads=25088 scatter_copies=3276800
+  L1 bytes_read=104927232 peak_inflight_bytes=262144 mean_inflight_bytes=261664 device_ns=40100000
+  L1 late_tokens=409600 late_chunks=1600 stall_ns=40100000 stall_first_chunk_ns=40100000
+  L1 compulsory_over_submitted=0.020650
+  L1 per_step: first_chunk_ready_ns=1604000 device_busy_ns=802000
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 1604000 ns per step;
+       whole read set is free if GPU work per step >= 802000 ns
+  lead_submitted=0 lead_hits=0
+
+measured_requests_per_block=1.0038 (cold baseline)
+
+arm=mixed512-baseline sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=0 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=0
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630203 dup_row_requests=453
+  L0 blocks_needed=26624324 submitted=26624324 from_lead=0 compulsory_distinct_blocks=8156756 dup_block_reads=18467568 scatter_copies=26630656
+  L0 bytes_read=109053231104 peak_inflight_bytes=262144 mean_inflight_bytes=262082 device_ns=41610400000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L0 compulsory_over_submitted=0.306365
+  L0 per_step: first_chunk_ready_ns=3200000 device_busy_ns=6397663
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3200000 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  L1 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630237 dup_row_requests=419
+  L1 blocks_needed=26624258 submitted=26624258 from_lead=0 compulsory_distinct_blocks=8156516 dup_block_reads=18467742 scatter_copies=26630656
+  L1 bytes_read=109052960768 peak_inflight_bytes=262144 mean_inflight_bytes=262081 device_ns=41610400000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L1 compulsory_over_submitted=0.306357
+  L1 per_step: first_chunk_ready_ns=9597663 device_busy_ns=6397663
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9597663 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  lead_submitted=0 lead_hits=0
+
+arm=mixed512-lead256 sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=256 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=0
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630203 dup_row_requests=453
+  L0 blocks_needed=26624324 submitted=26546403 from_lead=77921 compulsory_distinct_blocks=8152877 dup_block_reads=18393526 scatter_copies=26630656
+  L0 bytes_read=108734066688 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=41527300000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=42177600000 stall_first_chunk_ns=21380800000
+  L0 compulsory_over_submitted=0.307118
+  L0 per_step: first_chunk_ready_ns=3287331 device_busy_ns=6384886
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3287331 ns per step;
+       whole read set is free if GPU work per step >= 6384886 ns
+  L1 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630237 dup_row_requests=419
+  L1 blocks_needed=26624258 submitted=26598738 from_lead=25520 compulsory_distinct_blocks=8155294 dup_block_reads=18443444 scatter_copies=26630656
+  L1 bytes_read=108948430848 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=41609100000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41609100000 stall_first_chunk_ns=20812400000
+  L1 compulsory_over_submitted=0.306605
+  L1 per_step: first_chunk_ready_ns=9684809 device_busy_ns=6397463
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9684809 ns per step;
+       whole read set is free if GPU work per step >= 6397463 ns
+  lead_submitted=478305 lead_hits=103441
+
+arm=mixed512-lead504 sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=504 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=0
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630203 dup_row_requests=453
+  L0 blocks_needed=26624324 submitted=26546382 from_lead=77942 compulsory_distinct_blocks=8152655 dup_block_reads=18393727 scatter_copies=26630656
+  L0 bytes_read=108733980672 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=41527300000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=42177600000 stall_first_chunk_ns=21456900000
+  L0 compulsory_over_submitted=0.307110
+  L0 per_step: first_chunk_ready_ns=3299031 device_busy_ns=6384886
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3299031 ns per step;
+       whole read set is free if GPU work per step >= 6384886 ns
+  L1 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630237 dup_row_requests=419
+  L1 blocks_needed=26624258 submitted=26598739 from_lead=25519 compulsory_distinct_blocks=8155242 dup_block_reads=18443497 scatter_copies=26630656
+  L1 bytes_read=108948434944 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=41609100000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41609100000 stall_first_chunk_ns=20812800000
+  L1 compulsory_over_submitted=0.306603
+  L1 per_step: first_chunk_ready_ns=9684871 device_busy_ns=6397463
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9684871 ns per step;
+       whole read set is free if GPU work per step >= 6397463 ns
+  lead_submitted=478325 lead_hits=103461
+
+arm=mixed512-merged-layers sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=0 tier1=0 merge=1 urgency=0 repetitive=0 all_unique=0
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630203 dup_row_requests=453
+  L0 blocks_needed=26624324 submitted=26624324 from_lead=0 compulsory_distinct_blocks=8156756 dup_block_reads=18467568 scatter_copies=26630656
+  L0 bytes_read=109053231104 peak_inflight_bytes=262144 mean_inflight_bytes=262081 device_ns=83220800000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L0 compulsory_over_submitted=0.306365
+  L0 per_step: first_chunk_ready_ns=3200000 device_busy_ns=12795326
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3200000 ns per step;
+       whole read set is free if GPU work per step >= 12795326 ns
+  L1 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630237 dup_row_requests=419
+  L1 blocks_needed=26624258 submitted=26624258 from_lead=0 compulsory_distinct_blocks=8156516 dup_block_reads=18467742 scatter_copies=26630656
+  L1 bytes_read=109052960768 peak_inflight_bytes=262144 mean_inflight_bytes=262081 device_ns=83220800000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L1 compulsory_over_submitted=0.306357
+  L1 per_step: first_chunk_ready_ns=9597663 device_busy_ns=12795326
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9597663 ns per step;
+       whole read set is free if GPU work per step >= 12795326 ns
+  lead_submitted=0 lead_hits=0
+
+arm=mixed512-urgency sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=0 tier1=0 merge=0 urgency=1 repetitive=0 all_unique=0
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630203 dup_row_requests=453
+  L0 blocks_needed=26624324 submitted=26624324 from_lead=0 compulsory_distinct_blocks=8156756 dup_block_reads=18467568 scatter_copies=26630656
+  L0 bytes_read=109053231104 peak_inflight_bytes=262144 mean_inflight_bytes=262082 device_ns=41610400000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=21463200000
+  L0 compulsory_over_submitted=0.306365
+  L0 per_step: first_chunk_ready_ns=3300000 device_busy_ns=6397663
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3300000 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  L1 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630237 dup_row_requests=419
+  L1 blocks_needed=26624258 submitted=26624258 from_lead=0 compulsory_distinct_blocks=8156516 dup_block_reads=18467742 scatter_copies=26630656
+  L1 bytes_read=109052960768 peak_inflight_bytes=262144 mean_inflight_bytes=262081 device_ns=41610400000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=21463200000
+  L1 compulsory_over_submitted=0.306357
+  L1 per_step: first_chunk_ready_ns=9697663 device_busy_ns=6397663
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9697663 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  lead_submitted=0 lead_hits=0
+
+arm=mixed512-allunique-control sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=0 tier1=0 merge=0 urgency=0 repetitive=0 all_unique=1
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630656 dup_row_requests=0
+  L0 blocks_needed=26630656 submitted=26630656 from_lead=0 compulsory_distinct_blocks=8533480 dup_block_reads=18097176 scatter_copies=26630656
+  L0 bytes_read=109079166976 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=41610400000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L0 compulsory_over_submitted=0.320438
+  L0 per_step: first_chunk_ready_ns=3200000 device_busy_ns=6397663
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3200000 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  L1 requests=26630656 cold=26630656 tier1_served=0 distinct_rows=26630656 dup_row_requests=0
+  L1 blocks_needed=26630656 submitted=26630656 from_lead=0 compulsory_distinct_blocks=8533714 dup_block_reads=18096942 scatter_copies=26630656
+  L1 bytes_read=109079166976 peak_inflight_bytes=262144 mean_inflight_bytes=262144 device_ns=41610400000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L1 compulsory_over_submitted=0.320447
+  L1 per_step: first_chunk_ready_ns=9597663 device_busy_ns=6397663
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9597663 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  lead_submitted=0 lead_hits=0
+
+arm=mixed512-tier1-1M sessions=8 history=409600 prefill_rows_step=504 decode_rows_step=8 qd=64 lat_ns=100000 lead=0 tier1=1000000 merge=0 urgency=0 repetitive=0 all_unique=0
+  steps=6504 total_rows=3328832
+  L0 requests=26630656 cold=26602451 tier1_served=28205 distinct_rows=26601998 dup_row_requests=453
+  L0 blocks_needed=26596132 submitted=26596132 from_lead=0 compulsory_distinct_blocks=8156756 dup_block_reads=18439376 scatter_copies=26602451
+  L0 bytes_read=108937756672 peak_inflight_bytes=262144 mean_inflight_bytes=261804 device_ns=41610400000
+  L0 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L0 compulsory_over_submitted=0.306690
+  L0 per_step: first_chunk_ready_ns=3200000 device_busy_ns=6397663
+  L0 breakeven: first chunk is free if GPU work before model layer 1 >= 3200000 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  L1 requests=26630656 cold=26602270 tier1_served=28386 distinct_rows=26601851 dup_row_requests=419
+  L1 blocks_needed=26595887 submitted=26595887 from_lead=0 compulsory_distinct_blocks=8156516 dup_block_reads=18439371 scatter_copies=26602270
+  L1 bytes_read=108936753152 peak_inflight_bytes=262144 mean_inflight_bytes=261802 device_ns=41610400000
+  L1 late_tokens=3328832 late_chunks=13008 stall_ns=41610400000 stall_first_chunk_ns=20812800000
+  L1 compulsory_over_submitted=0.306683
+  L1 per_step: first_chunk_ready_ns=9597663 device_busy_ns=6397663
+  L1 breakeven: first chunk is free if GPU work before model layer 14 >= 9597663 ns per step;
+       whole read set is free if GPU work per step >= 6397663 ns
+  lead_submitted=0 lead_hits=0
+
+--- consumer-model sweep (mixed 512-row steps, 8 sessions, history=51200) ---
+layer_ns  arm                 L0_first_chunk_ns  L0_last_chunk_ns  L0_stall_ns  L0_late_tokens  L1_first_chunk_ns  L1_stall_ns
+0         mixed512-baseline   3200000            6374510            6374510      416128          9574510            6374510
+0         mixed512-lead504    3299265            6461029            6461029      416128          9661029            6374387
+0         mixed512-merged     3200000            6374510            6374510      416128          9574510            6374510
+0         mixed512-urgency    3300000            6374510            6374510      416128          9674510            6374510
+1000000   mixed512-baseline   3200000            6374510            5374510      416128          9574510            0
+1000000   mixed512-lead504    2864583            5631985            4749632      361040          8456985            0
+1000000   mixed512-merged     3200000            6374510            5374510      416128          9574510            0
+1000000   mixed512-urgency    3300000            6374510            5374510      416128          9674510            0
+4000000   mixed512-baseline   3200000            6374510            2376471      206848          9574510            0
+4000000   mixed512-lead504    2776471            5543873            2061765      179456          8332966            0
+4000000   mixed512-merged     3200000            6374510            2376471      206848          9574510            0
+4000000   mixed512-urgency    3300000            6374510            2376471      206848          9674510            0
+16000000  mixed512-baseline   3200000            6374510            0            0               9574510            0
+16000000  mixed512-lead504    2776471            5543873            0            0               8332966            0
+16000000  mixed512-merged     3200000            6374510            0            0               9574510            0
+16000000  mixed512-urgency    3300000            6374510            0            0               9674510            0
+64000000  mixed512-baseline   3200000            6374510            0            0               9574510            0
+64000000  mixed512-lead504    2776471            5543873            0            0               8332966            0
+64000000  mixed512-merged     3200000            6374510            0            0               9574510            0
+64000000  mixed512-urgency    3300000            6374510            0            0               9674510            0
+
+--- stale request / cancel arm ---
+  cancel_after_submissions=1500 submitted=1500 scattered_before_cancel=1472 discarded_after_cancel=28 published_chunks_before_cancel=0/2
+  inflight_reads_at_cancel=28 inflight_bytes_at_cancel=114688 drain_ns=100000 (the source drains every outstanding read before it breaks)
+  alias_events_during_drain=0 (slots are not reused until the drain completes)
+  rows_left_in_landing_buffer_after_cancel=1472 (scrubbed only by EngramPrefetch::scrub)
+
+--- timeout then reuse (alias) arm ---
+  scenario: qd=64, 5 of 64 reads take 50x latency, deadline reached with them in flight
+  policy_A_source: alias_events=0, subsequent_gathers=HM_TRANSPORT_E_FATAL, engram_available_for_rest_of_process=0
+  policy_B_keepalive: stale_completions=5 misattributed_to_new_blocks=5 row_requests_fed_wrong_page=5
+  detectability: the flat sink records NO row identity (ProgressiveRowSink::set_row is a no-op when rows == nullptr, engram_io.cpp:1627-1629)
+  the only guards are the 16-byte trailing pad and the 8-byte slot pad (engram_io.cpp:1856-1876); a wrong but well-formed Engram page passes both
+  verdict: policy_B alias is SILENT. It would feed wrong Engram rows into the model.
+
+DONE

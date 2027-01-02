@@ -1,0 +1,220 @@
+D189 reproducible command: bash work/d189/run.sh (self-locks limits/4, taskset -c 4)
+g++: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+clang++: clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+=== strict host replay + exhaustive tests: GCC ===
+D189 host strict FP replay: whole-expert 224-group W2 panel vs independent A139 paths
+PASS whole_expert_geometry N=1536 G=224 K=7168 record=5849216 D168_HMNL_v1_header d174_header_rejected
+PASS union_witness disjoint masks S=2/S=4 mode=3 panel==control==oracle==dense
+PASS sign_case modes=4 panel==control==oracle==dense S=2
+PASS preserve_zero_flush modes=4 panel==control==oracle==dense S=2
+PASS tiny_preserve_zero modes=4 S=4 tail_used=1
+PASS status tails scales nonfinite overflow bounds padding valid_code_preflight G_MAX=224
+PASS edges scales0..254 sign-zero/tail S=2 modes=4
+PASS preflight D168 header CRC32 FNV64 padding fields drift two_panels
+PASS exhaustive_row_tails N=1..128,257..320+stride_boundaries S=2/S=4 mode3; selected modes0..3 dense
+PASS exhaustive_k_tails used=1..32 S=2/S=4 tails+preserve+mask-tail; G=1..9; G=224 K_live=7160; G=224 dense modes0..3
+PASS multi_panel ties panels=2 S=2 outputs_equal index_disjoint
+PASS production N=1536 G=224 K=7168 S=2/S=4 patterns 6/7/4 + Ktail used=24 mode3 panel==control==oracle; S=4 midflight cancel all 16 subsets
+PASS exhaustive_cancellation S=2/S=4 all_subsets prestart_rebuild+midflight_commit guards_sentinels
+PASS bitwise cases=677 rows=305638 panel==control==oracle
+=== strict host replay + exhaustive tests: Clang ===
+D189 host strict FP replay: whole-expert 224-group W2 panel vs independent A139 paths
+PASS whole_expert_geometry N=1536 G=224 K=7168 record=5849216 D168_HMNL_v1_header d174_header_rejected
+PASS union_witness disjoint masks S=2/S=4 mode=3 panel==control==oracle==dense
+PASS sign_case modes=4 panel==control==oracle==dense S=2
+PASS preserve_zero_flush modes=4 panel==control==oracle==dense S=2
+PASS tiny_preserve_zero modes=4 S=4 tail_used=1
+PASS status tails scales nonfinite overflow bounds padding valid_code_preflight G_MAX=224
+PASS edges scales0..254 sign-zero/tail S=2 modes=4
+PASS preflight D168 header CRC32 FNV64 padding fields drift two_panels
+PASS exhaustive_row_tails N=1..128,257..320+stride_boundaries S=2/S=4 mode3; selected modes0..3 dense
+PASS exhaustive_k_tails used=1..32 S=2/S=4 tails+preserve+mask-tail; G=1..9; G=224 K_live=7160; G=224 dense modes0..3
+PASS multi_panel ties panels=2 S=2 outputs_equal index_disjoint
+PASS production N=1536 G=224 K=7168 S=2/S=4 patterns 6/7/4 + Ktail used=24 mode3 panel==control==oracle; S=4 midflight cancel all 16 subsets
+PASS exhaustive_cancellation S=2/S=4 all_subsets prestart_rebuild+midflight_commit guards_sentinels
+PASS bitwise cases=677 rows=305638 panel==control==oracle
+=== strict host replay + exhaustive tests: Clang ASan+UBSan ===
+D189 host strict FP replay: whole-expert 224-group W2 panel vs independent A139 paths
+PASS whole_expert_geometry N=1536 G=224 K=7168 record=5849216 D168_HMNL_v1_header d174_header_rejected
+PASS union_witness disjoint masks S=2/S=4 mode=3 panel==control==oracle==dense
+PASS sign_case modes=4 panel==control==oracle==dense S=2
+PASS preserve_zero_flush modes=4 panel==control==oracle==dense S=2
+PASS tiny_preserve_zero modes=4 S=4 tail_used=1
+PASS status tails scales nonfinite overflow bounds padding valid_code_preflight G_MAX=224
+PASS edges scales0..254 sign-zero/tail S=2 modes=4
+PASS preflight D168 header CRC32 FNV64 padding fields drift two_panels
+PASS exhaustive_row_tails N=1..128,257..320+stride_boundaries S=2/S=4 mode3; selected modes0..3 dense
+PASS exhaustive_k_tails used=1..32 S=2/S=4 tails+preserve+mask-tail; G=1..9; G=224 K_live=7160; G=224 dense modes0..3
+PASS multi_panel ties panels=2 S=2 outputs_equal index_disjoint
+PASS production N=1536 G=224 K=7168 S=2/S=4 patterns 6/7/4 + Ktail used=24 mode3 panel==control==oracle; S=4 midflight cancel all 16 subsets
+PASS exhaustive_cancellation S=2/S=4 all_subsets prestart_rebuild+midflight_commit guards_sentinels
+PASS bitwise cases=677 rows=305638 panel==control==oracle
+=== broken union-mask mutant (must FAIL) ===
+FAIL panel vs control N=65 G=9 K=257 S=2 tok=1 row=0 mode=3 want=41100000 got=3f800000
+D189 host strict FP replay: whole-expert 224-group W2 panel vs independent A139 paths
+PASS whole_expert_geometry N=1536 G=224 K=7168 record=5849216 D168_HMNL_v1_header d174_header_rejected
+MUTANT_EXIT_CODE=1
+PASS broken union-mask mutant rejected with expected bit mismatch
+=== accounting ===
+D189 L1/L2 load, granularity, mask, LDS and peak-state accounting
+generated synthetic masks only; no device timing; no real weights
+geometry N=1536 K=7168 G=224 tiles=24 block=256 ss=1536 col_bytes=768 cs=768 block_stride=26112 body=5849088 record=5849216 scale=344064 nibble=5505024 groups_per_wave=28 idle_wave_slots=0
+
+=== mask union / read columns (whole expert G=224 K=7168) ===
+pattern S A_s sumA A_U only1 shared2 ctrl_cols read_cols ctrl_nib_B panel_nib_B saved_nib_B scale_saved_B dense_waste_B forced_cons preserve_only preserve_pad
+overlap_identical      2 3584,3584 7168 3584 0 3584 7168 3584 5505024 2752512 2752512 344064 2752512 0 0 0
+overlap_identical      4 3584,3584,3584,3584 14336 3584 0 3584 14336 3584 11010048 2752512 8257536 1032192 2752512 0 0 0
+rolling_overlap        2 4480,4480 8960 5376 1792 3584 8960 5376 6881280 4128768 2752512 344064 1376256 0 0 0
+rolling_overlap        4 4480,4480,4480,4480 17920 7168 1792 5376 17920 7168 13762560 5505024 8257536 1032192 0 0 0 0
+disjoint_full          2 3584,3584 7168 7168 7168 0 7168 7168 5505024 5505024 0 344064 0 0 0 0
+disjoint_full          4 1792,1792,1792,1792 7168 7168 7168 0 7168 7168 5505024 5505024 0 1032192 0 0 0 0
+disjoint_sparse        4 896,896,896,896 3584 3584 3584 0 3584 3584 2752512 2752512 0 1032192 2752512 0 0 0
+conservative_bits      2 4480,4480 8960 4480 0 4480 8960 4480 6881280 3440640 3440640 344064 2064384 896 0 0
+conservative_bits      4 4480,4480,4480,4480 17920 4480 0 4480 17920 4480 13762560 3440640 10321920 1032192 2064384 896 0 0
+preserve_zero_fixture  2 224,2016 2240 2240 2240 0 8288 6272 6365184 4816896 1548288 344064 688128 0 4032 0
+preserve_zero_fixture  4 224,2016,2016,2016 6272 2240 224 2016 12320 6272 9461760 4816896 4644864 1032192 688128 0 4032 0
+one_sparse_one_dense   2 224,3584 3808 3808 3808 0 3808 3808 2924544 2924544 0 344064 2580480 0 0 0
+forced-read classes: conservative_live_bits=896 cols=688128 B; preserve_zero_only=4032 cols=3096576 B; preserve_padding_tail=8 cols=6144 B (G=224 K_live=7160 last used=24)
+
+=== load expressions per panel launch (24 tiles, S tokens) ===
+Each warp-level expression = one source load across 32 lanes; raw sector/line bytes count each expression's touched 32B sectors/128B lines; uniq = unique bytes in address footprint (128B-aligned bases).
+S pattern site panel_expr panel_lane a139_expr a139_lane warp_req_B raw_sec_B raw_line_B uniq_B uniq_sec_B uniq_line_B saved_expr saved_raw_line_B
+2 overlap_identical      scale      5376    172032    10752    344064    344064     344064      688128    344064     344064      344064       5376         688128
+2 overlap_identical      nibble    86016   2752512   172032   5505024   2752512    2752512    11010048   2752512    2752512     2752512      86016       11010048
+2 overlap_identical      mask      10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 overlap_identical      asc       10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 overlap_identical      act      344064  11010048   344064  11010048   1376256   11010048    44040192     57344      57344       57344          0              0
+4 overlap_identical      scale      5376    172032    21504    688128    344064     344064      688128    344064     344064      344064      16128        2064384
+4 overlap_identical      nibble    86016   2752512   344064  11010048   2752512    2752512    11010048   2752512    2752512     2752512     258048       33030144
+4 overlap_identical      mask      21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 overlap_identical      asc       21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 overlap_identical      act      688128  22020096   688128  22020096   2752512   22020096    88080384    114688     114688      114688          0              0
+2 rolling_overlap        scale      5376    172032    10752    344064    344064     344064      688128    344064     344064      344064       5376         688128
+2 rolling_overlap        nibble   129024   4128768   215040   6881280   4128768    4128768    16515072   4128768    4128768     4128768      86016       11010048
+2 rolling_overlap        mask      10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 rolling_overlap        asc       10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 rolling_overlap        act      344064  11010048   344064  11010048   1376256   11010048    44040192     57344      57344       57344          0              0
+4 rolling_overlap        scale      5376    172032    21504    688128    344064     344064      688128    344064     344064      344064      16128        2064384
+4 rolling_overlap        nibble   172032   5505024   430080  13762560   5505024    5505024    22020096   5505024    5505024     5505024     258048       33030144
+4 rolling_overlap        mask      21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 rolling_overlap        asc       21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 rolling_overlap        act      688128  22020096   688128  22020096   2752512   22020096    88080384    114688     114688      114688          0              0
+2 disjoint_full          scale      5376    172032    10752    344064    344064     344064      688128    344064     344064      344064       5376         688128
+2 disjoint_full          nibble   172032   5505024   172032   5505024   5505024    5505024    22020096   5505024    5505024     5505024          0              0
+2 disjoint_full          mask      10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 disjoint_full          asc       10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 disjoint_full          act      344064  11010048   344064  11010048   1376256   11010048    44040192     57344      57344       57344          0              0
+4 disjoint_full          scale      5376    172032    21504    688128    344064     344064      688128    344064     344064      344064      16128        2064384
+4 disjoint_full          nibble   172032   5505024   172032   5505024   5505024    5505024    22020096   5505024    5505024     5505024          0              0
+4 disjoint_full          mask      21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 disjoint_full          asc       21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 disjoint_full          act      688128  22020096   688128  22020096   2752512   22020096    88080384    114688     114688      114688          0              0
+4 disjoint_sparse        scale      5376    172032    21504    688128    344064     344064      688128    344064     344064      344064      16128        2064384
+4 disjoint_sparse        nibble    86016   2752512    86016   2752512   2752512    2752512    11010048   2752512    2752512     2752512          0              0
+4 disjoint_sparse        mask      21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 disjoint_sparse        asc       21504    688128    21504    688128     86016     688128     2752512      3584       3584        3584          0              0
+4 disjoint_sparse        act      688128  22020096   688128  22020096   2752512   22020096    88080384    114688     114688      114688          0              0
+2 conservative_bits      scale      5376    172032    10752    344064    344064     344064      688128    344064     344064      344064       5376         688128
+2 conservative_bits      nibble   107520   3440640   215040   6881280   3440640    3440640    13762560   3440640    3440640     3440640     107520       13762560
+2 conservative_bits      mask      10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 conservative_bits      asc       10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 conservative_bits      act      344064  11010048   344064  11010048   1376256   11010048    44040192     57344      57344       57344          0              0
+2 preserve_zero_fixture  scale      5376    172032    10752    344064    344064     344064      688128    344064     344064      344064       5376         688128
+2 preserve_zero_fixture  nibble   150528   4816896   198912   6365184   4816896    4816896    19267584   4816896    4816896     4816896      48384        6193152
+2 preserve_zero_fixture  mask      10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 preserve_zero_fixture  asc       10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 preserve_zero_fixture  act      344064  11010048   344064  11010048   1376256   11010048    44040192     57344      57344       57344          0              0
+2 one_sparse_one_dense   scale      5376    172032    10752    344064    344064     344064      688128    344064     344064      344064       5376         688128
+2 one_sparse_one_dense   nibble    91392   2924544    91392   2924544   2924544    2924544    11698176   2924544    2924544     2924544          0              0
+2 one_sparse_one_dense   mask      10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 one_sparse_one_dense   asc       10752    344064    10752    344064     43008     344064     1376256      1792       1792        1792          0              0
+2 one_sparse_one_dense   act      344064  11010048   344064  11010048   1376256   11010048    44040192     57344      57344       57344          0              0
+
+=== total global load expressions (warp-level) per panel ===
+S pattern panel_expr a139_expr panel_lds_expr a139_lds_expr blocks_panel blocks_a139 barriers_panel barriers_a139
+2 overlap_identical          456960     548352          52224          52224           24         48             24           48
+4 overlap_identical          822528    1096704         104448         104448           24         96             24           96
+2 rolling_overlap            499968     591360          52224          52224           24         48             24           48
+4 rolling_overlap            908544    1182720         104448         104448           24         96             24           96
+2 disjoint_full              542976     548352          52224          52224           24         48             24           48
+4 disjoint_full              908544     924672         104448         104448           24         96             24           96
+4 disjoint_sparse            822528     838656         104448         104448           24         96             24           96
+2 conservative_bits          478464     591360          52224          52224           24         48             24           48
+2 preserve_zero_fixture      521472     575232          52224          52224           24         48             24           48
+2 one_sparse_one_dense       462336     467712          52224          52224           24         48             24           48
+
+=== executed data-path bytes per panel (no cross-block sharing) ===
+S pattern panel_B a139_B saved_B panel_scale_B a139_scale_B panel_nib_B a139_nib_B dense_nib_B
+2 overlap_identical       3096576  6193152  3096576       344064       688128      2752512      5505024      5505024
+4 overlap_identical       3096576 12386304  9289728       344064      1376256      2752512     11010048      5505024
+2 rolling_overlap         4472832  7569408  3096576       344064       688128      4128768      6881280      5505024
+4 rolling_overlap         5849088 15138816  9289728       344064      1376256      5505024     13762560      5505024
+2 disjoint_full           5849088  6193152   344064       344064       688128      5505024      5505024      5505024
+4 disjoint_full           5849088  6881280  1032192       344064      1376256      5505024      5505024      5505024
+4 disjoint_sparse         3096576  4128768  1032192       344064      1376256      2752512      2752512      5505024
+2 conservative_bits       3784704  7569408  3784704       344064       688128      3440640      6881280      5505024
+2 preserve_zero_fixture   5160960  7053312  1892352       344064       688128      4816896      6365184      5505024
+2 one_sparse_one_dense    3268608  3612672   344064       344064       688128      2924544      2924544      5505024
+
+=== mask/union/validation overhead per panel ===
+S mask_expr mask_lane mask_uniq_B union_or_lane_source union_or_lane_eff union_or_warp_source union_or_warp_eff per_token_check_lane_both_arms
+2     10752    344064       1792           11010048          5505024             344064           172032                   11010048
+4     21504    688128       3584           22020096         16515072             688128           516096                   22020096
+mask loads/validations/act checks/preserve updates/FMA gating per token equal S controls; only union OR chain is extra: source 5505024*S lane-ops, effective 5505024*(S-1) lane-ops/panel (S=2: 5505024 = 172032 warp-instr; S=4: 16515072 = 516096 warp-instr).
+No host/W1 precomputed union buffer is needed: panel still needs each token's mask for per-token FMA gating; a precomputed union array (896 B) would add traffic/store without removing per-token mask loads. e224 W1 bridge writes union_mask[z*G+g] (4*G B per route entry plus one lane0 store/group); that is single-token dispatch, not this panel.
+
+=== LDS partial storage and traffic ===
+S partial_B/block partial_total_B lds_write_B lds_read_B lds_total_B blocks@64KiB blocks@128KiB
+1           2048           49152        49152       49152       98304            32             64
+2           4096           98304        98304       98304      196608            16             32
+4           8192          196608       196608      196608      393216             8             16
+per-token LDS traffic unchanged (98,304 B/token); panel block uses 4096 B (S=2) / 8192 B (S=4) partial shared memory and one barrier for all S tokens; A139 uses 2048 B per token block, 24*S blocks/barriers. LDS bank conflicts for finish col mapping t/2+(t%2)*32 are unknown until device measurement.
+
+=== peak live state (per-thread lower bound; actual VGPR unknown) ===
+S accum_fp32 token_live_vals named_live_values est_regs_lower_bound lds_partial_B
+1         10               5                 15                    23          2048
+2         20              10                 30                    38          4096
+4         40              20                 60                    68          8192
+named live: p[S][2][4]=8S + sum[S][2]=2S accumulators (10S FP32); x[S]+asc_v[S] (2S FP32), m[S] (S u32), preserve/need (2S bool). Common scalars/addresses/temporaries ~8+; e224 hipcc diagnostics for A139 w2<224> measured 36 VGPR/38 SGPR/2048 B LDS/0 spills, dense control 108 VGPR/4096 B. Panel S=2/S=4 actual VGPR/LDS/spills and occupancy are unknown until coordinator cross-build; S=4's 40 FP32 accumulators plus 20 token-live values is the spill-risk gate.
+
+=== precomputation, peak pack memory, buffers ===
+native W2 expert bytes=5849088 (weight 5505024 + scale 344064); HMNL record=5849216 (header 128 + body 5849088); streaming map scratch(block_stride)=26112; peak pack resident=11724416 B (native+record+scratch, if both resident)
+all 37 layers x 512 experts=18944: one whole-expert record layout=110807547904 B vs 3-shard(75/75/74)=110812397568 B; header saving=256 B/expert = 4849664 B (~4.85 MB) (whole-expert also avoids bit-changing cross-shard reduction)
+S=2: token buffers masks=1792 asc=1792 act=57344 y=12288 total=73216 B (+record 5849216 B = 5922432 B for one resident expert panel); precomputed union array: none
+S=4: token buffers masks=3584 asc=3584 act=114688 y=24576 total=146432 B (+record 5849216 B = 5995648 B for one resident expert panel); precomputed union array: none
+preflight: pack computes FNV64 over body 5,849,088 B + CRC32 over 120 B header; per-launch deep FNV64 revalidation would read 5,849,088 B (unknown whether cached/required by caller); host pointer/overlap/rec preflight bytes are O(1) except buffer range checks.
+
+=== block / launch / barrier / wave balance ===
+S arm blocks launches_if_batched launches_if_split barriers wave_idle_slots
+2 panel     24                 1                1       24               0
+2 a139      48                 1                2       48               0
+4 panel     24                 1                1       24               0
+4 a139      96                 1                4       96               0
+e224 A139 grid.y=U_slots can batch S token slots in one launch with 24*S blocks; panel has 24 blocks (grid.y=panels for multiple experts). Launch-count saving is 0 when A139 is batched grid.y=S and S-1 when dispatched per token; block/barrier/scale-load saving is S always.
+wave balance G=224: groups/wave=[28]*8 idle=0 (rank G=75 had 5 idle wave-group slots/6.67%, G=74 had 6/8.11%); K-sharding changes bits.
+
+=== dense control crossover (parametric; no universal density) ===
+S overhead_us line_factor critical_density winner@0.97
+2 0.50 1.0 0.9855 sparse
+2 0.50 2.0 0.9927 sparse
+2 0.50 4.0 0.9964 sparse
+2 1.00 1.0 0.9709 sparse
+2 1.00 2.0 0.9855 sparse
+2 1.00 4.0 0.9927 sparse
+2 2.00 1.0 0.9419 dense
+2 2.00 2.0 0.9709 sparse
+2 2.00 4.0 0.9855 sparse
+4 0.50 1.0 0.9811 sparse
+4 0.50 2.0 0.9906 sparse
+4 0.50 4.0 0.9953 sparse
+4 1.00 1.0 0.9622 dense
+4 1.00 2.0 0.9811 sparse
+4 1.00 4.0 0.9906 sparse
+4 2.00 1.0 0.9244 dense
+4 2.00 2.0 0.9622 dense
+4 2.00 4.0 0.9811 sparse
+dense wins at high effective density/overhead/line overfetch; sparse wins at low union density or when saved scale/nibble loads exceed union+register/LDS/occupancy cost. Tradeoff is scenario-specific.
+
+=== exact unknowns (no hardware/device evidence in D189) ===
+actual gfx1151 VGPR/SGPR/spills/occupancy and LDS bank conflicts; device FP mode/denorm parity; cross-block 128B line sharing and L2 reuse of duplicate scale/act reads; real mask sparsity/overlap/preserve distribution and router ties; token arrival/stagger panel wait; kernel launch and dispatch overhead; memory bandwidth and clock; native checkpoint/weights, W1 activation quantization, BF16 W2 output and TP all-reduce order (unresolved native backend gaps); full model step timing, TTFT, decode/prefill tok/s, p99, task success.
+PASS accounting generated patterns, geometry, 32/128B granularity, mask/LDS/peak state, pack memory, crossover

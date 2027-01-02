@@ -1,0 +1,14 @@
+PASS live_attach_control scheduled=932 attached=768 expected_new=164 physical=768 executed=164 replay=0 task_success=1
+PASS parked_replay_control scheduled=932 attached=768 expected_new=164 physical=767 executed=165 replay=1 task_success=1
+PASS missing_restore_rejected attached=768 physical=0 bound_accept=0 attached_only_accept=1
+PASS short_restore_rejected attached=768 physical=512 bound_accept=0 attached_only_accept=1
+PASS admission_delay_ok delay_ns=50000000 callback_after_attach_ns=51000000
+PASS admission_delay_evicted_rejected attached=768 status_ok=0 bound_accept=0 attached_only_accept=1
+PASS abort_rejected attached=768 callback=0 bound_accept=0 attached_only_accept=1
+PASS denied_tool_no_execution tool_delivered=0 executions=0 guard_deadline_unchanged=1
+PASS reseeded_session_ok attached=768 expected_new=164 seed=23 max_tokens_applied=20 visible_len=15
+PASS different_prefix_same_session_rejected attached=0 expected_new=932 executed=932 bound_accept=1
+PASS reasoning_only_rejected reasoning=1 visible=0 task_success=0 bound_accept=0
+PASS truncated_length_rejected visible=1 task_success=0 bound_accept=0
+PASS nongranular_attach_edge 767->0 932->0 768->768
+ALL D237 WITNESS CONTROLS PASSED

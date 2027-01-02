@@ -1,0 +1,43 @@
+D213 layer-2 append-only source bank host prototype
+source_binding=c19 candidate forward.cpp split path + runtime_ops.hip unpack; hashes in sources.sha256
+arith OK checks=1096
+plans OK checks=1127
+small p0=0 count=1 mode=0 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=0 split=0 checks=1203 fails=0
+small p0=0 count=2 mode=0 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=1 split=0 checks=1280 fails=0
+small p0=0 count=63 mode=0 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=31 split=0 checks=1387 fails=0
+small p0=0 count=64 mode=0 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=1495 fails=0
+small p0=0 count=64 mode=1 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=1603 fails=0
+small p0=0 count=64 mode=5 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=1711 fails=0
+small p0=0 count=64 mode=4 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=1819 fails=0
+small p0=0 count=64 mode=3 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=1927 fails=0
+small p0=1 count=1 mode=0 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=1 split=0 checks=2004 fails=0
+small p0=1 count=63 mode=5 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=2112 fails=0
+small p0=3 count=64 mode=2 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=33 split=0 checks=2221 fails=0
+small p0=0 count=64 mode=1 bad_sel=1 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=2329 fails=0
+small p0=0 count=64 mode=1 bad_sel=0 bad_unsel=1 bad_win=0 missing=0 groups=32 split=0 checks=2443 fails=0
+small p0=0 count=64 mode=1 bad_sel=0 bad_unsel=0 bad_win=1 missing=0 groups=32 split=0 checks=2545 fails=0
+small p0=0 count=64 mode=1 bad_sel=0 bad_unsel=0 bad_win=0 missing=1 groups=32 split=0 checks=2653 fails=0
+small p0=0 count=256 mode=5 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=128 split=0 checks=2857 fails=0
+small p0=0 count=512 mode=3 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=256 split=0 checks=3189 fails=0
+small p0=0 count=4096 mode=1 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=2048 split=0 checks=5313 fails=0
+small p0=0 count=64 mode=1 bad_sel=0 bad_unsel=0 bad_win=0 missing=0 groups=32 split=0 checks=5415 fails=0
+chunked odd carry OK groups=66 p0=133
+golden OK selected=13931520 bits_compared=13931520 columns=15728640 live_payload=210534400 live_meta=396800 peak_payload=210534400 elapsed=1.738s
+golden traffic: c19_6layers packed_read=367272864 bf16_write=1284237312 map_write=5016552; bank_full_append packed_read=58982400 bf16_write=209715200 map_write=819200; bank_final_chunk_append packed_read=589824 bf16_write=2097152 map_write=8192; bank_window_6layers packed_read=13378464 bf16_write=25946112 map_write=101352
+split-boundary controls OK checks=11160396 fails=0
+growing_lengths (cold chunks=4096, layers 2..7 source-2 consumers)
+N bank_used_bytes bank_alloc_bytes bank_meta_bytes bank_append_packed_read bank_append_bf16_write bank_append_map_write bank_window_packed_read bank_window_bf16_write bank_window_map_write c19_packed_read c19_bf16_write c19_map_write c19_peak_working joint_peak_bytes
+4096 2105344 2105344 3968 589824 2097152 8192 12976128 25165824 98304 16515072 37748736 147456 6316032 9015168
+8192 4210688 4210688 7936 1179648 4194304 16384 26354592 51111936 199656 36971424 88860672 347112 8551932 13950204
+32768 16842752 16842752 31744 4718592 16777216 65536 106625376 206788608 807768 234027360 659773440 2577240 21183996 42777084
+65536 33685504 33685504 63488 9437184 33554432 131072 213653088 414357504 1618584 694949472 2125633536 8303256 38026748 81212924
+131072 67371008 67371008 126976 18874368 67108864 262144 427708512 829495296 3240216 2296270944 7473272832 29192472 71712252 158084604
+196608 101056512 101056512 190464 28311552 100663296 393216 641763936 1244633088 4861848 4803562080 16042137600 62664600 105397756 234956284
+262144 134742016 134742016 253952 37748736 134217728 524288 855819360 1659770880 6483480 8216822880 27832227840 108719640 139083260 311827964
+327680 168427520 168427520 317440 47185920 167772160 655360 1069874784 2074908672 8105112 12536053344 42843543552 167357592 172768764 388699644
+372735 191585276 191586304 361088 53673696 190839808 745468 1217034720 2360309760 9219960 16031052576 55032373248 214970208 195925492 441546868
+372736 191586304 191586304 361088 53673984 190840832 745472 1217037888 2360315904 9219984 16031057472 55032385536 214970256 195927548 441548924
+409599 210533372 210534400 396800 58982112 209714176 819196 1337440896 2593824768 10132128 19209106368 66137524224 258349704 214873588 484787188
+409600 210534400 210534400 396800 58982400 209715200 819200 1337444064 2593830912 10132152 19209111264 66137536512 258349752 214875644 484789244
+one_source_estimate_N409600=210534400 actual_bank_used=210534400
+RESULT checks=11160420 fails=0 maxrss_kib=515144

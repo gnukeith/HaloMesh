@@ -1,0 +1,33 @@
+trials: 3, pairs/job: 24, arms 5, 200 check cases
+
+Per bs, all uniform depths 1..8, all patterns, wall: medians across 3*8*4*3? (trial rows)
+bs=1: v8=180.8us y20=82.1us y12=94.0us path=43.7us gather=2.7us ratio_vs_y20=1.538 ratio_vs_y12=1.984
+bs=2: v8=364.0us y20=163.6us y12=186.4us path=87.3us gather=5.3us ratio_vs_y20=1.547 ratio_vs_y12=2.038
+bs=4: v8=730.9us y20=329.3us y12=366.8us path=173.7us gather=10.6us ratio_vs_y20=1.552 ratio_vs_y12=2.011
+bs=8: v8=1445.0us y20=656.1us y12=732.8us path=350.3us gather=23.4us ratio_vs_y20=1.546 ratio_vs_y12=2.046
+
+bs=8 pattern0 (exact finite) wall med us by maxd:
+ md=1: v8=1510.9 y20=346.1 y12=209.3 path=62.6 gather=21.4 path/y20=5.531 path/y12=3.345 merge_save_after_gather=7.894x
+ md=2: v8=1527.4 y20=346.6 y12=393.5 path=102.7 gather=21.6 path/y20=3.376 path/y12=3.832 merge_save_after_gather=4.010x
+ md=3: v8=1529.0 y20=347.2 y12=577.7 path=144.1 gather=21.5 path/y20=2.409 path/y12=4.008 merge_save_after_gather=2.655x
+ md=4: v8=1530.1 y20=346.2 y12=767.2 path=183.8 gather=22.6 path/y20=1.883 path/y12=4.174 merge_save_after_gather=2.007x
+ md=5: v8=1518.5 y20=343.7 y12=946.1 path=223.4 gather=21.5 path/y20=1.538 path/y12=4.235 merge_save_after_gather=1.596x
+ md=6: v8=1532.9 y20=353.2 y12=1144.5 path=273.6 gather=25.9 path/y20=1.291 path/y12=4.183 merge_save_after_gather=1.321x
+ md=7: v8=1520.2 y20=346.2 y12=1321.1 path=306.0 gather=23.2 path/y20=1.131 path/y12=4.317 merge_save_after_gather=1.142x
+ md=8: v8=1541.2 y20=350.9 y12=1511.6 path=349.6 gather=25.3 path/y20=1.004 path/y12=4.324 merge_save_after_gather=1.004x
+
+Ragged profiles bs=8 maxd=8 pattern0 wall med us:
+ alt: y20=349.6 y12=1134.4 path=266.4 gather=25.4 vs_y20=1.312 vs_y12=4.258
+ low: y20=346.5 y12=1131.3 path=264.1 gather=23.0 vs_y20=1.312 vs_y12=4.284
+ stair: y20=346.9 y12=1134.4 path=264.5 gather=24.2 vs_y20=1.311 vs_y12=4.288
+
+Patterns bs=8 uniform all depths wall med path/y20 and slower_pairs sum:
+ pat=0: y20=346.8 path=203.4 ratio=1.705 slower_pairs_total=35/576
+ pat=1: y20=547.2 path=318.3 ratio=1.719 slower_pairs_total=35/576
+ pat=2: y20=1172.6 path=852.0 ratio=1.376 slower_pairs_total=55/576
+ pat=3: y20=806.2 path=497.7 ratio=1.620 slower_pairs_total=54/576
+
+All jobs path vs y20 paired: rows= 600 median ratio 1.486 min ratio 0.9657 slower_pairs_total 2129 of 14400
+All jobs path vs y12 paired: median ratio 1.9843 min ratio 0.7516
+
+uniform d=8 path/y20 ratios median 0.99685 min 0.9677

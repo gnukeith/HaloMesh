@@ -1,0 +1,133 @@
+## Resident bytes and one-sweep read bytes, main scope
+|policy|resident B|bpw|r = resident/raw|sweep read B|read/resident|
+|---|---:|---:|---:|---:|---:|
+|raw BF16|29894834262|16.0000|1.00000|-|-|
+|HMZ3|23062381226|12.3432|0.77145|-|-|
+|BF12+CSR|23081414102|12.3534|0.77209|-|-|
+|DF11|20579376358|11.0143|0.68839|-|-|
+|BX16 everywhere|21294554902|11.3970|0.71232|21294538704|1.00000|
+
+## BX16 read accounting
+container bytes 21294554902, sweep read bytes 21294538704, ratio 1.00000
+Every plane is read exactly once at a fixed offset. 8 weights occupy exactly b digit bytes, and a 512-weight block occupies exactly 64*b bytes, so a block is a whole number of 64-byte lines for every b in 1..8: no split line, no re-read, no over-request.
+
+## Exponent-decode lane ops per weight (structural, not measured)
+|codec|ALU ops|table reads per weight|serial state|barriers|
+|---|---:|---:|---|---|
+|BX16, contiguous window|3|0|1-add escape counter only|none|
+|BX16, explicit palette|4|1|1-add escape counter only|none|
+|HMZ3|3.375|0|rank inside a 32-weight prefix|per prefix|
+|BF12|4.875|1|sorted patch cursor|2 per 256-tile|
+|DF11|4|1.0072|full bit cursor per lane|2 per 128 columns|
+Sign/mantissa recomposition adds 5 ops to every packed format and is excluded above so the rows stay comparable.
+
+## Break-even, DF11 against BX16 everywhere
+r_DF11 = 0.68839, r_BX16 = 0.71232, size gap = 0.3828 bpw
+Break-even needs r_DF11 + dops_DF11*kappa < r_BX16 + dops_BX16*kappa,
+i.e. kappa < (r_BX16 - r_DF11) / (dops_DF11 - dops_BX16).
+
+|dops_DF11 - dops_BX16 per weight|kappa* (raw-sweep s per op)|BX16 time ratio at kappa = kappa*|
+|---:|---:|---:|
+|0.25|0.095693|0.99939|
+|0.5|0.047846|0.85585|
+|1|0.023923|0.78408|
+|1.5|0.015949|0.76016|
+|2|0.011962|0.74820|
+|3|0.007974|0.73624|
+|4|0.005981|0.73026|
+|6|0.003987|0.72428|
+|8|0.002990|0.72129|
+A negative or zero dops means BX16 loses outright: it is larger and not cheaper to decode.
+
+## Modelled sweep time ratio against raw, at fixed kappa
+time ratio = r + dops*kappa, eta = 1, no separate overhead
+|kappa|raw|HMZ3|BF12|DF11|BX16|
+|---:|---:|---:|---:|---:|---:|
+|0.0|1.00000|0.77145|0.77209|0.68839|0.71232|
+|0.005|1.00000|0.78833|0.79646|0.70839|0.72732|
+|0.01|1.00000|0.80520|0.82084|0.72839|0.74232|
+|0.02|1.00000|0.83895|0.86959|0.76839|0.77232|
+|0.03|1.00000|0.87270|0.91834|0.80839|0.80232|
+|0.05|1.00000|0.94020|1.01584|0.88839|0.86232|
+|0.08|1.00000|1.04145|1.16209|1.00839|0.95232|
+
+## Escape rate at which BX16 would beat the ledger's DF11
+BX16 at width b costs 8 + b + 64/block + 8*e_b bits per weight, and e_b is fixed by the real histogram, which the ledger does not expose.
+|scope|role|DF11 bpw|b|e_b* needed|top-(2^b-1) mass needed|
+|---|---|---:|---:|---:|---:|
+|main|attention.w_beta.weight|10.7603|1|0.20441|0.79559|
+|main|attention.w_beta.weight|10.7603|2|0.07941|0.92059|
+|main|attention.w_beta.weight|10.7603|3|impossible|never|
+|main|attention.w_decay.weight|10.8849|1|0.21999|0.78001|
+|main|attention.w_decay.weight|10.8849|2|0.09499|0.90501|
+|main|attention.w_decay.weight|10.8849|3|impossible|never|
+|main|attention.wk.weight|10.7074|1|0.19780|0.80220|
+|main|attention.wk.weight|10.7074|2|0.07280|0.92720|
+|main|attention.wk.weight|10.7074|3|impossible|never|
+|main|attention.wo.weight|10.8183|1|0.21167|0.78833|
+|main|attention.wo.weight|10.8183|2|0.08667|0.91333|
+|main|attention.wo.weight|10.8183|3|impossible|never|
+|main|attention.wo_gate.weight|10.6859|1|0.19512|0.80488|
+|main|attention.wo_gate.weight|10.6859|2|0.07012|0.92988|
+|main|attention.wo_gate.weight|10.6859|3|impossible|never|
+|main|attention.wq.weight|10.7199|1|0.19936|0.80064|
+|main|attention.wq.weight|10.7199|2|0.07436|0.92564|
+|main|attention.wq.weight|10.7199|3|impossible|never|
+|main|attention.wv.weight|10.7119|1|0.19836|0.80164|
+|main|attention.wv.weight|10.7119|2|0.07336|0.92664|
+|main|attention.wv.weight|10.7119|3|impossible|never|
+|main|ffn.ffn.w1.weight|12.0598|1|0.36685|0.63315|
+|main|ffn.ffn.w1.weight|12.0598|2|0.24185|0.75815|
+|main|ffn.ffn.w1.weight|12.0598|3|0.11685|0.88315|
+|main|attention.indexer.weights_proj.weight|10.9474|1|0.22781|0.77219|
+|main|attention.indexer.weights_proj.weight|10.9474|2|0.10281|0.89719|
+|main|attention.indexer.weights_proj.weight|10.9474|3|impossible|never|
+|main|attention.indexer.wk.weight|10.7234|1|0.19980|0.80020|
+|main|attention.indexer.wk.weight|10.7234|2|0.07480|0.92520|
+|main|attention.indexer.wk.weight|10.7234|3|impossible|never|
+|main|attention.indexer.wq_b.weight|10.7074|1|0.19780|0.80220|
+|main|attention.indexer.wq_b.weight|10.7074|2|0.07280|0.92720|
+|main|attention.indexer.wq_b.weight|10.7074|3|impossible|never|
+|main|attention.wk.weight|10.7894|1|0.20805|0.79195|
+|main|attention.wk.weight|10.7894|2|0.08305|0.91695|
+|main|attention.wk.weight|10.7894|3|impossible|never|
+|main|attention.wo.weight|10.6686|1|0.19295|0.80705|
+|main|attention.wo.weight|10.6686|2|0.06795|0.93205|
+|main|attention.wo.weight|10.6686|3|impossible|never|
+|main|attention.wq.weight|10.7100|1|0.19813|0.80187|
+|main|attention.wq.weight|10.7100|2|0.07313|0.92687|
+|main|attention.wq.weight|10.7100|3|impossible|never|
+|main|attention.wv.weight|10.7419|1|0.20211|0.79789|
+|main|attention.wv.weight|10.7419|2|0.07711|0.92289|
+|main|attention.wv.weight|10.7419|3|impossible|never|
+|main|gate.weight|10.7123|1|0.19841|0.80159|
+|main|gate.weight|10.7123|2|0.07341|0.92659|
+|main|gate.weight|10.7123|3|impossible|never|
+|main|routed_expert_down_proj.weight|10.7291|1|0.20051|0.79949|
+|main|routed_expert_down_proj.weight|10.7291|2|0.07551|0.92449|
+|main|routed_expert_down_proj.weight|10.7291|3|impossible|never|
+|main|routed_expert_up_proj.weight|10.9633|1|0.22979|0.77021|
+|main|routed_expert_up_proj.weight|10.9633|2|0.10479|0.89521|
+|main|routed_expert_up_proj.weight|10.9633|3|impossible|never|
+|main|shared_experts.w1.weight|11.8807|1|0.34446|0.65554|
+|main|shared_experts.w1.weight|11.8807|2|0.21946|0.78054|
+|main|shared_experts.w1.weight|11.8807|3|0.09446|0.90554|
+|main|shared_experts.w2.weight|12.0871|1|0.37026|0.62974|
+|main|shared_experts.w2.weight|12.0871|2|0.24526|0.75474|
+|main|shared_experts.w2.weight|12.0871|3|0.12026|0.87974|
+|main|output.weight|10.7730|1|0.20600|0.79400|
+|main|output.weight|10.7730|2|0.08100|0.91900|
+|main|output.weight|10.7730|3|impossible|never|
+
+## Predecoded scheduling, the second option in the assignment
+Storing an explicit bit position per symbol is not affordable; the usable form is a per-group length index.
+|group size G|index bits per group|index bpw|DF11 + index bpw|BX16 bpw|chain left in BX16|
+|---:|---:|---:|---:|---:|---:|
+|8|8|1.0000|12.0143|11.3970|0|
+|16|9|0.5625|11.5768|11.3970|0|
+|32|10|0.3125|11.3268|11.3970|0|
+|64|11|0.1719|11.1862|11.3970|0|
+|128|12|0.0938|11.1080|11.3970|0|
+DF11's maximum code length is 16, so a group of G symbols spans at most 16*G bits and the index needs ceil(log2(16*G+1)) bits. BX16 needs no index at all because every digit sits at a fixed offset.
+
+json {"bf12_alu": 4.875, "bx_alu": 3, "df11_alu": 4, "hmz3_alu": 3.375, "main": {"bf": 23081414102, "bx": 21294554902, "bx_container": 21294554902, "bx_read": 21294538704, "bx_wide": 853316032, "df": 20579376358, "df_eligible_raw": 1141899264, "hm": 23062381226, "raw": 29894834262}, "recompose": 5}

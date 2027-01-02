@@ -1,0 +1,8 @@
+
+=== layout: byte model and shipped tile geometry ===
+routed bundle/rank       6266880 B  (3 x mxfp4[768,5120])
+shared bundle/rank      11808000 B  (3 x fp8[768,5120])
+experts=384 topk=6 layers=40 grouped_min=65 grouped_chunk=4096 dedup_chunk=64
+hm::expert_rows  m=1:16 8:16 64:16 65:16 72:16 1024:16 1025:32 2048:64 4096:64
+hm::tile_limit(4096)=762  hm::tile_capacity(4096)=1152
+hm::schedule_bytes(8)=9296  (64)=135440

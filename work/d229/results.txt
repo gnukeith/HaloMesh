@@ -1,0 +1,68 @@
+d229 exact one-fork tree-mask attention replay
+source constants: kWindow=128 kIndexTopK=512 kHeadDim=512 kRopeDim=64 kLayers=40 kHeads=64 kHeadsPerGroup=8 kSpecBatchRows=576 kSpecMaxRows=513
+page: tokens=128 rows=320 latent=288 key=68 page_bytes=113920 window_bytes=528
+  [PASS] p0=127 layer=2 hist=0 tree m=7 n=200 tree_start=193 width=198 rows=127+66+7 both branches match serial bits
+  [PASS] p0=127 layer=2 hist=1 tree m=7 n=200 tree_start=193 width=198 rows=127+66+7 both branches match serial bits
+  [PASS] p0=127 layer=2 hist=2 tree m=7 n=200 tree_start=193 width=198 rows=127+66+7 both branches match serial bits
+  [PASS] p0=127 layer=20 hist=0 tree m=7 n=268 tree_start=261 width=262 rows=127+134+7 both branches match serial bits
+  [PASS] p0=127 layer=20 hist=1 tree m=7 n=268 tree_start=261 width=262 rows=127+134+7 both branches match serial bits
+  [PASS] p0=127 layer=20 hist=2 tree m=7 n=268 tree_start=261 width=262 rows=127+134+7 both branches match serial bits
+  [PASS] p0=127 layer=0 hist=0 tree m=7 n=134 tree_start=127 width=134 rows=127+0+7 both branches match serial bits
+  [PASS] p0=127 layer=0 hist=1 tree m=7 n=134 tree_start=127 width=134 rows=127+0+7 both branches match serial bits
+  [PASS] p0=127 layer=0 hist=2 tree m=7 n=134 tree_start=127 width=134 rows=127+0+7 both branches match serial bits
+  [PASS] p0=128 layer=2 hist=0 tree m=7 n=202 tree_start=195 width=198 rows=127+68+7 both branches match serial bits
+  [PASS] p0=128 layer=2 hist=1 tree m=7 n=202 tree_start=195 width=198 rows=127+68+7 both branches match serial bits
+  [PASS] p0=128 layer=2 hist=2 tree m=7 n=202 tree_start=195 width=198 rows=127+68+7 both branches match serial bits
+  [PASS] p0=128 layer=20 hist=0 tree m=7 n=269 tree_start=262 width=263 rows=127+135+7 both branches match serial bits
+  [PASS] p0=128 layer=20 hist=1 tree m=7 n=269 tree_start=262 width=263 rows=127+135+7 both branches match serial bits
+  [PASS] p0=128 layer=20 hist=2 tree m=7 n=269 tree_start=262 width=263 rows=127+135+7 both branches match serial bits
+  [PASS] p0=128 layer=0 hist=0 tree m=7 n=134 tree_start=127 width=134 rows=127+0+7 both branches match serial bits
+  [PASS] p0=128 layer=0 hist=1 tree m=7 n=134 tree_start=127 width=134 rows=127+0+7 both branches match serial bits
+  [PASS] p0=128 layer=0 hist=2 tree m=7 n=134 tree_start=127 width=134 rows=127+0+7 both branches match serial bits
+primary_configs=18
+  [PASS] seam p0=0 n=11 width=9 exact serial parity
+  [PASS] seam p0=1 n=11 width=10 exact serial parity
+  [PASS] seam p0=2 n=14 width=12 exact serial parity
+  [PASS] seam p0=63 n=104 width=103 exact serial parity
+  [PASS] seam p0=64 n=107 width=105 exact serial parity
+  [PASS] seam p0=126 n=200 width=197 exact serial parity
+  [PASS] seam p0=129 n=201 width=199 exact serial parity
+  [PASS] seam p0=255 n=262 width=262 exact serial parity
+  [PASS] seam p0=256 n=262 width=262 exact serial parity
+  [PASS] heads=16 p0=127 exact serial parity
+  [PASS] heads=16 p0=128 exact serial parity
+  [PASS] multiple histories A->B->A no cross-history contamination
+  [PASS] p0=127 poisoning sibling B leaves branch A bit-identical
+  [PASS] p0=127 poisoning sibling B changes branch B (canary live)
+  [PASS] p0=127 poisoning sibling A leaves branch B bit-identical
+  [PASS] p0=127 poisoning sibling A changes branch A (canary live)
+  [PASS] p0=127 root row unaffected by poisoned sibling
+  [PASS] p0=128 poisoning sibling B leaves branch A bit-identical
+  [PASS] p0=128 poisoning sibling B changes branch B (canary live)
+  [PASS] p0=128 poisoning sibling A leaves branch B bit-identical
+  [PASS] p0=128 poisoning sibling A changes branch A (canary live)
+  [PASS] p0=128 root row unaffected by poisoned sibling
+  [PASS] NC1 chain mask (all bits) leaks siblings / fails serial parity
+  [PASS] NC1 chain mask changes denominator FP bits
+  [PASS] NC2 64-bit ABI mask truncation (7x16=112 bits) fails parity
+  [PASS] NC3 row-index positions p0+row differ from p0+depth (RoPE)
+  [PASS] NC4 position-indexed shared tree bank fails parity vs serial A/B
+  [PASS] NC4 position-indexed shared tree bank leaks poisoned sibling
+  [PASS] NC5 wrong tree_start (P+C+1) fails mask/validation exactness
+  [PASS] NC6 reordered selected rows fail ordered output parity
+  [INFO] NC6 reordered rows changed denominator bits: yes
+  [PASS] NC7 wrong compressed branch mapping fails parity
+  [PASS] NC8 compressed group off-by-one at p0=128 fails parity
+  [PASS] NC9 missing page-1 group64 zero-row index present
+  [PASS] NC9 missing page-1 zero key included instead of masked -1 fails parity
+  [PASS] NC10 root window lower bound on depth rows fails 128-key window parity
+  [PASS] NC11 packed-pages path (p.kv=null) cannot isolate siblings: same group id maps to one page record
+  [PASS] tree layout satisfies hm_sparse_mla validation m<=16 n-tree_start<=16
+  [PASS] per-row 16-bit ancestor masks match 1+2x3 BFS rows
+  [PASS] dispatch condition: m<16, heads>=16 selects attention_heads<32> per-row blocks
+  [PASS] attention_index predicate bounds: valid/-1/n reject/tree masked
+COUNTERS p0=127 layer=2 cr=2: tree_rows=7 serial_branch_rows=4 extra_rows=3 vs_two_branches_saved=1 gather_unpack_rows tree=200 serial_branch=196 v_contig7=201 extra_vs_branch=4 prefix_rows=127 window_rows tree=134 serial_branch=131 comp_rows tree=66 (shared=64 private=2) serial_branch=65 extra_comp=1 mask_bytes=14 abi_bytes=8 mask_bits=112 tree_width=198 compact_width=193 serial_stride=193 indices_bytes tree=5544 serial_branch=3088 bank_bytes tree=204800 serial_branch=200704 tiles tree=4 compact=4 serial=4 lds_barriers_per_block tree=30 serial=30 attn_blocks heads24=14 heads16=7 serial_blocks heads24=8 heads16=4 lds_total tree_h24=420 branch_h24=240 tree_h16=210 branch_h16=120 prep_launches_v=3 min_tree_prep_launches=3(fused) or 4(extra tree-index launch) extra_step_mask_h2d_bytes=14
+COUNTERS p0=127 layer=0 cr=0: tree_rows=7 serial_branch_rows=4 extra_rows=3 vs_two_branches_saved=1 gather_unpack_rows tree=134 serial_branch=131 v_contig7=134 extra_vs_branch=3 prefix_rows=127 window_rows tree=134 serial_branch=131 comp_rows tree=0 (shared=0 private=0) serial_branch=0 extra_comp=0 mask_bytes=14 abi_bytes=8 mask_bits=112 tree_width=134 compact_width=128 serial_stride=128 indices_bytes tree=3752 serial_branch=2048 bank_bytes tree=137216 serial_branch=134144 tiles tree=3 compact=2 serial=2 lds_barriers_per_block tree=23 serial=16 attn_blocks heads24=14 heads16=7 serial_blocks heads24=8 heads16=4 lds_total tree_h24=322 branch_h24=128 tree_h16=161 branch_h16=64 prep_launches_v=3 min_tree_prep_launches=3(fused) or 4(extra tree-index launch) extra_step_mask_h2d_bytes=14
+COUNTERS p0=128 layer=2 cr=2: tree_rows=7 serial_branch_rows=4 extra_rows=3 vs_two_branches_saved=1 gather_unpack_rows tree=202 serial_branch=197 v_contig7=201 extra_vs_branch=5 prefix_rows=127 window_rows tree=134 serial_branch=131 comp_rows tree=68 (shared=64 private=4) serial_branch=66 extra_comp=2 mask_bytes=14 abi_bytes=8 mask_bits=112 tree_width=198 compact_width=194 serial_stride=194 indices_bytes tree=5544 serial_branch=3104 bank_bytes tree=206848 serial_branch=201728 tiles tree=4 compact=4 serial=4 lds_barriers_per_block tree=30 serial=30 attn_blocks heads24=14 heads16=7 serial_blocks heads24=8 heads16=4 lds_total tree_h24=420 branch_h24=240 tree_h16=210 branch_h16=120 prep_launches_v=3 min_tree_prep_launches=3(fused) or 4(extra tree-index launch) extra_step_mask_h2d_bytes=14
+COUNTERS p0=128 layer=0 cr=0: tree_rows=7 serial_branch_rows=4 extra_rows=3 vs_two_branches_saved=1 gather_unpack_rows tree=134 serial_branch=131 v_contig7=134 extra_vs_branch=3 prefix_rows=127 window_rows tree=134 serial_branch=131 comp_rows tree=0 (shared=0 private=0) serial_branch=0 extra_comp=0 mask_bytes=14 abi_bytes=8 mask_bits=112 tree_width=134 compact_width=128 serial_stride=128 indices_bytes tree=3752 serial_branch=2048 bank_bytes tree=137216 serial_branch=134144 tiles tree=3 compact=2 serial=2 lds_barriers_per_block tree=23 serial=16 attn_blocks heads24=14 heads16=7 serial_blocks heads24=8 heads16=4 lds_total tree_h24=322 branch_h24=128 tree_h16=161 branch_h16=64 prep_launches_v=3 min_tree_prep_launches=3(fused) or 4(extra tree-index launch) extra_step_mask_h2d_bytes=14
+CHECKS total=58 failures=0

@@ -1,0 +1,7 @@
+INTEGRATED cases=23 checks=5950 failed=0 bench_ns=267862/2156564/34594104
+D307 cases=44 checks=18623 failed=0 elapsed_ns=1612484741 peak_rss_kib=334492
+D307 cpp checks=18623 failed=0
+D309 cases=99 checks=18743 failed=0 elapsed_ns=684899837 peak_rss_kib=334492
+D309 cpp checks=18743 failed=0
+D324 cases=87 checks=19744 failed=0 elapsed_ns=3215654289 peak_rss_kib=334492
+D324 cpp checks=19744 failed=0

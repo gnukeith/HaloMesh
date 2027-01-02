@@ -1,0 +1,31 @@
+== unit digests ==
+03d6eca7e91dd61453b151dbf33092399b6437efbd0269b2f5869f6a5ad3e69f  check_macro.inc
+d2ebfc85e8d83078bf4751c349e6386719827ce20bcc5d15be8a148824dc142d  existing_body.inc
+f4aeec7fa5baead95c2518ab5b72c448ad34f88dcbd308b59b89fa26784571f9  funcs.inc
+4cb3b081e846ac87c1afd728718d249bdcb6ef4c9df59ba7cd912fde7e863f44  test_body.inc
+
+== new permanent test, one line per implementation ==
+base    new rc=0 base new digest=1ec72f81b3363bb7
+cand    new rc=0 cand new digest=1ec72f81b3363bb7
+rev     new rc=1 variants.inc:851: CHECK failed: gi[i] == eids[i] && gb == eb
+nz      new rc=1 variants.inc:1183: CHECK failed: gi[i] == eids[i] && gb == eb
+nomask  new rc=1 variants.inc:1515: CHECK failed: gi[i] == eids[i] && gb == eb
+
+== existing pinned unordered checks, same implementations ==
+base    old rc=0 base old digest=5e850a87d14732f5
+cand    old rc=0 cand old digest=5e850a87d14732f5
+rev     old rc=0 rev old digest=4d055ac832e3f879
+nz      old rc=1 variants.inc:1324: CHECK failed: bits == exp_bits
+nomask  old rc=0 nomask old digest=5e850a87d14732f5
+
+== consumer sensitivity probe ==
+sampled forward=300 prob=0.0009218372813333003
+sampled reversed=86889 prob=0.0062956834763115491
+greedy forward=44086 reversed=44086
+sampled_changed=1 greedy_changed=0
+
+== patch application ==
+base: forward apply, byte-exact match, reverse apply, byte-exact restore
+candidate: forward apply, byte-exact match, reverse apply, byte-exact restore
+files touched: 1
+production file untouched

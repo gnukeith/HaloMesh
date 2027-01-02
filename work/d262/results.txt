@@ -1,0 +1,71 @@
+D262 bind wide-residual READ to supplied upstream operations
+PARAMS H=5632 S=3 eps=9.99999975e-06 max_forget=0.100000001 BLOCK=8192
+READLOGIT main n=3 mean=-1.86979167 var=0.00164116753 values=-1.8125,-1.8984375,-1.8984375
+READLOGIT probe n=3 mean=0.5 var=1.5 values=0.5,-1,2
+READLOGIT equal n=3 mean=0.5 var=0 values=0.5,0.5,0.5
+READLOGIT extreme n=3 mean=0 var=6666.66667 values=100,-100,0
+READ_FACTORS main sigmoid=0.14033626,0.130285412,0.130285412 bf16=3e10,3e05,3e05
+READ_FACTORS probe sigmoid=0.622459352,0.268941432,0.880797029 bf16=3f1f,3e8a,3f61
+WRITE_FUSED_VS_ME14 t1  diff=0 of 16896 first=18446744073709551615 a=0000 b=0000
+WRITE_EAGER_VS_ME14 t1  diff=5633 of 16896 first=10 fused=40cd eager=40cc
+CASE t1  T=1 runs=2 slots=2 words=5632 streams_fnv=e962e0c1b4aeef2a bound_fnv=d3413398e30e452d indep_diff=0
+  ME15_VS_BOUND t1  mix_diff=5632 of 5632 first=0 me15=c0db bound=c05b ; normed_diff=2008 first=5 me15=bc6e bound=bc6c
+  SEP_MULADD_VS_FMA t1  diff=0 of 5632 first=18446744073709551615 a=0000 b=0000 ; EAGER_VS_FUSED t1  diff=0 first=18446744073709551615 eager=0000 fused=0000
+  DUAL t1  fused_vs_two_singles diff=0/11264 wrong_pair_diff=5621 stream_load_bytes_shared=33792 saved_vs_two_passes=33792
+WRITE_FUSED_VS_ME14 t2  diff=0 of 33792 first=18446744073709551615 a=0000 b=0000
+WRITE_EAGER_VS_ME14 t2  diff=11363 of 33792 first=1 fused=40a1 eager=40a2
+CASE t2  T=2 runs=2 slots=4 words=11264 streams_fnv=589f9893d8421b9f bound_fnv=20c5c88f79ac39b3 indep_diff=0
+  ME15_VS_BOUND t2  mix_diff=11264 of 11264 first=0 me15=c065 bound=bfe5 ; normed_diff=4081 first=2 me15=3e8f bound=3e90
+  SEP_MULADD_VS_FMA t2  diff=0 of 11264 first=18446744073709551615 a=0000 b=0000 ; EAGER_VS_FUSED t2  diff=0 first=18446744073709551615 eager=0000 fused=0000
+  DUAL t2  fused_vs_two_singles diff=0/22528 wrong_pair_diff=11239 stream_load_bytes_shared=67584 saved_vs_two_passes=67584
+WRITE_FUSED_VS_ME14 t4  diff=0 of 67584 first=18446744073709551615 a=0000 b=0000
+WRITE_EAGER_VS_ME14 t4  diff=22585 of 67584 first=2 fused=c07f eager=c07e
+CASE t4  T=4 runs=2 slots=8 words=22528 streams_fnv=9233c9c871b6f04b bound_fnv=4e4cccd4eb8452df indep_diff=0
+  ME15_VS_BOUND t4  mix_diff=22528 of 22528 first=0 me15=c02e bound=bfae ; normed_diff=8228 first=0 me15=3ef4 bound=3ef3
+  SEP_MULADD_VS_FMA t4  diff=0 of 22528 first=18446744073709551615 a=0000 b=0000 ; EAGER_VS_FUSED t4  diff=0 first=18446744073709551615 eager=0000 fused=0000
+  DUAL t4  fused_vs_two_singles diff=0/45056 wrong_pair_diff=22478 stream_load_bytes_shared=135168 saved_vs_two_passes=135168
+WRITE_FUSED_VS_ME14 t8  diff=0 of 135168 first=18446744073709551615 a=0000 b=0000
+WRITE_EAGER_VS_ME14 t8  diff=45081 of 135168 first=4 fused=c153 eager=c152
+CASE t8  T=8 runs=4 slots=16 words=45056 streams_fnv=d40a7f65f43cd352 bound_fnv=f0635177a7715406 indep_diff=0
+  ME15_VS_BOUND t8  mix_diff=45056 of 45056 first=0 me15=c0cf bound=c04e ; normed_diff=16662 first=3 me15=3e61 bound=3e62
+  SEP_MULADD_VS_FMA t8  diff=0 of 45056 first=18446744073709551615 a=0000 b=0000 ; EAGER_VS_FUSED t8  diff=0 first=18446744073709551615 eager=0000 fused=0000
+  DUAL t8  fused_vs_two_singles diff=0/90112 wrong_pair_diff=44960 stream_load_bytes_shared=270336 saved_vs_two_passes=270336
+ACTUAL_ME14_TOTALS words=84480 indep_diff=0 me15_normed_diff=30979 sep_muladd_diff=0 eager_diff=0 write_fused_diff=0 write_eager_diff=84662
+MIX_FMA_NOTE factor_q and x are BF16; their product has <=16 significand bits and is exact in f32, so fma(factor_q,x,mix) and mix+(factor_q*x) coincide for finite non-overflow products; observed actual_diff=0 across T=1,2,4,8. Eager_vs_fused_diff=0 on actual bytes under the same matmul/RMSNorm order; eager matmul/RMSNorm order is not supplied.
+COST read+norm T=1,2,4,8 total (single read) stream_load=506880 logit_load=180 weight_load=168960 out_store=168960 total_global=844980 fma=253440 muls=253440 adds=84540 divs=60 exps=45 rsqrt=15 bf16_casts=169005
+COST read+norm T=1 stream_load=33792 logit_load=12 weight_load=11264 out_store=11264 total_global=56332 fma=16896 muls=16896 adds=5636 divs=4 exps=3 rsqrt=1 bf16_casts=11267
+COST read+norm T=2 stream_load=67584 logit_load=24 weight_load=22528 out_store=22528 total_global=112664 fma=33792 muls=33792 adds=11272 divs=8 exps=6 rsqrt=2 bf16_casts=22534
+COST read+norm T=4 stream_load=135168 logit_load=48 weight_load=45056 out_store=45056 total_global=225328 fma=67584 muls=67584 adds=22544 divs=16 exps=12 rsqrt=4 bf16_casts=45068
+COST read+norm T=8 stream_load=270336 logit_load=96 weight_load=90112 out_store=90112 total_global=450656 fma=135168 muls=135168 adds=45088 divs=32 exps=24 rsqrt=8 bf16_casts=90136
+COST dual-read+2norm T=8 stream_load=270336 logit_load=192 weight_load=180224 out_store=180224 total_global=630976 fma=270336 muls=270336 adds=90176 divs=64 exps=48 rsqrt=16 bf16_casts=180272
+EXP_SCAN bf16_logits=65536 read_factor_bf16_diff=0 first_logit=0000 factor_bf16_cr=0000 expf=0000 ; write_f32_diff=0 first_logit=0000 ; factor_cast_rne_vs_trunc=3590 first_logit=3c01 rne=3f01 trunc=3f00
+MIDPOINT_FACTOR target=0.501953125 logit_f32=3c00000b (0.00781251024) sigmoid=3f008000 rne=3f00 rhu=3f01 trunc=3f00
+  MIDPOINT_FACTOR_PROBE alt=3 normed_diff=1828 first=0 rne=be9c alt=be9d
+MIDPOINT_FACTOR target=0.505859375 logit_f32=3cc001e2 (0.0234383978) sigmoid=3f018000 rne=3f02 rhu=3f02 trunc=3f01
+  MIDPOINT_FACTOR_PROBE alt=1 normed_diff=2483 first=0 rne=be9f alt=be9d
+MIDPOINT_MIX mix_f32=3f818000 mix_bf16_rne=3f82 trunc=3f81 normed_diff=285 first=23 rne=bf86 trunc=bf87
+EPS_PROBE eps=1e-5 vs 1e-6 diff=5627 first=0 a=bcda b=bda8 ; eps=0 diff=5627 first=0 a=bcda b=beb9
+DUAL_EPS2_PROBE read1_diff=0 read2_eps2_diff=5629 first=0 a=bb5b b=bc29
+DIVISOR_PROBE H=5632 var=41100000 inv=3eaaaaa5 ; BLOCK=8192 var=40c60000 inv=3ecdd4e2 ; diff=5627 first=0 a=bf99 b=bfb9
+NO_MIX_CAST_PROBE diff=154 first=96 nocast=3fae cast=3faf
+SWIZZLE actual_t2 perm=identity diff=0 of 11264 first=18446744073709551615 base=0000 sw=0000
+SWIZZLE actual_t2 perm=reverse diff=6882 of 11264 first=0 base=3f21 sw=3f20
+SWIZZLE actual_t2 perm=cyclic diff=6906 of 11264 first=2 base=3e8f sw=3e91
+SWIZZLE actual_t2 perm=swap01 diff=6906 of 11264 first=2 base=3e8f sw=3e91
+SWIZZLE equal_logit reverse diff=0 of 11264 first=18446744073709551615 a=0000 b=0000
+LAYOUT stream_major_vs_token_major diff=11216 of 11264 first=0 a=3f21 b=3ed5
+SIGN_EXTREME_PROBE normed_fnv=c6db60b0a94e0603 var=7f800000 inv=00000000 nonfinite=0 first_nf=18446744073709551615 first_words=0000,0000,8000
+NONFINITE_LOGIT_PROBE factors_bf16=3f80,0000,7fc0 normed_nonfinite=5632 first=0 first_words=7fc0,7fc0
+EXTREME_LOGIT_PROBE logits=100,-100,0 factors_bf16=3f80,0000,3f00 normed_fnv=7aaa6a87a3021383 var=7f800000 inv=00000000 first_words=8000,8000
+RETENTION formula fma=3f733333 (0.949999988) sep=3f733333 (0.949999988) bf16=3f73 write=3f9f597f (1.2449187) write_bf16=3f9f
+RETENTION_CAST_PROBE found=1 stream_bf16=3aa3 fused=3fa0 eager=3f9f
+RETENTION_FMA_VS_SEP bf16_logits=65536 diff=167 first_logit=3530 fma_f32=3f733333 sep_f32=3f733334
+RETENTION_FMA_OUTPUT_PROBE found=1 retention_logit=3530 stream_bf16=4c3e fma_out=4c34 sep_out=4c35
+WRITE_GATE_CAST_PROBE found=1 write_logit=3b85 write_f32=3f804280 gate_bf16=3f80 update_bf16=3ff8 fused=3ff9 eager=3ff8
+SUM_ORDER_COUNTEREXAMPLE found=1 trial=0 x0=4080(4) x1=3a07(0.000514984131) x_i=0x3A00+((i*7+trial*13)%64) H=5632 var_seq=3b3a2e8c var_tree8192=3b3a34d6 var_pair=3b3a34d6 var_warp512=3b3a34d6 inv_seq=4195d470 inv_tree=4195d1ea inv_pair=4195d1ea inv_warp=4195d1ea out_seq_vs_tree_diff=88 first=43 seq=3c4b tree=3c4a
+SUM_ORDER_ON_ACTUAL_T2 seq_vs_tree8192 normed_diff=3 of 11264 first=2308 a=3e76 b=3e75 var0=41386a04/41386a31
+RSQRT_COUNTEREXAMPLE found=1 trial=88 i=469 x_bf16=4105(8.3125) w_bf16=bf8a(-1.078125) var=4230e3d4 inv_double=3e19fc27 inv_float=3e19fc26 out_double=bfad out_float=bfac
+RSQRT_ON_ACTUAL_T2 double_vs_float normed_diff=0 of 11264 first=18446744073709551615 a=0000 b=0000
+EAGER_VARIANTS actual_t2 fma_vs_fused=0 first=18446744073709551615(0000/0000) eager_fma_vs_sep=0 first=18446744073709551615(0000/0000) eager_seq_vs_tree=3 first=2308(3e76/3e75)
+TOTAL words_compared=84480
+RESULT: PASS checks=59 failures=0

@@ -1,0 +1,134 @@
+ma13 -- tree binding prototype (host, 1 core, no model, no time measured)
+shape: VOCAB=64 WINDOW=8 PAGE_TOKENS=8 CTX_MAX=4096 SUPPORT=12 PEAK=10.0
+rows: ragged8 = root + 7 proposal nodes (depths 0..3); wide12 = root + 11 (0..2)
+
+== A. transcribed primitives ==
+  [PASS] A1 forward.cpp mix64 != spec.cpp mix64         0x5f642f87d5e23888 vs 0xbbab031d6fc0f336
+  [PASS] A2 sample_row key != lossless-q key (domain)   V uses two RNG domains in one speculative step
+  [PASS] A3 sample_logits law == build_distribution law max |dp| = 2.220e-16 over the top-8 hot set
+  [PASS] A4 build_distribution keeps exactly top_k      nonzero=8
+  [PASS] A5 sample_distribution follows the law         max |freq-p| = 0.0116 over 4000 draws
+  [PASS] A6 greedy tie takes the lowest id              ids 1 and 2 tie
+  [PASS] A7 spec_valid_rows floors at 1                 V keeps row 0 with zero emitted tokens
+  [PASS] A8 journal_restore_count clamps to kWindow     
+  [PASS] A9 spec_verify_plan shape                      rows=8 drafts=7
+
+== B. binding exactness (small real shape, ragged8, 200 steps) ==
+  regime=aligned steps=200 commits=480 stops={'miss': 104, 'leaf': 96} distinct_paths=8 node_cover=8/8
+  [PASS] B1 aligned prior ids/positions exact           violations=0
+  [PASS] B2 aligned state == serial native              mismatched steps=0 
+  [PASS] B3 aligned one target-only draw per traversed row violations=0
+  [PASS] B4 aligned proposal frozen across the step     digest changes=0
+  [PASS] B5 aligned no q consulted                      q_bytes=0
+  regime=skew steps=200 commits=480 stops={'miss': 104, 'leaf': 96} distinct_paths=8 node_cover=8/8
+  [PASS] B1 skew prior ids/positions exact              violations=0
+  [PASS] B2 skew state == serial native                 mismatched steps=0 
+  [PASS] B3 skew one target-only draw per traversed row violations=0
+  [PASS] B4 skew proposal frozen across the step        digest changes=0
+  [PASS] B5 skew no q consulted                         q_bytes=0
+  -- V's actual fixed-step speculative key, exposed not fixed --
+  key_mode=v steps=200 commits=459 state_mismatch_steps=131 first=('tokens', [7, 43, 26], [7, 24, 47])
+  [PASS] B6 V fixed-step key diverges from serial (exposed) 131/200 steps differ; V's key is used unchanged
+
+== C. negative controls (each must be detected) ==
+  [PASS] NC1 chain mask leaks siblings -> detected      37/60 steps mismatch
+  [PASS] NC2 V row-indexed restore -> detected          60/60 steps mismatch ('state', ['ring slots [0, 1, 2, 3]'])
+  [PASS] NC3 row-index key -> detected                  35/60 steps mismatch
+  [PASS] NC3b depth key is layout invariant             identical reruns; row-index key commits=93 vs depth key 92
+  [PASS] NC4 posthoc proposal token -> detected         frozen digest 0x4f474e1c5df82ebd -> 0x34d19eb26db3d432
+  [PASS] NC5 wrong root prior id -> rejected            ['root token 26 != anchor 25']
+  [PASS] NC6 proposal row order does not change the stream bfs=138 dfs=138 tokens, state diff=[]
+  [PASS] NC7 chain-shaped trie == V verify_one_hot      144 vs 144 tokens
+
+== D. every branch, root miss, stop and cancellation ==
+  wide12: steps=400 commits=1002 stops={'leaf': 259, 'miss': 141} distinct_paths=12 node_cover=12/12
+  [PASS] D1 every trie node is reachable on a committed path 12/12 nodes seen
+  [PASS] D2 both stop reasons exercised (miss and leaf) {'leaf': 259, 'miss': 141}
+  [PASS] D3 root miss commits exactly one token         commits=60 steps=60
+  [PASS] D4 EOS stops the walk                          commits=1 first=7
+  [PASS] D5 max_tokens bounds the walk                  commits=5
+  [PASS] D6 pre-execution cancel charges no rows        seq_reset path, 0 rows
+  [PASS] D7 in-flight cancel restores every touched position and charges all rows rows=8 commits=0 touched=4 pages_released=2
+  [PASS] D8 spec_valid_rows(R,0)=1 would be wrong for a tree V would retain row 0 and advance processed by 1 with 0 emitted tokens
+  G6 page span, swept over every start position 0..4095:
+     rows=8 span=4  V's row-based last page exceeds the true one at 2048/4096
+     positions, and exceeds the page table (512 slots) at 7 positions
+  [PASS] D9 ragged tree touches fewer positions than it has rows span=4 rows=8
+  [PASS] D10 V SpecPages(rows) over-counts a ragged tree's page span over-counted at 2048/4096 starts, past the page table at 7
+
+== E. equal-cost comparison at equal rows R ==
+  target mass on its own top-1/top-2/top-3 (mean over 400 contexts): 0.5302 / 0.7666 / 0.8841
+  a tree whose children are the target's top-w hits exactly that mass per node
+  regime     shape        R |   tree c      q b     1hot |     c/b    h_max verdict
+  aligned    ragged8      8 |    2.295    8.000    2.025 |   0.287   -0.713 tree loses: r>=1 so no step time retains a gain
+  stale      ragged8      8 |    1.055    1.020    1.025 |   1.034    0.034 tree wins, overhead budget h < 0.034
+  skew       ragged8      8 |    2.295    8.000    2.025 |   0.287   -0.713 tree loses: r>=1 so no step time retains a gain
+  sharp      ragged8      8 |    2.295    2.575    2.025 |   0.891   -0.109 tree loses: r>=1 so no step time retains a gain
+  miscal     ragged8      8 |    1.025    1.020    1.020 |   1.005    0.005 tree wins, overhead budget h < 0.005
+  rootmiss   ragged8      8 |    1.000    1.000    1.000 |   1.000    0.000 tree loses: r>=1 so no step time retains a gain
+  aligned    wide12      12 |    2.575   12.000    1.995 |   0.215   -0.785 tree loses: r>=1 so no step time retains a gain
+  stale      wide12      12 |    1.045    1.020    1.025 |   1.025    0.025 tree wins, overhead budget h < 0.025
+  skew       wide12      12 |    2.575   12.000    1.995 |   0.215   -0.785 tree loses: r>=1 so no step time retains a gain
+  sharp      wide12      12 |    2.575    2.610    1.995 |   0.987   -0.013 tree loses: r>=1 so no step time retains a gain
+  miscal     wide12      12 |    1.040    1.020    1.020 |   1.020    0.020 tree wins, overhead budget h < 0.020
+  rootmiss   wide12      12 |    1.000    1.000    1.000 |   1.000    0.000 tree loses: r>=1 so no step time retains a gain
+
+== F. counted cost per step (no time, no speed) ==
+  regime=aligned  R=8
+    counter                          tree      q-chain
+    rows                             8.00         8.00
+    proposal_nodes                   7.00         7.00
+    drafter_contexts                 4.00         7.00
+    traversed                        2.29         8.00
+    unused_rows                      5.71         0.00
+    accepted_nodes                   1.29         7.00
+    rejected_children                1.03         0.00
+    discarded                        4.67         0.00
+    commits                          2.29         8.00
+    draws                            2.29         8.00
+    accept_draws                     0.00         7.00
+    residual_draws                   0.00         0.00
+    mask_bytes                      84.00         0.00
+    journal_bytes                 2112.00      4224.00
+    packed_bytes                  4224.00      4224.00
+    q_bytes                          0.00      4608.00
+    rescatter_rows                   2.29         0.00
+    restore_positions                1.71         0.00
+    compressor_replay_rows           2.29         8.00
+    pages_released                   0.20         0.00
+    reproposal_nodes                 7.00         7.00
+  regime=skew  R=8
+    counter                          tree      q-chain
+    rows                             8.00         8.00
+    proposal_nodes                   7.00         7.00
+    drafter_contexts                 4.00         7.00
+    traversed                        2.29         8.00
+    unused_rows                      5.71         0.00
+    accepted_nodes                   1.29         7.00
+    rejected_children                1.03         0.00
+    discarded                        4.67         0.00
+    commits                          2.29         8.00
+    draws                            2.29         8.00
+    accept_draws                     0.00         7.00
+    residual_draws                   0.00         0.00
+    mask_bytes                      84.00         0.00
+    journal_bytes                 2112.00      4224.00
+    packed_bytes                  4224.00      4224.00
+    q_bytes                          0.00      4608.00
+    rescatter_rows                   2.29         0.00
+    restore_positions                1.71         0.00
+    compressor_replay_rows           2.29         8.00
+    pages_released                   0.20         0.00
+    reproposal_nodes                 7.00         7.00
+  byte formulas at V's real sizes (arithmetic only, nothing allocated):
+    dense filtered q, K=512, kVocab=129280: 529530880 bytes/session (505.0 MiB)
+    V row journal: kLayers*kSpecBatchRows*kWindowBytes = 12165120 bytes (11.6 MiB)
+    tree ancestor list at R=513, full binary depth: 20480 bytes; bit matrix 33345 bytes
+    V tree_mask_lo/hi: 17 words, at most 64 addressable rows; the ancestor
+    relation for R=513 rows needs R*ceil(R/8) = 33345 bytes. The ABI field cannot
+    carry it, and nothing in the runtime reads it.
+  [PASS] F1 V's tree_mask field cannot encode the ancestor relation 33345 bytes needed vs 8 bytes available
+
+== G. checks ==
+  CHECKS total=39 failures=0
+exit=0

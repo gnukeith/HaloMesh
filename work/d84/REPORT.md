@@ -1,0 +1,35 @@
+# D84 Department F independent review — spec telemetry f08 candidate
+
+Verdict: **not clean; 1 blocker + 2 medium + minors.** The f08 dual-ledger fixes real base holes (failed planned work, partial/unreached, clamp/unmatched/refusal counters, split census on next record, post-final counter, rejected restart final flag). One terminal-truth hole remains in the same area: **drain_ok/return value is summary-only; a split drain whose summary arrives and whose terminator EAGAINs reports ok + drain_ok=true + end_missing=1.** Also an empty successful step still silently discards refused/orphan invalid census, and failed `start_output_fd` wipes the sink health ledger (successful restart expectedly does).
+
+Candidate built from `../reference-v8/kernels` + combined + f08 into `src/` (`patch -p1` both clean). Host harness `hostile_test.cpp` (one g++ -O2, ~300 MB RSS), core 10. Existing `test_spec_base`: `checks=108440 failures=0`. Existing `test_prof`: `SUMMARY: 28 run, 0 failed`.
+
+## Blocker ranking (with minimal repro)
+
+**B1 [P1, call-site reachable] Drain terminal claim on missing/partial split terminator.**
+Path: `emit_aggregate_impl` returns `summary_ok` (spec_telemetry.hpp:2135); `emit_drain_sink` stores that in `drain_written`, `publish_diag` maps to `drain_ok` (:2393,:1268). End write result only bumps `split.end_missing` (:2129-2133) after frame built. `engine_release_fabric` calls `emit_drain_queued(step_counter, drained)` then `stop_output()` (engine.cpp:1572-1573).
+Repro (`H1`): 257-gen stats; probe split summary 3342 B; fill seqpacket with 3358-B dummies, recv 1, `emit_drain_queued(256,true)`. Delivered frames = 1 (summary only); `emit_drain_queued=1`, `final.drain_ok=1`, `split={a:1,sum_miss:0,end_w:0,end_miss:1}`, health `written=1 dropped=259`. The only non-diag disclosure (end_missing) is in a record that may not exist; final diag itself contains contradictory `drain_ok=true` and `split_end_missing=1`. Fix: return/record `end` success (and ideally summary+end) as drain_ok, or split `drain_summary_ok`/`drain_end_ok`.
+
+**B2 [P2, library/API; defensive at forward call-site] Empty successful step swallows invalid census.**
+`build_step` early-return `record_count==0 && status==0 && !draft_work` (spec_telemetry.hpp:2141) resets scratch before `invalid.add`. `H2a`: refused `add_stream(256,2,3)` → `invalid_streams()==1` but emitted=0, `census.slot=0`, aggregate has no `invalid`; planned 2/3 lost. `H2b`: orphan `complete_stream` → emitted=0, `invalid.unmatched==0`, `invalid_streams()` still 0 → **completely invisible**. Call-site: forward.cpp add/complete use same slot+gen so orphans are abnormal; add_stream/refuse impossible when slots/runs≤256 (slots array is 256), so defensive. Fix: flush `invalid`/`clamps` before early return (and/or set draft_work on refused/unmatched), and count unmatched in `invalid_streams`.
+
+**B3 [P2, API/test-level; engine calls start_output_fd once] Rejected restart erases sink ledger before validation.**
+`OutputSink::start` stops active sink + `clear_counters()` before `validate_output_fd` (spec_telemetry.hpp:1098-1110). `H3`: good frame written=1; `start_output_fd(pipe_rdonly/non-seqpacket)` false → health `written=0 attempted=0 configured=0 errno=22`; failure publish overwrote diag to 0 (`final_diag_written=0`). `H3b`: after final, diag stays stale `written=1 final=1` while `output_health()` says `written=0 configured=0 errno=22`; two getters disagree. Final flag is preserved (good), loss ledger is not. Fix: validate fd/exclusivity before clear_counters/stop (or snapshot/restore on failure), and publish/merge error without zeroing prior health.
+
+## Minors / semantics
+- **M1 split end frame self-excludes its own terminator; step-vs-aggregate scope mixed.** `H4` successful split end says `split:{aggregates:1,summary_missing:0,end_written:0,end_missing:0}`; next step says `end_written:1` alongside that step's `unverified` failed/partial/cancel census only (invalid/unverified step-local; split run-cumulative). Aggregates/drain report cumulative all three. Additive schema stays `v1`; document or align scope.
+- **M2 cancellation planned work never reaches runtime.** Only call-site is `note_cancel(slot,gen)` (forward.cpp:2905); `note_cancel_planned` has zero src calls. Since kind3 never expands rows (engine.cpp:1910), planned K/M are known 0, yet every runtime cancel emits `planned_proposed:null/planned_verify_rows:null` + `cancelled_unknown++`. Unknown is not false, but uncompletable by consumer; either call planned(0,0) or rename unknown meaning.
+- **M3 Slot/gen unverified rows for known cancel have `unverified_streams=0` while `unverified_proposed=6,rows=7`** (`H5`); field name reads as stream count.
+- **M4 count_slots/write_slots_list filters** `steps||cancelled||failed`; a slot/gen with only refused-stream planned work (global invalid) correctly isn't listed, fine.
+
+## Profile meaning / disabled behavior / hot path
+- f08 touches only `spec_telemetry.hpp` (+test); `step_profile.hpp` unchanged. Executed counters (`proposed/reached/accepted/committed/verify_rows/waste`) unchanged from base: failed & cancelled planned stay out, now visible only in `unverified`/`invalid`; total step `verify_rows` for mixed `H4` = 5 executed (truncated M=5), failed 4/cancel 7 in census, plan_rows separate. `step`/aggregate existing fields same meaning; additive census keys.
+- Disabled: new getters return static empty; `note_refused/unmatched` cold; `note_cancel_planned`/`begin_plan` etc pointer checks; `configure(false)` H6 test asserts 0 allocs. `test_prof` disabled still 0 alloc/0 clock. SpecState grows two 256×24-B inline tables (~12 KB) only when enabled; no new heap/locks. Enabled hot path adds one branch/record (+ rare sat_adds on fail/cancel/partial) and bool in publish_diag; split census only on split path. No contention concern.
+- CPU/overhead: g++ compile ~300 MB <750; binaries 80–235 KB; logs tiny.
+
+## Artifacts (in work/d84)
+- `PLAN.md`, `REPORT.md`, `hostile_test.cpp`, `out/hostile.log`, `out/spec_base.log`, `out/prof.log`, `out/{hostile,test_spec_base,test_prof}`, `src/`.
+- Repro: `taskset -c 10 out/hostile` (failures=0 = hostile expectations/observed bug reproductions), `taskset -c 10 out/test_spec_base`, `taskset -c 10 out/test_prof`.
+- sha256: hostile_test `ad5bc9717085a92f530f86b4426e3a53bcb63af050bc51cfeb1f7ad99ac31377`; hostile.log `219e65fa4ca17c23df96c3dbe4d5de74b3f39e6c5a0ef6370688080788bff2ce`; candidate spec_telemetry.hpp `4523f38cba18a3ca11f8757661cfcaf726dd08c24d254d70cac129a514a53c81`; step_profile.hpp `1202a98c0e570ed6c978d7827bc0821dcdc4347899b53b6365d823ed5202b281`; combined patch `4702d5449d4f8950ce1be18bd3aeae80ee96f7306e4518b279c836d799720a9c`; f08 patch `329d2e9576a1af2301bf5644d1aef869903710e587b0e59293464d3b74f642c4`.
+
+Limitations: host-only; no HFI/thread race stress of diag channel; did not build HIP engine (call-site read from source, grep verified); H1 designed around seqpacket 3358-B headroom, timing-free/deterministic here; probe normal split full-end control included.

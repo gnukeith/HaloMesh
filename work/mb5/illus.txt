@@ -1,0 +1,52 @@
+== B5 per-rank memory reconciliation ==
+shape: 8 sessions x 409600 input tokens (+0 gen), 3 ranks, drafter=mtp
+kv_pool_bytes=4294897920 usable_pages=37701 (hard cap HM_KV_PAGE_SLOTS=37701)
+
+-- KV page occupancy (page = 113920 B = 128 tokens = 890 B/token) --
+  history                     25600
+  generation                      0
+  speculative transient          16
+  checkpoint pinned               0
+  cold prefill overlap            0
+  TOTAL                       25616  of 37701 usable
+  fragmentation waste             0 tokens (inside the counted pages)
+  rollback-pinned pages           8 (subset, never additive)
+  max generation tokens per session that still fits: 193280
+
+-- resident ledger --
+id                           group                         bytes        GiB  where
+workspace_arena              workspace                4765581312      4.438  W runtime/src/workspace.cpp
+kv_page_pool                 kv                       4295011840      4.000  W runtime/src/workspace.cpp size.pages / W runtime/src/engine.cpp hipMalloc(&e.kv_pages)
+expert_descriptors           device_aux                  3024912      0.003  W runtime/src/engine.cpp experts_dev/experts_u2_dev
+host_staging                 host                       94284288      0.088  W runtime/src/workspace.cpp size.staging
+device_signals               device_aux                        4      0.000  W runtime/src/workspace.cpp size.signals + device_error
+host_signals_block           host                           4096      0.000  W runtime/src/engine.cpp coherent_alloc(4096)
+rdma_pools                   rdma                     2684354560      2.500  W transport/src/rdma_fabric.cpp create_engine pools[]
+rdma_link_scratch            rdma                          40960      0.000  W transport/src/rdma_fabric.cpp alloc_aligned(4096) x5 per link
+rdma_control_ring            rdma                         262144      0.000  W transport/src/rdma_fabric.cpp control_ring
+engram_tier0_pin             engram                            0      0.000  W runtime/src/engine.cpp engram_policy
+engram_tier1_cache           engram                            0      0.000  W runtime/src/engine.cpp engram_policy
+host_plan_buffers            host                        1808456      0.002  W runtime/src/engine.cpp workspace_init reserves
+host_seq_state               host                        6553600      0.006  W runtime/src/spec.cpp TokenHistory::grow + W runtime/src/engine.cpp SeqState::pages
+weights_backbone             weights                 64424509440     60.000  G src/main.rs HALOMESH_BACKBONE_BYTES
+weights_drafter              weights                  8589934592      8.000  G src/main.rs HALOMESH_DRAFTER_BYTES
+
+-- required reserve (headroom, not resident) --
+engram_required_reserve               268435456      0.250  W runtime/src/runtime_internal.hpp kEngramReserve
+
+resident per rank                 84865370204     79.037 GiB
+required reserve                    268435456      0.250 GiB
+resident + reserve                85133805660     79.287 GiB
+control plane accounted           73014444032     68.000 GiB
+unaccounted by control            11850926172     11.037 GiB
+
+-- control plane model --
+  kv_limit                      64424509440
+  runtime KV pool bytes          4294897920  control_exceeds_runtime=yes
+  kv_used while live               21839216  (ACTIVE_SEQ_STATE x sessions only)
+  kv_used after publish          2960030432
+  engram_used                             0  (never reserved in production)
+  user_quota                    16106127360  per_user_need 367273902  blocks=no
+
+-- checks --
+  all checks passed

@@ -1,0 +1,2 @@
+Command exited with non-zero status 2
+elapsed_s=1.35 maxrss_kb=392564

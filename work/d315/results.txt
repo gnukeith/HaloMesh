@@ -1,0 +1,166 @@
+D315 R11 caller position/ancestor validation and later consumer failure map
+SCOPE host CPU synthetic; lock=8 core=8; no kernel/V execution, GPU support or runtime enablement; R11 seal uses existing tree_lo/tree_hi ABI fields
+PASS source_anchors_exact anchors=79 files=4 pinned_V_runtime_src
+SOURCE_ANCHORS count=79 all_ok=1
+PASS tree_nullptr_sites_forward explicit=3 plus multi_zero_init_fwd1460
+R11_TOPOLOGY rows=11 max_depth=9 mask_bits=121 seal_lo=0x52313101 seal_hi=0xa5a99e5d
+== REAL CALLER PRECONDITION / POSITIONAL PROGRESSION ==
+PASS caller_unchanged_rejects_R11_p126_row10 first_failure=forward.cpp:2826 row=10 abs_pos=135 expected=136 checks=27
+PASS caller_preconditions_before_2826_pass_p126 draft_align=10/10 deferred=0 processed=p0
+PASS caller_r11_validation_accepts_p126 seal=0xa5a99e5d checks=178
+PASS caller_legal_positional_progression_p126 positions=0..8,9,9 depths; parent_pos+1=row_pos; max_pos=p0+9
+PASS caller_unchanged_rejects_R11_p127_row10 first_failure=forward.cpp:2826 row=10 abs_pos=136 expected=137 checks=27
+PASS caller_preconditions_before_2826_pass_p127 draft_align=10/10 deferred=0 processed=p0
+PASS caller_r11_validation_accepts_p127 seal=0xa5a99e5d checks=178
+PASS caller_legal_positional_progression_p127 positions=0..8,9,9 depths; parent_pos+1=row_pos; max_pos=p0+9
+PASS caller_unchanged_rejects_R11_p128_row10 first_failure=forward.cpp:2826 row=10 abs_pos=137 expected=138 checks=27
+PASS caller_preconditions_before_2826_pass_p128 draft_align=10/10 deferred=0 processed=p0
+PASS caller_r11_validation_accepts_p128 seal=0xa5a99e5d checks=178
+PASS caller_legal_positional_progression_p128 positions=0..8,9,9 depths; parent_pos+1=row_pos; max_pos=p0+9
+PASS linear_K2_behavior_preserved rows=3 accepted_linear_old_checks=11 new_checks=12
+PASS linear_K3_behavior_preserved rows=4 accepted_linear_old_checks=13 new_checks=14
+PASS linear_multislot_valid_spec_batch_preserved two linear slots pass engine.cpp:1568-1596 control
+PASS linear_16row_not_misread_as_R16 flags=3 contiguous rows16 accepted linear; tree_lo/hi=0 bypasses R11 seal
+PASS R16_unchanged_fallback_refused_row2 R16 linear predicate fails row2 abs_pos=128 expected=129
+PASS R16_seal_attempt_explicitly_refused R11 seal does not accept 16-row R16: R16 refused on unchanged R11 seal/ABI
+REFUSAL R16 rows=16 unchanged=row2_seal=R16_unchanged_ABI
+PASS shared_R11_S2_refused_unchanged_ABI valid_spec_batch false at row=10; m=22>16 (attention_m=22 >16)
+PASS shared_R11_validator_explicit_reject shared call refused: one active slot only
+REFUSAL shared_S2 rows=22 m=22>16 line=2765/validator_RejectShared
+PASS caller_deferred_slot_rejected_line2779 slot.deferred refused
+PASS caller_draft_mismatch_rejected_line2769 rows[i].token != spec_drafts[i-1] row=10
+PASS stale_processed_history_line2823_rejected run.p0 != seq.processed (stale processed/history)
+PASS stale_history_token_rejected stale history/anchor at p0
+PASS stale_anchor_rejected stale history/anchor at p0
+PASS stale_history_end_rejected stale history/anchor at p0
+== NEGATIVE MUTATIONS / RANK SEAL / ANCESTOR ==
+PASS mutation_control_base_accepted rank_seal=0xa5a99e5d validator_checks=178
+PASS mut_row10_linearized_position verdict=REJECT_POSITION row=10 line=2826 detail=abs_pos != p0+depth row=10
+PASS mut_row5_bad_parent_position verdict=REJECT_POSITION row=5 line=2826 detail=abs_pos != p0+depth row=5
+PASS mut_row10_bad_parent verdict=REJECT_PARENT_CHAIN row=10 line=2826 detail=parent/depth differs from fixed one-fork R11 topology row=10
+PASS mut_row6_bad_parent_chain verdict=REJECT_PARENT_CHAIN row=6 line=2826 detail=parent/depth differs from fixed one-fork R11 topology row=6
+PASS mut_row10_mask_ancestor_omission verdict=REJECT_MASK_ANCESTOR row=10 line=2826 detail=ancestor/self mask omission row=10
+PASS mut_row10_mask_sibling_leak verdict=REJECT_MASK_SIBLING row=10 line=2826 detail=inactive sibling/extra mask bits row=10
+PASS mut_row9_mask_alias verdict=REJECT_MASK_SIBLING row=9 line=2826 detail=inactive sibling/extra mask bits row=9
+PASS mut_row10_mask_width_bit11 verdict=REJECT_MASK_WIDTH row=10 line=2826 detail=mask has bits beyond 11-row tree row=10
+PASS D255_7x8_mask_ABI_truncates_R11_row8 row8_mask=0x1ff pack=0; 11 rows need 121 mask positions/22B
+PASS mut_row10_owner_rank verdict=REJECT_OWNER_RANK row=10 line=2826 detail=owner_rank != row%3 at row=10
+PASS mut_owner_rank_swapped verdict=REJECT_OWNER_RANK row=9 line=2826 detail=owner_rank != row%3 at row=9
+PASS mut_seal_tamper_falls_to_linear_refusal verdict=REJECT_POSITION line=2826 row=10
+PASS mut_no_seal_linear_path_rejects_row10 R11 without seal cannot bypass linear predicate
+PASS mut_sibling_tokens_duplicate verdict=REJECT_SHAPE row=10 line=2826 detail=sibling leaf tokens must be distinct
+PASS rank_seal_census_and_disjoint_tag owners=4/4/3 seal_lo=0x52313101 seal_hi=0xa5a99e5d
+== ACCEPTED PATH COMMIT p0=126/127/128 (D228/D296) ==
+PASS commit_fullB_exact_p126 moved=384012 launches=2 copied=71696 alloc/rel=1/0 diff=exact
+PASS commit_fullB_page_span_p126 page1 allocated and retained; max_pos=135
+PASS commit_fullB_shared_root_once_path_positions_p126 pos_tokens size=p0+10 root once, path depths 0..9, no sibling slot
+PASS commit_fullB_sibling_KV_not_leaked_p126 ring_slot=7 page=1 rec_idx=199 winner=B loser=A
+PASS commit_fullB_comp_parity_winner_vs_loser_p126 comp slices match path winner and differ from losing sibling parity
+COMMIT p0=126 winner=B kept=10 moved=384012 launches=2 copied=71696 alloc=1 release=0 exact=1 sibling_leak=0
+PASS commit_fullA_exact_p126 winner=A kept=10 diff=exact
+PASS commit_late_failed_sibling_rollback_p126 kept=9 both leaves evaluated/rejected; leaf ring=parent bytes; leaf record zero; diff=exact
+PASS commit_cancel_kept0_releases_page_p126 alloc=1 release=1 parent exact; diff=exact
+PASS commit_fullB_exact_p127 moved=379740 launches=2 copied=70628 alloc/rel=1/0 diff=exact
+PASS commit_fullB_page_span_p127 page1 allocated and retained; max_pos=136
+PASS commit_fullB_shared_root_once_path_positions_p127 pos_tokens size=p0+10 root once, path depths 0..9, no sibling slot
+PASS commit_fullB_sibling_KV_not_leaked_p127 ring_slot=8 page=1 rec_idx=200 winner=B loser=A
+PASS commit_fullB_comp_parity_winner_vs_loser_p127 comp slices match path winner and differ from losing sibling parity
+COMMIT p0=127 winner=B kept=10 moved=379740 launches=2 copied=70628 alloc=1 release=0 exact=1 sibling_leak=0
+PASS commit_fullA_exact_p127 winner=A kept=10 diff=exact
+PASS commit_late_failed_sibling_rollback_p127 kept=9 both leaves evaluated/rejected; leaf ring=parent bytes; leaf record zero; diff=exact
+PASS commit_cancel_kept0_releases_page_p127 alloc=1 release=1 parent exact; diff=exact
+PASS commit_fullB_exact_p128 moved=384008 launches=2 copied=71696 alloc/rel=1/0 diff=exact
+PASS commit_fullB_page_span_p128 page1 allocated and retained; max_pos=137
+PASS commit_fullB_shared_root_once_path_positions_p128 pos_tokens size=p0+10 root once, path depths 0..9, no sibling slot
+PASS commit_fullB_sibling_KV_not_leaked_p128 ring_slot=9 page=1 rec_idx=201 winner=B loser=A
+PASS commit_fullB_comp_parity_winner_vs_loser_p128 comp slices match path winner and differ from losing sibling parity
+COMMIT p0=128 winner=B kept=10 moved=384008 launches=2 copied=71696 alloc=1 release=0 exact=1 sibling_leak=0
+PASS commit_fullA_exact_p128 winner=A kept=10 diff=exact
+PASS commit_late_failed_sibling_rollback_p128 kept=9 both leaves evaluated/rejected; leaf ring=parent bytes; leaf record zero; diff=exact
+PASS commit_cancel_kept0_releases_page_p128 alloc=1 release=1 parent exact; diff=exact
+== LATER POSITION CONSUMERS / NEXT EXACT FAILURE ==
+PASS later_context_cap_p1048566 unchanged_line2824=CAPACITY(1048577>1048576) r11_path=ACCEPT(max_pos=1048575)
+PASS later_context_cap_p1048567_rejected max_pos=1048576 >= HM_CONTEXT_MAX rejected line2824
+PASS later_SpecPages_target_seams_equal p126/127/128 last_page=1/1/1; failure appears at p0=128k-10
+PASS later_SpecPages_row_span_overcount_boundary p118 row_last=1 pos_last=0; p246 row_last=2 pos_last=1
+PASS later_SpecPages_rollback_keep0_underflow_at_start0 start=0 keep=0 -> p_start=33554432 > 8191
+INV id=specpages line=forward.cpp:2846,runtime_internal.hpp:1713-1726 issue=rows=11_vs_position_span=10 p126/127/128_equal p118_overcount p1048566_oob
+PASS later_row_pos_staging_preserves_abs_pos forward.cpp:2906 pos[r]=rows[r].abs_pos correct; downstream kernel calls still linear
+INV id=row_pos_staging line=forward.cpp:2906 issue=none_per_row_correct note=downstream_ops_still_linear
+PASS later_yoco_pruned_target_row_count_off_by_one forward.cpp:2955 p0+rows=138 vs canonical max_pos+1=137
+INV id=yoco_pruned line=forward.cpp:2951,2955,2962-2985 issue=p0+rows_row_count note=YocoPlan_body_outside_assigned_files
+PASS later_attention_window_batch_span_row_count fwd1324-1326 win_span=11_positions vs canonical10; AttentionBatch end=p0+r.count groups=69 vs68
+INV id=attention_window_batch line=forward.cpp:1324-1330,runtime_internal.hpp:1829-1853 issue=win_span_and_AttentionBatch_end_use_p0+count first_delta=p127_plus1
+PASS later_prefill_history_duplicate_row_rejected_line2867 tree prefill at p0=126 rejects row10 line2867 (i=10, abs_pos=135 < end=136)
+PASS later_prefill_loop_skipped_for_decode spec_verify slot.kind=0 skips forward.cpp:2859-2885
+INV id=prefill_history line=forward.cpp:2865-2867 issue=i_index_and_abs_pos+1_assume_linear first_error=row10_line2867_for_prefill
+PASS later_engram_row_history_sibling_leak_p126 V row10 history includes loser row9; prefix hits at same abs_pos=2
+PASS later_engram_row_history_sibling_leak_p127 V row10 history includes loser row9; prefix hits at same abs_pos=2
+PASS later_engram_row_history_sibling_leak_p128 V row10 history includes loser row9; prefix hits at same abs_pos=2
+INV id=engram_history line=forward.cpp:2928-2944 issue=sequential_BFS_eng_hist_and_pos+1_capture first_failure=p126/127/128_row10 status=SIBLING_HISTORY_LEAK
+PASS later_window_ring_linear_mapping_p126 first_mismatch_row=10 ring_slot canon=7 row9_loser=7 row10_winner=8 w_end=136
+PASS later_window_ring_linear_mapping_p127 first_mismatch_row=10 ring_slot canon=8 row9_loser=8 row10_winner=9 w_end=137
+PASS later_window_ring_linear_mapping_p128 first_mismatch_row=10 ring_slot canon=9 row9_loser=9 row10_winner=10 w_end=138
+INV id=window_ring line=forward.cpp:1164,1181,1190,1252 issue=p0+r_row_order_vs_p0+depth row10=p0+10_vs_p0+9 first_ring_leak=row9_loser_at_canonical_slot
+PASS later_attention_tree_null_sibling_visibility pa.tree=nullptr f1357/1404/1446 + multi pa{} f1460; row10 mask=0x5ff excludes row9; linear visible mask=0x7ff includes row9
+INV id=attention_tree line=forward.cpp:1357,1404,1446,1460,spec.cpp:451 issue=no_uint16_ancestor_mask_passed sibling_leak=row9_visible_to_row10
+PASS later_index_query_n_p127 index_queries n=(p0+11)/2=69 vs canonical (max_pos+1)/2=68
+PASS later_need_idx_q_boundary_p1015 V (p0+cnt)/2=513>512 enables idx_q; canonical 512 not >512
+INV id=index_query line=forward.cpp:1063,1303 issue=(p0+cnt)/cr_vs_max_position+1/cr p127_delta=1
+PASS later_headrows_all_emit_valid head.size=11=rows; all rows flags=3 as V verify builder
+PASS later_headrows_missing_emit_rejected_line3048 emit_flag_removed_leaf_row9 -> head.size=10 != rows=11 -> E_PROTOCOL line3048
+PASS later_verify_mode_greedy_passes
+PASS later_verify_mode_missing_sampled_line3070 count=11 requires q_sparse>=10; no U2 producer -> Missing -> E_PROTOCOL line3070
+INV id=verify_mode line=forward.cpp:3067-3070 issue=sampled_R11_without_sparse_q_returns_E_PROTOCOL first_returned_error=line3070
+PASS later_greedy_flat_commit_branchB_counterexample V greedy flat accepts=9 vs R11 tree kept=10; flat compares row9 draft token0 at fork target=1 and drops branch-B leaf/bonus
+PASS later_greedy_flat_commit_branchA_control_coincides branch-A full accept flat accepted=10 coincides with kept=10; branch-B is discriminator
+INV id=greedy_commit line=forward.cpp:527-547,3090,runtime_internal.hpp:1664-1669 issue=row_linear_spec_drafts_vs_tree_branch first_commit_mismatch=branchB_kept=10_vs_accepted=9
+PASS later_rollback_row_prefix_positions_line3245-3263 V restores assumed positions p0+9,p0+10 (2); canonical kept9 restores only p0+9 (1)
+PASS later_row_prefix_rollback_branchB_mismatch row-prefix row9 token0 vs branch-B row10 token1; eng_hist_rollback/mtp/prefix use row index
+PASS later_processed_offset_branchB s->processed += valid_rows (line3294) 136 vs canonical 137 for branch-B
+INV id=rollback line=forward.cpp:3240-3278,runtime_internal.hpp:1713-1726,1207-1210,3255 issue=valid_rows_row_prefix_and_row_indexed_journal first_mismatch=branchB_row9_vs_row10
+PASS later_spec_valid_rows_floor_kept0 spec_valid_rows(11,0)=1 cannot represent cancellation kept=0
+PASS later_predecessor_mtp_row_index_branchB save_predecessor/mtp_seed row=run.row0+valid_rows-1=9 (loser) vs winner row10; capture_prefix end=p0+10 -> row9
+PASS later_capture_prefix_row_mapping run.row0+end-p0-1=9 vs branchB row10
+INV id=mtp_predecessor line=forward.cpp:3021,3290,2258,spec.cpp:298-318 issue=row0+valid_rows-1_and_end-p0-1_linear first_mismatch=branchB_row9_vs_row10
+PASS later_index_queries_dist_monotonic_note fwd723 per-row abs_pos correct; lengths[count-1] safe only because R11 depths nondecreasing
+INV id=index_queries_dist line=forward.cpp:723-726 issue=per_row_abs_pos_ok_last_length_assumes_monotonic status=SAFE_FOR_R11_NONDECREASING
+INV id=dspine2_predecessor line=forward.cpp:2962-2985,3280-3291,2224-2258 issue=yoco.spans_run.row0/count_and_row0+valid_rows-1_linear first_mismatch=branchB_row9
+PASS later_targetbatch_prompt_projection_row_mapping TargetBatch/prompt_projection formula maps row10 -> 137 vs canonical 136; single-tile decode kind0 does not cut, prefill/sliced tree would
+INV id=targetbatch_prompt line=forward.cpp:1831,runtime_internal.hpp:1898-1912 issue=row_index_assumed_position first_mismatch=row10_maps_137_vs_136
+PASS later_verify_row_loop_linear_drafts rows3119-3238 verify_one_row uses drafts[r] linear; branch-B fork target != row9 draft
+INV id=verify_rows line=forward.cpp:3063-3238,runtime_internal.hpp:1664-1669 issue=data_dependent_draft_chain_assumes_linear_branch first_mismatch=branchB_r8
+INV id=engine_builder line=engine.cpp:1568-1596,1878-1891 issue=linear_abs_pos_start_pos+k_no_tree_fields; R11_caller_plan_requires_internal_producer
+ENGINE_BUILDER can_emit_R11_tree=0 linear_abs_pos=start_pos+k tree_fields_only_existing_tree_lo_hi=1
+PASS later_sharded_skip_cyclic_legal run.count=11>9 skips sharded unfiltered Q; cyclic g=11<=18 and gather=11<=20 legal
+INV id=verify_collective line=forward.cpp:2383,3203,3213 issue=sharded_Q_skipped_count11; sparse_Q_producer_absent; cyclic/gather_legal
+NEXT_FAILURE_DECODE_SOURCE_ORDER line=forward.cpp:2928-2944 name=engram_row_history status=EXPECTED_FAILURE sibling_history_leak=1
+NEXT_FAILURE_KV_STATE line=forward.cpp:1164-1190 name=window_ring_row_order status=EXPECTED_FAILURE row10_pos=p0+10_vs_p0+9 loser_leak=1
+NEXT_FAILURE_COMPRESSION line=forward.cpp:1195-1266 name=compression_group_page_boundary status=EXPECTED_FAILURE p127_gcount=6_vs_5 p127_index_n=69_vs_68 record_and_parity_leak=1
+NEXT_FAILURE_VERIFY line=forward.cpp:3067-3091,527-547,3240-3294 name=greedy_flat_commit_branchB status=EXPECTED_FAILURE accepted=9_vs_kept=10 sampled_no_q_error_line=3070
+PASS SpecPages_ensure_pages_p118_row_span_overcount p0=118 row_last=1 pos_last=0 row_used=2 pos_used=1
+PASS comp_boundary_p126_sibling_parity_record_leak p0=126 canon_max_pos=135 v_w_end=136 full_idx canon=199 row9=199 row10=200 parity_diff=1 gcount_v=5/canon=5 index_n_v=68/canon=68
+PASS compression_group_count_equal_p126 gcount=5 index_n=68 (parity/record failure remains)
+PASS comp_boundary_p127_sibling_parity_record_leak p0=127 canon_max_pos=136 v_w_end=137 full_idx canon=200 row9=200 row10=201 parity_diff=1 gcount_v=6/canon=5 index_n_v=69/canon=68
+PASS compression_group_boundary_p127_exact_count_failure v_gcount=6 canon=5 v_index_n=69 canon=68 (odd p0, 11 rows vs 10 positions)
+PASS comp_boundary_p128_sibling_parity_record_leak p0=128 canon_max_pos=137 v_w_end=138 full_idx canon=201 row9=201 row10=202 parity_diff=1 gcount_v=5/canon=5 index_n_v=69/canon=69
+PASS compression_group_count_equal_p128 gcount=5 index_n=69 (parity/record failure remains)
+PASS SpecPages_ensure_pages_p246_row_span_overcount p0=246 row_last=2 pos_last=1 row_used=3 pos_used=2
+PASS comp_boundary_p254_page256_seam page_last_equal p0=254 leaf_record_delta=1 parity_diff=1 gcount_delta=0 index_n_delta=0
+PASS comp_boundary_p255_page256_seam page_last_equal p0=255 leaf_record_delta=1 parity_diff=1 gcount_delta=1 index_n_delta=1
+PASS comp_boundary_p256_page256_seam page_last_equal p0=256 leaf_record_delta=1 parity_diff=1 gcount_delta=0 index_n_delta=0
+PASS SpecPages_context_edge_p1048566_row_span_oob row_last=8192 oob vs pos_last=8191 valid; line2824 row-count also rejects
+PASS comp_boundary_p126_comp_state_parity_bytes_differ canonical path parity slices differ from V row-linear BFS rows
+PASS comp_boundary_p127_comp_state_parity_bytes_differ canonical path parity slices differ from V row-linear BFS rows
+PASS comp_boundary_p128_comp_state_parity_bytes_differ canonical path parity slices differ from V row-linear BFS rows
+== ADDED WORK vs ORDINARY K2/K3 (PROJECTED vs ACTUAL) ==
+PASS projected_R11_schedule_cost rows=11 passes=1 attn=120 staging=6 exchange=1 gather=1 idle=1 unused=1
+PASS projected_linear_K2_full10_cost rows=12 passes=4 attn=480 staging=20 exch=4 gath=4 idle=0 unused=2
+PASS projected_linear_K3_full10_cost rows=12 passes=3 attn=360 staging=15 exch=3 gath=3 idle=6 unused=2
+PASS actual_caller_validation_counts R11_rows=11 R11_checks=178 K2_checks=12 K3_checks=14
+ACTUAL_CALLER_WORK R11_checks=178 K2_checks=12 K3_checks=14 R11_rows=11 K2_rows=3 K3_rows=4 host_timing_in_timing_txt=1
+PROJECTED_COST arm=R11 rows=11 passes=1 attn=120 staging=6 exch=1 gath=1 idle=1 unused=1
+PROJECTED_COST arm=linear_K2_full10 rows=12 passes=4 attn=480 staging=20 exch=4 gath=4 idle=0 unused=2
+PROJECTED_COST arm=linear_K3_full10 rows=12 passes=3 attn=360 staging=15 exch=3 gath=3 idle=6 unused=2
+SUMMARY linear_preserved=1 R16_refused=1 shared_refused=1 bad_parent_rejected=1 stale_history_rejected=1 rank_seal=0xa5a99e5d sibling_kv_leak_witness=1 accepted_path_commit_p126_127_128=1 later_consumers=19 next_failure_exposed=1 bypass=0 runtime_enablement=0 kernel_exec=0
+CHECKS total=122 failures=0

@@ -1,0 +1,31 @@
+cand_gemv.inc        hip/linear.hip                 234-243   gemv conversion, stock and operand branches src=0677316d1574f0a9 out=f38ebee66972fb97
+cand_small.inc       hip/linear.hip                 396-410   small_gemm conversion, stock and operand branches src=0677316d1574f0a9 out=8fa9b408a483772c
+cand_gemm.inc        hip/linear.hip                 580-603   gemm conversion, stock and operand branches src=0677316d1574f0a9 out=f7069ac8eb16abfc
+cand_producer.inc    runtime/src/runtime_ops.hip    767-801   operand producer kernel                    src=470cc5dc009f7311 out=c08f2c588afb0a27
+v8_common.inc        hip/common.hpp                  41-43    hm::reject                                 src=6478b37af0fb6afc out=fdf672a9dd376947
+v8_fragment.inc      hip/common.hpp                  66-75    BfFragment and other_half                  src=6478b37af0fb6afc out=0f51e719926485f2
+v8_types.inc         hip/linear.hip                  32-37    Eight Fragment Acc Words4 Pair             src=d9f3d8da85752611 out=ca50cfeeee7bb890
+v8_peak.inc          hip/linear.hip                  70-78    peak                                       src=d9f3d8da85752611 out=9a52a37b9423e7a7
+v8_group.inc         hip/linear.hip                  79-86    gemv_capacity and Group                    src=d9f3d8da85752611 out=03bbdceaf4cc9e17
+v8_quant_strip.inc   hip/linear.hip                 179-197   quant_strip                                src=d9f3d8da85752611 out=dbb616a819f47aad
+v8_small.inc         hip/linear.hip                 375-379   small_gemm stock conversion                src=d9f3d8da85752611 out=69aa440b547db4da
+v8_gemm.inc          hip/linear.hip                 547-559   gemm stock conversion                      src=d9f3d8da85752611 out=4bab83cd31296be6
+v8_fetch_off.inc     hip/linear.hip                 285-285   fetch_activation plane offset              src=d9f3d8da85752611 out=3ac1a245581fe4d9
+v8_gemm_off.inc      hip/linear.hip                 528-528   gemm fetch_panel plane offset              src=d9f3d8da85752611 out=e1548dd2675b0717
+v8_producer.inc      runtime/src/runtime_ops.hip    731-749   stock producer kernel                      src=891af0af8897c3b7 out=9381ccf1ba84c407
+v8_ops_helpers.inc   runtime/src/runtime_ops.hip     12-43    ops bits real expand bf16 e8m0 fp8         src=891af0af8897c3b7 out=0ff52f8a5ebe9cb5
+cand_guard.inc       hip/linear.hip                 733-735   operand entry guard                        src=0677316d1574f0a9 out=d093e21d3739f577
+cand_slice.inc       runtime/src/runtime_internal.hpp  1877-1889  ProjectionSlice launch and tile            src=e1774c7bc86932f5 out=0a993c71a241e601
+cand_tile.inc        runtime/src/forward.cpp        395-395   apply_engram tile                          src=ce1324199921da74 out=36238173929528c4
+cand_cnt.inc         runtime/src/forward.cpp        396-396   apply_engram chunk count                   src=ce1324199921da74 out=580ef24e5dfebecf
+cand_launch.inc      runtime/src/forward.cpp        456-456   apply_engram guarded launch count          src=ce1324199921da74 out=580afde9a40460e8
+v8_util.inc          hip/common.hpp                  26-40    aligned overlaps valid_output valid        src=6478b37af0fb6afc out=a93831c38fdb6a7c
+v8_valid_signal.inc  runtime/src/pipeline.hpp       107-110   valid_signal                               src=ede51d2d43d18224 out=f4b3c02a4062b46e
+v8_stock_rules.inc   hip/linear.hip               derived  launch_gemm/launch_gemv conditions and branch values src=d9f3d8da85752611
+    rule cols   line 598   'unsigned cols = gemm_cols(m, n);' (None,)
+    rule waves  line 602   'if (blocks >= 64 && m <= 32)' ([8, 4],)
+    rule bands  line 609   'if (m > 16)' ([2, 1],)
+    rule lanes  line 629   'if (blocks < 32)' ([8, 32],)
+(included directly)  hip/engram_operand.hpp       WHOLE   operand header                             sha256=1237d3e601f710e8e289f1ceca66e7c69ef83039da5814ae4e5d7ff5b4f59d33
+(included directly)  hip/formats.hpp              WHOLE   formats                                    sha256=345477d29bb5c3efbe6d4840e652ce84704443dda711e418a645ca72efadb666
+(included directly)  include/halomesh_kernels.h   WHOLE   kernel API                                 sha256=fb7367e38bf2113d1de663479e6531ca41064a07f4974b242c4e8aecdc348acd

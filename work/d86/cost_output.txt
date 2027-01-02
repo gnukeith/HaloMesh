@@ -1,0 +1,17 @@
+S 1 dense (7239776, 5) device bonus/reject (576, 8) (600, 9)
+ordered 2064 32 dense byte ratio 3507.64 saved busiest-link B/extra phase 44688.3
+hit 1680 24 dense byte ratio 4309.39 saved busiest-link B/extra phase 63507.79
+miss 2304 36 dense byte ratio 3142.26 saved busiest-link B/extra phase 38920.77
+S 2 dense (14479552, 7) device bonus/reject (1152, 8) (1200, 9)
+ordered 4128 32 dense byte ratio 3507.64 saved busiest-link B/extra phase 96526.72
+hit 3360 24 dense byte ratio 4309.39 saved busiest-link B/extra phase 141958.59
+miss 4608 36 dense byte ratio 3142.26 saved busiest-link B/extra phase 83209.93
+S 4 dense (28959104, 11) device bonus/reject (2304, 9) (2400, 10)
+ordered 8256 40 dense byte ratio 3507.64 saved busiest-link B/extra phase 166425.38
+hit 6720 30 dense byte ratio 4309.39 saved busiest-link B/extra phase 254031.16
+miss 9216 45 dense byte ratio 3142.26 saved busiest-link B/extra phase 141946.35
+S 8 dense (57918208, 19) device bonus/reject (4608, 11) (4800, 12)
+ordered 16512 48 dense byte ratio 3507.64 saved busiest-link B/extra phase 332850.76
+hit 13440 36 dense byte ratio 4309.39 saved busiest-link B/extra phase 567834.35
+miss 18432 54 dense byte ratio 3142.26 saved busiest-link B/extra phase 275781.49
+D2H per stream 3619840 Q S8 max-shard/dense B 8275968 24821760

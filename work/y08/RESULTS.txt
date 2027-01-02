@@ -1,0 +1,145 @@
+y08 DSpine2 greedy-default decision certificate - CPU differential
+baseline = verbatim reference-v8 host functions (gen/v8_extracted.manifest)
+  src: dspine2_mix64                      dspine2.cpp    lines    24-   31 sha256/16=c7ef0aa94a556a75
+  src: dspine2_select_token               dspine2.cpp    lines   323-  380 sha256/16=3b78c42f66b6a60c
+  src: dspine2_update_greedy_active       dspine2.cpp    lines   426-  439 sha256/16=b64233595c885d0d
+  src: dspine2_stream_min_cum_prob        dspine2.cpp    lines   441-  467 sha256/16=3792603cce283239
+  src: dspine2_merge_topk                 dspine2.cpp    lines   624-  813 sha256/16=e533e426ee3e88d4
+  src: dspine2_agree_error_and_payload    dspine2.cpp    lines   592-  622 sha256/16=01acec5b452dc613
+  src: split32_extents                    math.cpp       lines    19-   22 sha256/16=63a98b31d9e23c83
+  src: split32_offset                     math.cpp       lines    23-   27 sha256/16=928809645489b5a6
+  src: exact_exp_into                     math.cpp       lines   418-  425 sha256/16=0925494456c93867
+  src: build_distribution                 math.cpp       lines   428-  672 sha256/16=988f128f6961c73a
+  src: sample_distribution                math.cpp       lines   674-  687 sha256/16=98a512f55c61aa0f
+  src: Rng_next                           math.cpp       lines   191-  196 sha256/16=397ea2c694bef9c4
+  src: Rng_uniform01                      math.cpp       lines   197-  199 sha256/16=bba3a145f94b7939
+  src: Rng_exponential                    math.cpp       lines   200-  204 sha256/16=039fcfc89b49961b
+exp parity digest = 0x911b7ccf8dd59643  (all three ranks must report the same value; see REPORT.md)
+
+stream-scaled min_cum_prob (base double(0.30f) as in dspine2.cpp:1803, verbatim dspine2_stream_min_cum_prob):
+  S= 1 theta=0.30000001192092896
+  S= 2 theta=0.39767172453653776
+  S= 4 theta=0.46390812467594783
+  S= 8 theta=0.48080182012131895
+  S=12 theta=0.48080182012131895
+  S=16 theta=0.48080182012131895
+
+per-depth RDMA FP32 input payload (from the v8 constants, kHidden = 5120):
+  S= 1 score_allreduce_B=4096 tail_down_proj_B=20480 score/tail_down=0.2000 score/(score+tail)=0.1667 score_rounds=1
+  S= 8 score_allreduce_B=32768 tail_down_proj_B=163840 score/tail_down=0.2000 score/(score+tail)=0.1667 score_rounds=1
+  S=16 score_allreduce_B=65536 tail_down_proj_B=327680 score/tail_down=0.2000 score/(score+tail)=0.1667 score_rounds=2
+
+== Differential: verbatim baseline vs certificate ==
+shape  theta      pat         depths  match  sound  agree  tier0/tier1/tier2/tier3  amb_groups  repair_B
+S= 1 K=3 th=0.300000  peaked.45    2  ok   ok   ok   1/0/0/0  0  0
+S= 1 K=3 th=0.300000   peaked.9    2  ok   ok   ok   0/1/0/0  0  0
+S= 1 K=3 th=0.300000  peaked1.6    3  ok   ok   ok   1/1/0/0  0  0
+S= 1 K=3 th=0.300000       flat    1  ok   ok   ok   0/0/0/0  0  0
+S= 1 K=3 th=0.300000       ties    1  ok   ok   ok   0/0/0/0  0  0
+S= 1 K=3 th=0.300000   extremes    1  ok   ok   ok   0/0/0/0  0  0
+S= 1 K=3 th=0.300000     wide.3    3  ok   ok   ok   1/1/0/0  0  0
+S= 1 K=3 th=0.300000      gap.5    3  ok   ok   ok   1/1/0/0  0  0
+S= 1 K=8 th=0.300000  peaked.45    2  ok   ok   ok   1/0/0/0  0  0
+S= 1 K=8 th=0.300000   peaked.9    3  ok   ok   ok   1/1/0/0  0  0
+S= 1 K=8 th=0.300000  peaked1.6    5  ok   ok   ok   1/3/0/0  0  0
+S= 1 K=8 th=0.300000       flat    1  ok   ok   ok   0/0/0/0  0  0
+S= 1 K=8 th=0.300000       ties    1  ok   ok   ok   0/0/0/0  0  0
+S= 1 K=8 th=0.300000   extremes    1  ok   ok   ok   0/0/0/0  0  0
+S= 1 K=8 th=0.300000     wide.3    4  ok   ok   ok   1/2/0/0  0  0
+S= 1 K=8 th=0.300000      gap.5    8  ok   ok   ok   1/6/0/0  0  0
+S= 8 K=3 th=0.480802  peaked.45    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=3 th=0.480802   peaked.9    2  ok   ok   ok   6/2/0/0  0  0
+S= 8 K=3 th=0.480802  peaked1.6    3  ok   ok   ok   8/8/0/0  0  0
+S= 8 K=3 th=0.480802       flat    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=3 th=0.480802       ties    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=3 th=0.480802   extremes    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=3 th=0.480802     wide.3    3  ok   ok   ok   3/6/0/0  0  0
+S= 8 K=3 th=0.480802      gap.5    3  ok   ok   ok   8/8/0/0  0  0
+S= 8 K=8 th=0.480802  peaked.45    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=8 th=0.480802   peaked.9    2  ok   ok   ok   5/3/0/0  0  0
+S= 8 K=8 th=0.480802  peaked1.6    5  ok   ok   ok   6/15/0/0  0  0
+S= 8 K=8 th=0.480802       flat    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=8 th=0.480802       ties    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=8 th=0.480802   extremes    1  ok   ok   ok   0/0/0/0  0  0
+S= 8 K=8 th=0.480802     wide.3    3  ok   ok   ok   5/6/0/0  0  0
+S= 8 K=8 th=0.480802      gap.5    8  ok   ok   ok   8/48/0/0  0  0
+S=16 K=3 th=0.480802  peaked.45    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=3 th=0.480802   peaked.9    2  ok   ok   ok   11/5/0/0  0  0
+S=16 K=3 th=0.480802  peaked1.6    3  ok   ok   ok   15/16/0/0  0  0
+S=16 K=3 th=0.480802       flat    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=3 th=0.480802       ties    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=3 th=0.480802   extremes    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=3 th=0.480802     wide.3    3  ok   ok   ok   8/14/0/0  0  0
+S=16 K=3 th=0.480802      gap.5    3  ok   ok   ok   16/16/0/0  0  0
+S=16 K=8 th=0.480802  peaked.45    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=8 th=0.480802   peaked.9    2  ok   ok   ok   9/3/0/0  0  0
+S=16 K=8 th=0.480802  peaked1.6    4  ok   ok   ok   11/29/0/0  0  0
+S=16 K=8 th=0.480802       flat    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=8 th=0.480802       ties    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=8 th=0.480802   extremes    1  ok   ok   ok   0/0/0/0  0  0
+S=16 K=8 th=0.480802     wide.3    3  ok   ok   ok   11/11/0/0  0  0
+S=16 K=8 th=0.480802      gap.5    8  ok   ok   ok   16/96/0/0  0  0
+
+blocks=48 decision_mismatches=0 unsound_boxes=0 rank_disagreements=0
+
+== Counters over the differential (per rank, summed over blocks) ==
+baseline: score_allreduce_B=2101248 score_rounds=86 agree_B=8208 agree_rounds=114 host_copy_B=2101248 producer_syncs=66 inline_waits=180 host_exp_per_rank=877568 tail_depths=66
+cert    : wire_B=13288 rounds=160 d2h_bests_B=0 d2h_scores_B=2101248 producer_syncs=66 inline_waits=160 host_exp_per_rank=514510 (depth0=409600 + tail_local/3=103082 + combine=1828) tail_depths=66
+ratio   : wire=158.7x  host_exp=1.71x  rounds=1.25x  producer_syncs=1.00x  inline_waits=1.12x  d2h_scores=1.00x
+tiers   : tier0=155 tier1=302 tier2=0 tier3=0 ambiguous_groups=0 repair_B=0 repair_rounds=0 journal_B=2101248  (tier0 share of all decisions = 33.9%)
+readback: baseline_B=2101248  cert_dense_B=2101248  cert_compacted_B=700300  cert_zero_copy_B=0 (slot.tx is host-visible after sync_producer)
+
+== Forced ambiguity: vernier row tuned onto the threshold ==
+tuned depth-1 row: cum0=0.98062360752660849 target_prob=0.30592778885632599 achieved=0.30592778885632599 rel=0
+tier-2 landing: cum1=0.30000001192392894 rel_to_theta=9.9999634226067113e-12 tiers=1/0/1/0 amb_groups=1 repair_B=0 repair_rounds=0 journal_B=8192 match=ok needed_repair=no
+tier-3 landing: cum1=0.30000001192092896 rel_to_theta=0 tiers=1/0/0/1 amb_groups=1 repair_B=4096 repair_rounds=1 journal_B=8192 match=ok needed_repair=yes
+  journal removed: failed_closed=yes st=9
+
+== theta = 0 (existing compact winner path, no threshold) ==
+S= 1 K=3 match=ok wire_B=264 rounds=3 baseline_rounds=5 tier0=2 tier1=0
+S= 1 K=8 match=ok wire_B=744 rounds=8 baseline_rounds=15 tier0=7 tier1=0
+S= 8 K=3 match=ok wire_B=264 rounds=3 baseline_rounds=5 tier0=16 tier1=0
+S= 8 K=8 match=ok wire_B=744 rounds=8 baseline_rounds=15 tier0=56 tier1=0
+S=16 K=3 match=ok wire_B=264 rounds=3 baseline_rounds=7 tier0=32 tier1=0
+S=16 K=8 match=ok wire_B=744 rounds=8 baseline_rounds=22 tier0=112 tier1=0
+
+== Counterexamples: naive variants vs the verbatim baseline decision ==
+   (each probe is one row of one synthetic block; theta is the real stream-scaled value)
+CE-A winner-payload-only: random_flips=243/1800  knife_flips=1/1 (families=1)
+    why: tier 0 gives only a denom LOWER bound, so 'stay' is never certified; assuming 'stay unless proven to stop' is wrong whenever the row is flat enough to stop
+    first(random): S=1 K=3 pat=flat depth=1 b=0 theta=0.30000001192092896 base_prob=0.011305130227354946 naive_prob=0.34237428579305657 truth_stays=0 naive_stays=1
+    knife edge: knob=0.0001 base_prob=0.23077456313424041 naive_prob=0.46202197060872402 base_rel_to_theta=0.23075148678638821 truth_stays=0 naive_stays=1
+CE-B local-best shift: random_flips=874/1800  knife_flips=1/1 (families=1)
+    why: partial sums taken at each rank's OWN best overestimate the denominator by exp(best_v - local_best)
+    first(random): S=1 K=3 pat=peaked.45 depth=1 b=0 theta=0.30000001192092896 base_prob=0.3849223473367131 naive_prob=0.25841941470575824 truth_stays=1 naive_stays=0
+    knife edge: knob=22.337015917366742 base_prob=0.30000001192092896 naive_prob=0.14478131877791062 base_rel_to_theta=0 truth_stays=1 naive_stays=0
+CE-C assume-sorted tail: random_flips=534/1800  knife_flips=1/1 (families=1)
+    why: the Pass-1 merge is unordered (dspine2_merge_topk(..., false)), so bounding the tail by the 8th score is unsound
+    first(random): S=1 K=3 pat=flat depth=1 b=0 theta=0.30000001192092896 base_prob=0.011305130227354946 naive_prob=1 truth_stays=0 naive_stays=1
+    knife edge: knob=0.0001 base_prob=0.23077456313424041 naive_prob=0.99999674054119747 base_rel_to_theta=0.23075148678638821 truth_stays=0 naive_stays=1
+CE-D device-style exp: random_flips=0/1800  knife_flips=1/1 (families=1)
+    why: a GPU libm is not the host libm that defines the baseline value
+    knife edge: knob=16.59158598318696 base_prob=0.30000000633342505 naive_prob=0.30000001192092968 base_rel_to_theta=1.8625012273252505e-08 truth_stays=0 naive_stays=1
+CE-D' 1-ULP perturbation: random_flips=0/1800  knife_flips=1/1 (families=3)
+    why: even a 1-ULP difference in one term is a knife edge on the threshold
+    knife edge: knob=21.821878102278713 base_prob=0.30000001192092896 naive_prob=0.30000001192092884 base_rel_to_theta=0 truth_stays=1 naive_stays=0
+CE-F interval midpoint: random_flips=0/1800  knife_flips=1/1 (families=1)
+    why: carrying the midpoint of the enclosure as a point loses the boundary cases
+    knife edge: knob=22.337015917366742 base_prob=0.30000001192092896 naive_prob=0.30000000447034841 base_rel_to_theta=0 truth_stays=1 naive_stays=0
+CE-G no non-finite filter: random_flips=0/1800  knife_flips=1/1 (families=1)
+    why: the baseline skips non-finite scores; not filtering poisons the denominator
+    knife edge: knob=22.337011149007083 base_prob=0.30000001192092896 naive_prob=0 base_rel_to_theta=0 truth_stays=1 naive_stays=0
+CE-H float32 accumulation: random_flips=0/1800  knife_flips=1/1 (families=1)
+    why: accumulating the partial sums in float32 loses real precision
+    knife edge: knob=22.337013244628906 base_prob=0.3000000119209289 naive_prob=0.30000005006790997 base_rel_to_theta=1.8503716341814317e-16 truth_stays=0 naive_stays=1
+CE-K per-rank exp divergence (1 ULP): random_flips=0/1800  knife_flips=1/1 (families=3)
+    why: one rank's std::exp is 1 ULP high on every argument; the certificate sums three per-rank partial sums, so a per-rank libm divergence is the one new precondition the baseline does not need.  At 1 ULP the perturbation is smaller than one ULP of the accumulated denominator - see the sweep below
+    knife edge: knob=21.821878102278713 base_prob=0.30000001192092896 naive_prob=0.3000000119209289 base_rel_to_theta=0 truth_stays=1 naive_stays=0
+CE-K sweep (rank 1 std::exp high by N ULP on every argument, knife-edge rows):  1ULP=FLIP  2ULP=FLIP  4ULP=FLIP  8ULP=FLIP  => smallest divergence that flips a decision: 1 ULP
+CE-E std::exp vs the correctly rounded value (long double reference): mismatches=155/200000  first x=-633.68071295450363 host=6.2511954149609385e-276 correctly_rounded=6.2511954149609377e-276
+CE-J std::exp monotonicity scan over [-745,0]: violations=0/4000001
+    note: no violation found is evidence, not proof.  A ONE-round certificate would need monotonicity (its receiver must bound std::exp at arguments it does not hold); the two-round certificate in y08_cert.hpp does not, which is why tier 1 is a second round.
+
+== Negative controls ==
+
+Checks: 191 passed=191 failed=0

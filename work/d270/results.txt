@@ -1,0 +1,513 @@
+D270 run: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3) / clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+frozen_sha256=48f80e48a86400b1130a14c253778a283f0a4a42d7caeea7fd24100643338962 frozen_lines=141
+--- raw eval (g++ == clang++ byte-identical) ---
+START d270 eval frozen=frozen.txt
+BIND math_checked=256 fails=0
+CSV fam,arm,steps,rows,visited,unused,commits,accepted,bonus,corr,rej_early,rej_late,prop_nodes,prop_entries,suffix_probes,suffix_hits,tdraws,acc_draws,resid_draws,bonus_draws,prop_draws,journal_bytes,ring_restore_rows,comp_bytes,replay_rows,mask_bytes,rescatter_rows,pos_restore_rows,plan_words,plan_bytes,gate_bytes,packet_bytes,q_bytes,r_gate,r_plan,r_prop,r_verify,tasks_done,tokens_done,tokens_partial,mismatches,stream_digest
+TOP edit obs_top1=0.942404 obs_top2=0.982640
+CSV edit,ord,1024,1024,1024,0,1024,0,0,0,0,0,0,0,0,0,1024,0,0,0,0,0,0,0,0,0,0,0,53248,425984,0,0,0,0,1024,0,1024,8,1024,0,0,15bf92c434d4abb8
+TAPE edit ord mismatches=0 tape_diff=0 law_fails=0
+NEGCTL edit ord mutated=0 digest_equal=1 commits_equal=1 tasks=8
+CSV edit,suffix,472,1024,920,104,920,448,135,50,15,11,552,0,472,185,920,0,0,0,0,15565440,104,4546560,96,0,0,0,29145,233160,0,0,0,0,472,0,472,7,920,24,0,f6ed60c9c4830ff9
+TAPE edit suffix mismatches=0 tape_diff=0 law_fails=0
+NEGCTL edit suffix mutated=54 digest_equal=1 commits_equal=1 tasks=7
+DEPTH edit suffix d=0 frozen=0.936170 obs=0.918919 opp=185 se=0.01797 ok
+DEPTH edit suffix d=1 frozen=0.977273 obs=0.857988 opp=169 se=0.01146 ok
+DEPTH edit suffix d=2 frozen=0.767442 obs=0.923611 opp=144 se=0.03521 ok
+DEPTH edit suffix d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV edit,k2,345,1024,1003,21,1003,658,329,13,8,5,679,5432,0,0,3,671,13,329,679,21563520,21,8404992,18,0,0,0,23714,189712,144900,67829760,65184,345,345,1369,345,7,1003,107,0,34c809c1dcced6e8
+TAPE edit k2 mismatches=0 tape_diff=95 law_fails=0
+NEGCTL edit k2 mutated=8 digest_equal=1 commits_equal=1 tasks=7
+DEPTH edit k2 d=0 frozen=0.964706 obs=0.976608 opp=342 se=0.00998 ok
+DEPTH edit k2 d=1 frozen=0.939024 obs=0.984802 opp=329 se=0.01319 ok
+DEPTH edit k2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH edit k2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV edit,k3,258,1024,992,32,992,734,243,15,6,4,766,6128,0,0,0,749,15,243,766,21626880,32,6340608,28,0,0,0,19802,158416,108360,50724864,73536,258,258,1282,258,7,992,96,0,7b2ac637c5872e48
+TAPE edit k3 mismatches=0 tape_diff=95 law_fails=0
+NEGCTL edit k3 mutated=17 digest_equal=1 commits_equal=1 tasks=7
+DEPTH edit k3 d=0 frozen=0.953125 obs=0.976744 opp=258 se=0.01316 ok
+DEPTH edit k3 d=1 frozen=0.901639 obs=0.979920 opp=249 se=0.01887 ok
+DEPTH edit k3 d=2 frozen=0.962963 obs=0.983471 opp=242 se=0.01214 ok
+DEPTH edit k3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV edit,tc2,343,1024,588,436,588,245,75,267,170,98,681,1362,0,0,1,512,267,75,681,21605760,436,8404992,364,0,0,0,23626,189008,144060,67436544,16344,343,343,1367,343,4,588,76,0,69077e688206eb4
+TAPE edit tc2 mismatches=0 tape_diff=49 law_fails=0
+NEGCTL edit tc2 mutated=169 digest_equal=1 commits_equal=1 tasks=4
+DEPTH edit tc2 d=0 frozen=0.529412 obs=0.502924 opp=342 se=0.02699 ok
+DEPTH edit tc2 d=1 frozen=0.422222 obs=0.429412 opp=170 se=0.03788 ok
+DEPTH edit tc2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH edit tc2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV edit,tc3,259,1024,493,531,493,234,39,218,122,25,765,1530,0,0,2,452,218,39,765,21584640,531,6316032,338,0,0,0,19845,158760,108780,50921472,18360,259,259,1283,259,3,493,109,0,a9294555f7524c32
+TAPE edit tc3 mismatches=0 tape_diff=39 law_fails=0
+NEGCTL edit tc3 mutated=313 digest_equal=1 commits_equal=1 tasks=3
+DEPTH edit tc3 d=0 frozen=0.515625 obs=0.525292 opp=257 se=0.03117 ok
+DEPTH edit tc3 d=1 frozen=0.393939 obs=0.462687 opp=134 se=0.04221 ok
+DEPTH edit tc3 d=2 frozen=0.538462 obs=0.606557 opp=61 se=0.06383 ok
+DEPTH edit tc3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV edit,tree4,261,1024,745,279,745,484,246,15,3,12,763,1526,0,0,745,0,0,0,0,16241280,24,6291456,745,1024,745,24,19937,159496,109620,51314688,0,261,261,1024,261,5,745,105,0,466918bcc1414c09
+TAPE edit tree4 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL edit tree4 mutated=18 digest_equal=1 commits_equal=1 tasks=5
+CSV edit,tree8,133,1024,605,419,605,472,125,8,0,6,891,1782,0,0,605,0,0,0,0,13580160,38,3244032,605,1024,605,38,14177,113416,55860,26148864,0,133,133,1024,133,4,605,93,0,a61c6bd639d7c521
+TAPE edit tree8 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL edit tree8 mutated=10 digest_equal=1 commits_equal=1 tasks=4
+CSV edit,tree16,70,1024,507,517,507,437,66,4,1,0,954,1908,0,0,507,0,0,0,0,12270720,74,1720320,507,2021,507,74,11342,90736,29400,13762560,0,70,70,1024,70,3,507,123,0,3596d5cb768ff635
+TAPE edit tree16 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL edit tree16 mutated=8 digest_equal=1 commits_equal=1 tasks=3
+TOP code obs_top1=0.275288 obs_top2=0.451891
+CSV code,ord,1024,1024,1024,0,1024,0,0,0,0,0,0,0,0,0,1024,0,0,0,0,0,0,0,0,0,0,0,53248,425984,0,0,0,0,1024,0,1024,8,1024,0,0,fef51f575adcd631
+TAPE code ord mismatches=0 tape_diff=0 law_fails=0
+NEGCTL code ord mutated=0 digest_equal=1 commits_equal=1 tasks=8
+CSV code,suffix,1018,1024,1018,6,1018,0,0,2,2,0,6,0,1018,2,1018,0,0,0,0,168960,6,49152,2,0,0,0,52986,423888,0,0,0,0,1018,0,1018,7,1018,122,0,5c44fdf5b5d57e64
+TAPE code suffix mismatches=0 tape_diff=0 law_fails=0
+NEGCTL code suffix mutated=4 digest_equal=1 commits_equal=1 tasks=7
+DEPTH code suffix d=0 frozen=0.000000 obs=0.000000 opp=2 se=0.00707 ok
+DEPTH code suffix d=1 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH code suffix d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH code suffix d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV code,k2,345,1024,596,428,596,251,92,249,181,70,679,5432,0,0,4,500,249,92,679,21542400,428,8380416,317,0,0,0,23713,189704,144900,67829760,65184,345,345,1369,345,4,596,84,0,f3bdfcf33338cfb0
+TAPE code k2 mismatches=0 tape_diff=547 law_fails=0
+NEGCTL code k2 mutated=179 digest_equal=1 commits_equal=1 tasks=4
+DEPTH code k2 d=0 frozen=0.383721 obs=0.469208 opp=341 se=0.02633 ok
+DEPTH code k2 d=1 frozen=0.343750 obs=0.572327 opp=159 se=0.03767 ok
+DEPTH code k2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH code k2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV code,k3,260,1024,471,553,471,211,33,224,137,28,764,6112,0,0,3,435,224,33,764,21563520,553,6316032,336,0,0,0,19889,159112,109200,51118080,73344,260,260,1284,260,3,471,87,0,bd12564b4e00159
+TAPE code k3 mismatches=0 tape_diff=422 law_fails=0
+NEGCTL code k3 mutated=329 digest_equal=1 commits_equal=1 tasks=3
+DEPTH code k3 d=0 frozen=0.375000 obs=0.466926 opp=257 se=0.03020 ok
+DEPTH code k3 d=1 frozen=0.458333 obs=0.483333 opp=120 se=0.04548 ok
+DEPTH code k3 d=2 frozen=0.545455 obs=0.568966 opp=58 se=0.06538 ok
+DEPTH code k3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV code,tc2,345,1024,602,422,602,257,85,256,169,90,679,1358,0,0,4,513,256,85,679,21542400,422,8380416,343,0,0,0,23713,189704,144900,67829760,16296,345,345,1369,345,4,602,90,0,1df5bc27efc0415a
+TAPE code tc2 mismatches=0 tape_diff=572 law_fails=0
+NEGCTL code tc2 mutated=166 digest_equal=1 commits_equal=1 tasks=4
+DEPTH code tc2 d=0 frozen=0.458824 obs=0.504399 opp=341 se=0.02698 ok
+DEPTH code tc2 d=1 frozen=0.435897 obs=0.494186 opp=172 se=0.03781 ok
+DEPTH code tc2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH code tc2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV code,tc3,260,1024,481,543,481,221,31,226,131,36,764,1528,0,0,3,447,226,31,764,21563520,543,6316032,354,0,0,0,19889,159112,109200,51118080,18336,260,260,1284,260,3,481,97,0,a5d4ef3e2843dbb9
+TAPE code tc3 mismatches=0 tape_diff=444 law_fails=0
+NEGCTL code tc3 mutated=317 digest_equal=1 commits_equal=1 tasks=3
+DEPTH code tc3 d=0 frozen=0.584615 obs=0.490272 opp=257 se=0.03074 ok
+DEPTH code tc3 d=1 frozen=0.432432 obs=0.507937 opp=126 se=0.04413 ok
+DEPTH code tc3 d=2 frozen=0.687500 obs=0.484375 opp=64 se=0.05794 ok
+DEPTH code tc3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV code,tree4,260,1024,398,626,398,138,70,190,137,56,764,1528,0,0,398,0,0,0,0,16241280,371,6316032,398,1024,398,371,19892,159136,109200,51118080,0,260,260,1024,260,3,398,14,0,4a65e8c6932f6e1f
+TAPE code tree4 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL code tree4 mutated=326 digest_equal=1 commits_equal=1 tasks=3
+CSV code,tree8,131,1024,218,806,218,87,38,93,65,1,893,1786,0,0,218,0,0,0,0,13537920,423,3194880,218,1024,218,423,14087,112696,55020,25755648,0,131,131,1024,131,1,218,90,0,20f316e334a13881
+TAPE code tree8 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL code tree8 mutated=185 digest_equal=1 commits_equal=1 tasks=1
+CSV code,tree16,65,1024,116,908,116,51,19,46,28,0,959,1918,0,0,116,0,0,0,0,12165120,460,1572864,116,2047,116,460,11117,88936,27300,12779520,0,65,65,1024,65,0,116,116,0,2a8773fac65d8c92
+TAPE code tree16 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL code tree16 mutated=92 digest_equal=1 commits_equal=1 tasks=0
+TOP reason obs_top1=0.730807 obs_top2=0.878766
+CSV reason,ord,1024,1024,1024,0,1024,0,0,0,0,0,0,0,0,0,1024,0,0,0,0,0,0,0,0,0,0,0,53248,425984,0,0,0,0,1024,0,1024,8,1024,0,0,b113e030f421a1b1
+TAPE reason ord mismatches=0 tape_diff=0 law_fails=0
+NEGCTL reason ord mutated=0 digest_equal=1 commits_equal=1 tasks=8
+CSV reason,suffix,767,1024,868,156,868,101,22,65,35,8,257,0,767,87,868,0,0,0,0,7265280,156,2138112,103,0,0,0,42027,336216,0,0,0,0,767,0,767,6,868,100,0,6d6dd49fdc7be771
+TAPE reason suffix mismatches=0 tape_diff=0 law_fails=0
+NEGCTL reason suffix mutated=91 digest_equal=1 commits_equal=1 tasks=6
+DEPTH reason suffix d=0 frozen=0.333333 obs=0.597701 opp=87 se=0.05054 ok
+DEPTH reason suffix d=1 frozen=0.000000 obs=0.568627 opp=51 se=0.00140 ok
+DEPTH reason suffix d=2 frozen=0.000000 obs=0.714286 opp=28 se=0.00189 ok
+DEPTH reason suffix d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV reason,k2,345,1024,931,93,931,586,282,60,33,27,679,5432,0,0,3,646,60,282,679,21563520,93,8404992,87,0,0,0,23714,189712,144900,67829760,65184,345,345,1369,345,7,931,35,0,24f717bc5ba0ffcb
+TAPE reason k2 mismatches=0 tape_diff=415 law_fails=0
+NEGCTL reason k2 mutated=33 digest_equal=1 commits_equal=1 tasks=7
+DEPTH reason k2 d=0 frozen=0.811765 obs=0.903509 opp=342 se=0.02114 ok
+DEPTH reason k2 d=1 frozen=0.927536 obs=0.911184 opp=304 se=0.01487 ok
+DEPTH reason k2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH reason k2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV reason,k3,259,1024,881,143,881,622,191,65,31,18,765,6120,0,0,3,687,65,191,765,21563520,143,6291456,117,0,0,0,19844,158752,108780,50921472,73440,259,259,1283,259,6,881,113,0,11e79c9189294774
+TAPE reason k3 mismatches=0 tape_diff=386 law_fails=0
+NEGCTL reason k3 mutated=78 digest_equal=1 commits_equal=1 tasks=6
+DEPTH reason k3 d=0 frozen=0.937500 obs=0.878906 opp=256 se=0.01513 ok
+DEPTH reason k3 d=1 frozen=0.833333 obs=0.928571 opp=224 se=0.02490 ok
+DEPTH reason k3 d=2 frozen=0.877551 obs=0.913043 opp=207 se=0.02278 ok
+DEPTH reason k3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV reason,tc2,344,1024,726,298,726,382,156,184,114,70,680,1360,0,0,4,566,184,156,680,21542400,298,8355840,254,0,0,0,23668,189344,144480,67633152,16320,344,344,1368,344,5,726,86,0,ef11f4db45f35beb
+TAPE reason tc2 mismatches=0 tape_diff=295 law_fails=0
+NEGCTL reason tc2 mutated=114 digest_equal=1 commits_equal=1 tasks=5
+DEPTH reason tc2 d=0 frozen=0.682353 obs=0.664706 opp=340 se=0.02525 ok
+DEPTH reason tc2 d=1 frozen=0.568966 obs=0.690265 opp=226 se=0.03294 ok
+DEPTH reason tc2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH reason tc2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV reason,tc3,258,1024,620,404,620,362,84,173,95,36,766,1532,0,0,1,535,173,84,766,21605760,404,6316032,286,0,0,0,19801,158408,108360,50724864,18384,258,258,1282,258,4,620,108,0,abfd744a2f09fa3f
+TAPE reason tc3 mismatches=0 tape_diff=268 law_fails=0
+NEGCTL reason tc3 mutated=231 digest_equal=1 commits_equal=1 tasks=4
+DEPTH reason tc3 d=0 frozen=0.661538 obs=0.630350 opp=257 se=0.02952 ok
+DEPTH reason tc3 d=1 frozen=0.634146 obs=0.734568 opp=162 se=0.03784 ok
+DEPTH reason tc3 d=2 frozen=0.500000 obs=0.698276 opp=116 se=0.04642 ok
+DEPTH reason tc3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV reason,tree4,259,1024,629,395,629,370,179,80,36,45,765,1530,0,0,629,0,0,0,0,16241280,140,6316032,629,1024,629,140,19847,158776,108780,50921472,0,259,259,1024,259,4,629,117,0,c09fee014851bac0
+TAPE reason tree4 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL reason tree4 mutated=116 digest_equal=1 commits_equal=1 tasks=4
+CSV reason,tree8,133,1024,453,571,453,320,78,55,17,19,891,1782,0,0,453,0,0,0,0,13516800,187,3219456,453,1024,453,187,14177,113416,55860,26148864,0,133,133,1024,133,3,453,69,0,fc92fa7976f73da2
+TAPE reason tree8 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL reason tree8 mutated=91 digest_equal=1 commits_equal=1 tasks=3
+CSV reason,tree16,70,1024,318,706,318,248,45,25,2,4,954,1908,0,0,318,0,0,0,0,11235840,214,1695744,318,2024,318,214,11342,90736,29400,13762560,0,70,70,1024,70,2,318,62,0,d5fe83b1837ca1ff
+TAPE reason tree16 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL reason tree16 mutated=48 digest_equal=1 commits_equal=1 tasks=2
+TOP prose obs_top1=0.576370 obs_top2=0.763990
+CSV prose,ord,1024,1024,1024,0,1024,0,0,0,0,0,0,0,0,0,1024,0,0,0,0,0,0,0,0,0,0,0,53248,425984,0,0,0,0,1024,0,1024,8,1024,0,0,82c39b1701c0f6a1
+TAPE prose ord mismatches=0 tape_diff=0 law_fails=0
+NEGCTL prose ord mutated=0 digest_equal=1 commits_equal=1 tasks=8
+CSV prose,suffix,904,1024,921,103,921,17,2,40,30,4,120,0,904,42,921,0,0,0,0,3421440,103,1032192,52,0,0,0,48010,384080,0,0,0,0,904,0,904,7,921,25,0,e32899e1e0d25245
+TAPE prose suffix mismatches=0 tape_diff=0 law_fails=0
+NEGCTL prose suffix mutated=63 digest_equal=1 commits_equal=1 tasks=7
+DEPTH prose suffix d=0 frozen=0.666667 obs=0.285714 opp=42 se=0.07274 ok
+DEPTH prose suffix d=1 frozen=0.000000 obs=0.333333 opp=12 se=0.00289 ok
+DEPTH prose suffix d=2 frozen=0.000000 obs=0.333333 opp=3 se=0.00577 ok
+DEPTH prose suffix d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV prose,k2,344,1024,887,137,887,543,251,91,47,45,680,5440,0,0,2,634,91,251,680,21584640,137,8404992,135,0,0,0,23670,189360,144480,67633152,65280,344,344,1368,344,6,887,119,0,33fe7d24441de476
+TAPE prose k2 mismatches=0 tape_diff=594 law_fails=0
+NEGCTL prose k2 mutated=46 digest_equal=1 commits_equal=1 tasks=6
+DEPTH prose k2 d=0 frozen=0.813953 obs=0.862573 opp=342 se=0.02104 ok
+DEPTH prose k2 d=1 frozen=0.750000 obs=0.849315 opp=292 se=0.02534 ok
+DEPTH prose k2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH prose k2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV prose,k3,260,1024,778,246,778,518,141,116,47,31,764,6112,0,0,3,634,116,141,764,21563520,246,6316032,215,0,0,0,19889,159112,109200,51118080,73344,260,260,1284,260,6,778,10,0,446d90f40f76ded1
+TAPE prose k3 mismatches=0 tape_diff=510 law_fails=0
+NEGCTL prose k3 mutated=130 digest_equal=1 commits_equal=1 tasks=6
+DEPTH prose k3 d=0 frozen=0.784615 obs=0.817121 opp=257 se=0.02564 ok
+DEPTH prose k3 d=1 frozen=0.860000 obs=0.812500 opp=208 se=0.02406 ok
+DEPTH prose k3 d=2 frozen=0.738095 obs=0.822485 opp=169 se=0.03382 ok
+DEPTH prose k3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV prose,tc2,345,1024,718,306,718,373,152,189,119,72,679,1358,0,0,4,562,189,152,679,21542400,306,8380416,259,0,0,0,23713,189704,144900,67829760,16296,345,345,1369,345,5,718,78,0,af6a467e2a696c5e
+TAPE prose tc2 mismatches=0 tape_diff=507 law_fails=0
+NEGCTL prose tc2 mutated=117 digest_equal=1 commits_equal=1 tasks=5
+DEPTH prose tc2 d=0 frozen=0.674419 obs=0.651026 opp=341 se=0.02538 ok
+DEPTH prose tc2 d=1 frozen=0.701754 obs=0.683258 opp=221 se=0.03077 ok
+DEPTH prose tc2 d=2 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+DEPTH prose tc2 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV prose,tc3,259,1024,629,395,629,370,82,174,81,33,765,1530,0,0,3,544,174,82,765,21563520,395,6291456,299,0,0,0,19844,158752,108780,50921472,18360,259,259,1283,259,4,629,117,0,5fdec9af7f5cc451
+TAPE prose tc3 mismatches=0 tape_diff=443 law_fails=0
+NEGCTL prose tc3 mutated=221 digest_equal=1 commits_equal=1 tasks=4
+DEPTH prose tc3 d=0 frozen=0.676923 obs=0.683594 opp=256 se=0.02923 ok
+DEPTH prose tc3 d=1 frozen=0.690476 obs=0.651429 opp=175 se=0.03495 ok
+DEPTH prose tc3 d=2 frozen=0.655172 obs=0.716814 opp=113 se=0.04471 ok
+DEPTH prose tc3 d=3 frozen=0.000000 obs=0.000000 opp=0 se=0.00000 ok
+CSV prose,tree4,259,1024,516,508,516,257,129,130,66,65,765,1530,0,0,516,0,0,0,0,16262400,254,6340608,516,1024,516,254,19847,158776,108780,50921472,0,259,259,1024,259,4,516,4,0,ecc727f72d101680
+TAPE prose tree4 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL prose tree4 mutated=195 digest_equal=1 commits_equal=1 tasks=4
+CSV prose,tree8,132,1024,306,718,306,174,58,74,38,13,892,1784,0,0,306,0,0,0,0,11066880,218,3219456,306,1024,306,218,14132,113056,55440,25952256,0,132,132,1024,132,2,306,50,0,158f1daffa5a2af7
+TAPE prose tree8 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL prose tree8 mutated=137 digest_equal=1 commits_equal=1 tasks=2
+CSV prose,tree16,67,1024,189,835,189,122,25,42,15,2,957,1914,0,0,189,0,0,0,0,7117440,148,1646592,189,2038,189,148,11207,89656,28140,13172736,0,67,67,1024,67,1,189,61,0,6a6a7e6554871622
+TAPE prose tree16 mismatches=0 tape_diff=0 law_fails=0
+NEGCTL prose tree16 mutated=80 digest_equal=1 commits_equal=1 tasks=1
+BIND_TOTAL fails=0
+NEGCTL_TOTAL mutated=3986 failures=0
+DEPTH_TOTAL cells=80 failures=0
+POSCTL premiss_mutations tried=624 changed=304
+REFUSAL tree_shapes_refused=20
+REJECT edit suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100001
+REJECT edit suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100050
+REJECT edit suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT edit k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100003
+REJECT edit k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT edit k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT edit k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100003
+REJECT edit k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100006
+REJECT edit k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT edit tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100003
+REJECT edit tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT edit tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT edit tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100003
+REJECT edit tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100006
+REJECT edit tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT edit tree4 early rows=4 visited=1 commits=1 rej=3 S=100001
+REJECT edit tree4 late rows=4 visited=2 commits=2 rej=2 S=100014
+REJECT edit tree4 bonus rows=4 visited=2 commits=2 rej=0 S=100000
+REJECT edit tree8 early rows=8 visited=1 commits=1 rej=7 S=100001
+REJECT edit tree8 late rows=8 visited=5 commits=5 rej=3 S=100000
+REJECT edit tree8 bonus rows=8 visited=5 commits=5 rej=0 S=100002
+REJECT edit tree16 early rows=16 visited=1 commits=1 rej=15 S=100001
+REJECT edit tree16 late rows=16 visited=8 commits=8 rej=8 S=100032
+REJECT edit tree16 bonus rows=16 visited=8 commits=8 rej=0 S=100003
+REJECT code suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100000
+REJECT code suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100017
+REJECT code suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100022
+REJECT code k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100002
+REJECT code k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT code k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT code k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100002
+REJECT code k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT code k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT code tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100002
+REJECT code tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT code tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT code tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100002
+REJECT code tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT code tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT code tree4 early rows=4 visited=1 commits=1 rej=3 S=100000
+REJECT code tree4 late rows=4 visited=2 commits=2 rej=2 S=100003
+REJECT code tree4 bonus rows=4 visited=2 commits=2 rej=0 S=100002
+REJECT code tree8 early rows=8 visited=1 commits=1 rej=7 S=100000
+REJECT code tree8 late rows=8 visited=4 commits=4 rej=4 S=100090
+REJECT code tree8 bonus rows=8 visited=4 commits=4 rej=0 S=100002
+REJECT code tree16 early rows=16 visited=1 commits=1 rej=15 S=100000
+REJECT code tree16 late rows=16 visited=8 commits=8 rej=8 S=100536
+REJECT code tree16 bonus rows=16 visited=8 commits=8 rej=0 S=100002
+REJECT reason suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100002
+REJECT reason suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100017
+REJECT reason suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100001
+REJECT reason k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100000
+REJECT reason k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT reason k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT reason k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100000
+REJECT reason k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT reason k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT reason tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100000
+REJECT reason tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT reason tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT reason tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100000
+REJECT reason tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT reason tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT reason tree4 early rows=4 visited=1 commits=1 rej=3 S=100007
+REJECT reason tree4 late rows=4 visited=1 commits=1 rej=3 S=100000
+REJECT reason tree4 bonus rows=4 visited=1 commits=1 rej=0 S=100001
+REJECT reason tree8 early rows=8 visited=1 commits=1 rej=7 S=100007
+REJECT reason tree8 late rows=8 visited=3 commits=3 rej=5 S=100021
+REJECT reason tree8 bonus rows=8 visited=3 commits=3 rej=0 S=100000
+REJECT reason tree16 early rows=16 visited=1 commits=1 rej=15 S=100007
+REJECT reason tree16 late rows=16 visited=1 commits=1 rej=15 S=100001
+REJECT reason tree16 bonus rows=16 visited=1 commits=1 rej=0 S=100000
+REJECT prose suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100002
+REJECT prose suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100008
+REJECT prose suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100001
+REJECT prose k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100012
+REJECT prose k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT prose k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT prose k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100012
+REJECT prose k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT prose k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT prose tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100012
+REJECT prose tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT prose tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT prose tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100012
+REJECT prose tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT prose tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT prose tree4 early rows=4 visited=1 commits=1 rej=3 S=100002
+REJECT prose tree4 late rows=4 visited=2 commits=2 rej=2 S=100007
+REJECT prose tree4 bonus rows=4 visited=2 commits=2 rej=0 S=100000
+REJECT prose tree8 early rows=8 visited=1 commits=1 rej=7 S=100002
+REJECT prose tree8 late rows=8 visited=3 commits=3 rej=5 S=100065
+REJECT prose tree8 bonus rows=8 visited=3 commits=3 rej=0 S=100001
+REJECT prose tree16 early rows=16 visited=1 commits=1 rej=15 S=100002
+REJECT prose tree16 late rows=16 visited=5 commits=5 rej=11 S=100166
+REJECT prose tree16 bonus rows=16 visited=5 commits=5 rej=0 S=100000
+
+===== PER-COMMIT COST (reference row-units; exact Fractions -> decimal) =====
+weights: row=1 prop_node=1/4 prop_entry=1/20 suffix_probe=1/20 draw=3/20 byte=1/65536 round=2 step=8
+fam arm tasks commits rows/c unu/c step/c rnd/c draws/c bytes/c cost/c ref-total-c/commit
+COST edit ord tasks=8 commits=1024 rows=1.0000 unused=0.0000 steps=1.0000 rounds=2.0000 draws=1.0000 bytes=416.0 costc=13.1563 refcost=13472.1
+COST edit suffix tasks=7 commits=920 rows=1.1130 unused=0.1130 steps=0.5130 rounds=1.0261 draws=1.0000 bytes=24501.8 costc=7.9691 refcost=7331.6
+COST edit k2 tasks=7 commits=1003 rows=1.0209 unused=0.0209 steps=0.3440 rounds=2.3968 draws=1.6899 bytes=98346.5 costc=10.7605 refcost=10792.8
+COST edit k3 tasks=7 commits=992 rows=1.0323 unused=0.0323 steps=0.2601 rounds=2.0726 draws=1.7873 bytes=80351.3 costc=9.2541 refcost=9180.1
+COST edit tc2 tasks=4 commits=588 rows=1.7415 unused=0.7415 steps=0.5833 rounds=4.0748 draws=2.6122 bytes=181981.3 costc=18.1318 refcost=10661.5
+COST edit tc3 tasks=3 commits=493 rows=2.0771 unused=1.0771 steps=0.5254 rounds=4.1785 draws=2.9939 bytes=183210.5 costc=18.4247 refcost=9083.4
+COST edit tree4 tasks=5 commits=745 rows=1.3745 unused=0.3745 steps=0.3503 rounds=2.4255 draws=1.0000 bytes=121287.0 costc=11.3873 refcost=8483.6
+COST edit tree8 tasks=4 commits=605 rows=1.6926 unused=0.6926 steps=0.2198 rounds=2.3521 draws=1.0000 bytes=93757.9 costc=10.2515 refcost=6202.1
+COST edit tree16 tasks=3 commits=507 rows=2.0197 unused=1.0197 steps=0.1381 rounds=2.4339 draws=1.0000 bytes=79184.4 costc=10.0089 refcost=5074.5
+COST code ord tasks=8 commits=1024 rows=1.0000 unused=0.0000 steps=1.0000 rounds=2.0000 draws=1.0000 bytes=416.0 costc=13.1563 refcost=13472.1
+COST code suffix tasks=7 commits=1018 rows=1.0059 unused=0.0059 steps=1.0000 rounds=2.0000 draws=1.0000 bytes=755.1 costc=13.2189 refcost=13456.8
+COST code k2 tasks=4 commits=596 rows=1.7181 unused=0.7181 steps=0.5789 rounds=4.0336 draws=2.5570 bytes=179851.9 costc=18.2845 refcost=10897.6
+COST code k3 tasks=3 commits=471 rows=2.1741 unused=1.1741 steps=0.5520 rounds=4.3822 draws=3.0977 bytes=193245.5 costc=19.8223 refcost=9336.3
+COST code tc2 tasks=4 commits=602 rows=1.7010 unused=0.7010 steps=0.5731 rounds=3.9934 draws=2.5532 bytes=177767.6 costc=17.7627 refcost=10693.1
+COST code tc3 tasks=3 commits=481 rows=2.1289 unused=1.1289 steps=0.5405 rounds=4.2911 draws=3.0582 bytes=188674.5 costc=18.9289 refcost=9104.8
+COST code tree4 tasks=3 commits=398 rows=2.5729 unused=1.5729 steps=0.6533 rounds=4.5327 draws=1.0000 bytes=226598.1 costc=21.1438 refcost=8415.2
+COST code tree8 tasks=1 commits=218 rows=4.6972 unused=3.6972 steps=0.6009 rounds=6.5000 draws=1.0000 bytes=257775.7 costc=28.0216 refcost=6108.7
+COST code tree16 tasks=0 commits=116 rows=8.8276 unused=7.8276 steps=0.5603 rounds=10.5086 draws=1.0000 bytes=334490.6 costc=42.4750 refcost=4927.1
+COST reason ord tasks=8 commits=1024 rows=1.0000 unused=0.0000 steps=1.0000 rounds=2.0000 draws=1.0000 bytes=416.0 costc=13.1563 refcost=13472.1
+COST reason suffix tasks=6 commits=868 rows=1.1797 unused=0.1797 steps=0.8836 rounds=1.7673 draws=1.0000 bytes=15016.5 costc=12.2807 refcost=10659.7
+COST reason k2 tasks=7 commits=931 rows=1.0999 unused=0.0999 steps=0.3706 rounds=2.5822 draws=1.7938 bytes=107585.6 costc=11.6135 refcost=10812.2
+COST reason k3 tasks=6 commits=881 rows=1.1623 unused=0.1623 steps=0.2940 rounds=2.3383 draws=1.9421 bytes=93232.2 costc=10.4690 refcost=9223.2
+COST reason tc2 tasks=5 commits=726 rows=1.4105 unused=0.4105 steps=0.4738 rounds=3.3058 draws=2.1901 bytes=143492.1 costc=14.6585 refcost=10642.1
+COST reason tc3 tasks=4 commits=620 rows=1.6516 unused=0.6516 steps=0.4161 rounds=3.3161 draws=2.5145 bytes=141071.4 costc=14.5751 refcost=9036.5
+COST reason tree4 tasks=4 commits=629 rows=1.6280 unused=0.6280 steps=0.4118 rounds=2.8633 draws=1.0000 bytes=143066.2 costc=13.4073 refcost=8433.2
+COST reason tree8 tasks=3 commits=453 rows=2.2605 unused=1.2605 steps=0.2936 rounds=3.1413 draws=1.0000 bytes=124883.5 costc=13.6358 refcost=6177.0
+COST reason tree16 tasks=2 commits=318 rows=3.2201 unused=2.2201 steps=0.2201 rounds=3.8805 draws=1.0000 bytes=119660.8 costc=15.7680 refcost=5014.2
+COST prose ord tasks=8 commits=1024 rows=1.0000 unused=0.0000 steps=1.0000 rounds=2.0000 draws=1.0000 bytes=416.0 costc=13.1563 refcost=13472.1
+COST prose suffix tasks=7 commits=921 rows=1.1118 unused=0.1118 steps=0.9815 rounds=1.9631 draws=1.0000 bytes=7614.6 costc=13.2382 refcost=12192.4
+COST prose k2 tasks=6 commits=887 rows=1.1545 unused=0.1545 steps=0.3878 rounds=2.7057 draws=1.8692 bytes=113771.5 costc=12.1833 refcost=10806.5
+COST prose k3 tasks=6 commits=778 rows=1.3162 unused=0.3162 steps=0.3342 rounds=2.6530 draws=2.1311 bytes=108656.6 costc=11.9116 refcost=9267.2
+COST prose tc2 tasks=5 commits=718 rows=1.4262 unused=0.4262 steps=0.4805 rounds=3.3482 draws=2.2089 bytes=145635.4 costc=14.8511 refcost=10663.1
+COST prose tc3 tasks=4 commits=629 rows=1.6280 unused=0.6280 steps=0.4118 rounds=3.2750 draws=2.4928 bytes=138958.3 costc=14.3921 refcost=9052.6
+COST prose tree4 tasks=4 commits=516 rows=1.9845 unused=0.9845 steps=0.5019 rounds=3.4903 draws=1.0000 bytes=174526.1 costc=16.3126 refcost=8417.3
+COST prose tree8 tasks=2 commits=306 rows=3.3464 unused=2.3464 steps=0.4314 rounds=4.6405 draws=1.0000 bytes=168218.9 costc=19.8155 refcost=6063.5
+COST prose tree16 tasks=1 commits=189 rows=5.4180 unused=4.4180 steps=0.3545 rounds=6.4815 draws=1.0000 bytes=154360.0 costc=25.4945 refcost=4818.5
+
+===== EQUAL-ROW-CLASS WINNER + EXACT CROSSOVER (w_step, w_prop_node, w_row) =====
+CLASS edit R=1 winner=ord costc=13.1563 tasks=8 commits=1024
+CLASS edit R=3 winner=k2 costc=10.7605 tasks=7 commits=1003
+CROSS edit R=3 tc2_vs_k2 costc=18.1318 d=+7.3714 w_step*=-22.7955 w_prop*=-15.0689 w_row*=-9.2301
+CLASS edit R=4 winner=suffix costc=7.9691 tasks=7 commits=920
+CROSS edit R=4 k3_vs_suffix costc=9.2541 d=+1.2851 w_step*=+13.0800 w_prop*=-7.2135 w_row*=+16.9070
+CROSS edit R=4 tc3_vs_suffix costc=18.4247 d=+10.4556 w_step*=-841.2548 w_prop*=-10.7359 w_row*=-9.8456
+CLASS code R=1 winner=ord costc=13.1563 tasks=8 commits=1024
+CLASS code R=3 winner=tc2 costc=17.7627 tasks=4 commits=602
+CROSS code R=3 k2_vs_tc2 costc=18.2845 d=+0.5218 w_step*=-82.4471 w_prop*=-45.7062 w_row*=-29.4729
+CLASS code R=4 winner=suffix costc=13.2189 tasks=7 commits=1018
+CROSS code R=4 k3_vs_suffix costc=19.8223 d=+6.6034 w_step*=+22.7402 w_prop*=-3.8358 w_row*=-4.6526
+CROSS code R=4 tc3_vs_suffix costc=18.9289 d=+5.7101 w_step*=+20.4278 w_prop*=-3.3583 w_row*=-4.0846
+CLASS reason R=1 winner=ord costc=13.1563 tasks=8 commits=1024
+CLASS reason R=3 winner=k2 costc=11.6135 tasks=7 commits=931
+CROSS reason R=3 tc2_vs_k2 costc=14.6585 d=+3.0450 w_step*=-21.4886 w_prop*=-14.4377 w_row*=-8.8043
+CLASS reason R=4 winner=k3 costc=10.4690 tasks=6 commits=881
+CROSS reason R=4 suffix_vs_k3 costc=12.2807 d=+1.8117 w_step*=+4.9275 w_prop*=+3.4160 w_row*=-103.0738
+CROSS reason R=4 tc3_vs_k3 costc=14.5751 d=+4.1060 w_step*=-25.6162 w_prop*=-10.9335 w_row*=-7.3917
+CLASS prose R=1 winner=ord costc=13.1563 tasks=8 commits=1024
+CLASS prose R=3 winner=k2 costc=12.1833 tasks=6 commits=887
+CROSS prose R=3 tc2_vs_k2 costc=14.8511 d=+2.6679 w_step*=-20.7866 w_prop*=-14.6498 w_row*=-8.8181
+CLASS prose R=4 winner=k3 costc=11.9116 tasks=6 commits=778
+CROSS prose R=4 suffix_vs_k3 costc=13.2382 d=+1.3266 w_step*=+5.9507 w_prop*=+1.8076 w_row*=+7.4915
+CROSS prose R=4 tc3_vs_k3 costc=14.3921 d=+2.4805 w_step*=-23.9764 w_prop*=-10.3411 w_row*=-6.9559
+
+===== GLOBAL STRONGEST COMPATIBLE EQUAL-WORK (W=1024 rows) =====
+GLOBAL edit winner=suffix costc=7.9691 tasks=7 commits=920 rows/step=2.169
+CROSSALL edit ord_vs_suffix costc=13.1563 tasks=8 commits=1024 w_step*=-2.6524 w_prop*=+8.8954 w_row*=+46.8873
+CROSSALL edit k2_vs_suffix costc=10.7605 tasks=7 commits=1003 w_step*=+24.5097 w_prop*=-36.0163 w_row*=+31.3061
+CROSSALL edit k3_vs_suffix costc=9.2541 tasks=7 commits=992 w_step*=+13.0800 w_prop*=-7.2135 w_row*=+16.9070
+CROSSALL edit tc2_vs_suffix costc=18.1318 tasks=4 commits=588 w_step*=-136.5834 w_prop*=-17.9575 w_row*=-15.1711
+CROSSALL edit tc3_vs_suffix costc=18.4247 tasks=3 commits=493 w_step*=-841.2548 w_prop*=-10.7359 w_row*=-9.8456
+GLOBAL code winner=ord costc=13.1563 tasks=8 commits=1024 rows/step=1.000
+CROSSALL code suffix_vs_ord costc=13.2189 tasks=7 commits=1018 w_step*=parallel w_prop*=-10.3613 w_row*=-9.6113
+CROSSALL code k2_vs_ord costc=18.2845 tasks=4 commits=596 w_step*=+20.1768 w_prop*=-4.2513 w_row*=-6.1411
+CROSSALL code k3_vs_ord costc=19.8223 tasks=3 commits=471 w_step*=+22.8798 w_prop*=-3.8595 w_row*=-4.6775
+CROSSALL code tc2_vs_ord costc=17.7627 tasks=4 commits=602 w_step*=+18.7899 w_prop*=-3.8340 w_row*=-5.5711
+CROSSALL code tc3_vs_ord costc=18.9289 tasks=3 commits=481 w_step*=+20.5639 w_prop*=-3.3843 w_row*=-4.1135
+GLOBAL reason winner=k3 costc=10.4690 tasks=6 commits=881 rows/step=3.954
+CROSSALL reason ord_vs_k3 costc=13.1563 tasks=8 commits=1024 w_step*=+4.1937 w_prop*=+3.3448 w_row*=+17.5561
+CROSSALL reason suffix_vs_k3 costc=12.2807 tasks=6 commits=868 w_step*=+4.9275 w_prop*=+3.4160 w_row*=-103.0738
+CROSSALL reason k2_vs_k3 costc=11.6135 tasks=7 commits=931 w_step*=-6.9442 w_prop*=+8.4834 w_row*=+19.3347
+CROSSALL reason tc2_vs_k3 costc=14.6585 tasks=5 commits=726 w_step*=-15.2950 w_prop*=-61.0826 w_row*=-15.8827
+CROSSALL reason tc3_vs_k3 costc=14.5751 tasks=4 commits=620 w_step*=-25.6162 w_prop*=-10.9335 w_row*=-7.3917
+GLOBAL prose winner=k3 costc=11.9116 tasks=6 commits=778 rows/step=3.938
+CROSSALL prose ord_vs_k3 costc=13.1563 tasks=8 commits=1024 w_step*=+6.1304 w_prop*=+1.5176 w_row*=+4.9367
+CROSSALL prose suffix_vs_k3 costc=13.2382 tasks=7 commits=921 w_step*=+5.9507 w_prop*=+1.8076 w_row*=+7.4915
+CROSSALL prose k2_vs_k3 costc=12.1833 tasks=6 commits=887 w_step*=+2.9344 w_prop*=+1.5115 w_row*=+2.6798
+CROSSALL prose tc2_vs_k3 costc=14.8511 tasks=5 commits=718 w_step*=-12.0911 w_prop*=+81.1788 w_row*=-25.7260
+CROSSALL prose tc3_vs_k3 costc=14.3921 tasks=4 commits=629 w_step*=-23.9764 w_prop*=-10.3411 w_row*=-6.9559
+
+===== REFUSED BRANCH STRUCTURES (tree best2) vs compatible equal-work =====
+TREE edit tree4 R=4 rows=1024 visited=745 unused=279 commits=745 tasks=5 costc=11.3873 vs_suffix=+3.4183 w_step*=+29.0085 maskB=1024 rescatter=745 V=REFUSE(chain-only + m<=16)
+TREE edit tree8 R=8 rows=1024 visited=605 unused=419 commits=605 tasks=4 costc=10.2515 vs_suffix=+2.2824 w_step*=+15.7841 maskB=1024 rescatter=605 V=REFUSE(chain-only + m<=16)
+TREE edit tree16 R=16 rows=1024 visited=507 unused=517 commits=507 tasks=3 costc=10.0089 vs_suffix=+2.0399 w_step*=+13.4400 maskB=2021 rescatter=507 V=REFUSE(chain-only + m<=16)
+TREE code tree4 R=4 rows=1024 visited=398 unused=626 commits=398 tasks=3 costc=21.1438 vs_suffix=+7.9249 w_step*=+30.8559 maskB=1024 rescatter=398 V=REFUSE(chain-only + m<=16)
+TREE code tree8 R=8 rows=1024 visited=218 unused=806 commits=218 tasks=1 costc=28.0216 vs_suffix=+14.8028 w_step*=+45.0920 maskB=1024 rescatter=218 V=REFUSE(chain-only + m<=16)
+TREE code tree16 R=16 rows=1024 visited=116 unused=908 commits=116 tasks=0 costc=42.4750 vs_suffix=+29.2562 w_step*=+74.5434 maskB=2047 rescatter=116 V=REFUSE(chain-only + m<=16)
+TREE reason tree4 R=4 rows=1024 visited=629 unused=395 commits=629 tasks=4 costc=13.4073 vs_k3=+2.9383 w_step*=-16.9473 maskB=1024 rescatter=629 V=REFUSE(chain-only + m<=16)
+TREE reason tree8 R=8 rows=1024 visited=453 unused=571 commits=453 tasks=3 costc=13.6358 vs_k3=+3.1668 w_step*=+8214.7474 maskB=1024 rescatter=453 V=REFUSE(chain-only + m<=16)
+TREE reason tree16 R=16 rows=1024 visited=318 unused=706 commits=318 tasks=2 costc=15.7680 vs_k3=+5.2990 w_step*=+79.7452 maskB=2024 rescatter=318 V=REFUSE(chain-only + m<=16)
+TREE prose tree4 R=4 rows=1024 visited=516 unused=508 commits=516 tasks=4 costc=16.3126 vs_k3=+4.4010 w_step*=-18.2359 maskB=1024 rescatter=516 V=REFUSE(chain-only + m<=16)
+TREE prose tree8 R=8 rows=1024 visited=306 unused=718 commits=306 tasks=2 costc=19.8155 vs_k3=+7.9039 w_step*=-73.3311 maskB=1024 rescatter=306 V=REFUSE(chain-only + m<=16)
+TREE prose tree16 R=16 rows=1024 visited=189 unused=835 commits=189 tasks=1 costc=25.4945 vs_k3=+13.5829 w_step*=-660.8753 maskB=2038 rescatter=189 V=REFUSE(chain-only + m<=16)
+
+===== FAVORABLE / CONTRARY (two-choice vs same-k chain, commits over W rows) =====
+PAIR edit tc2_vs_k2 commits=588 vs 1003 delta=-415 tasks=4 vs 7 costc=18.1318 vs 10.7605
+PAIR edit tc3_vs_k3 commits=493 vs 992 delta=-499 tasks=3 vs 7 costc=18.4247 vs 9.2541
+PAIR code tc2_vs_k2 commits=602 vs 596 delta=+6 tasks=4 vs 4 costc=17.7627 vs 18.2845
+PAIR code tc3_vs_k3 commits=481 vs 471 delta=+10 tasks=3 vs 3 costc=18.9289 vs 19.8223
+PAIR reason tc2_vs_k2 commits=726 vs 931 delta=-205 tasks=5 vs 7 costc=14.6585 vs 11.6135
+PAIR reason tc3_vs_k3 commits=620 vs 881 delta=-261 tasks=4 vs 6 costc=14.5751 vs 10.4690
+PAIR prose tc2_vs_k2 commits=718 vs 887 delta=-169 tasks=5 vs 6 costc=14.8511 vs 12.1833
+PAIR prose tc3_vs_k3 commits=629 vs 778 delta=-149 tasks=4 vs 6 costc=14.3921 vs 11.9116
+
+===== ONE EARLY / ONE LATE / ONE BONUS REJECT STEP (probe charges) =====
+REJECT edit suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100001
+REJECT edit suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100050
+REJECT edit suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT edit k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100003
+REJECT edit k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT edit k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT edit k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100003
+REJECT edit k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100006
+REJECT edit k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT edit tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100003
+REJECT edit tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT edit tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT edit tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100003
+REJECT edit tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100006
+REJECT edit tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT edit tree4 early rows=4 visited=1 commits=1 rej=3 S=100001
+REJECT edit tree4 late rows=4 visited=2 commits=2 rej=2 S=100014
+REJECT edit tree4 bonus rows=4 visited=2 commits=2 rej=0 S=100000
+REJECT edit tree8 early rows=8 visited=1 commits=1 rej=7 S=100001
+REJECT edit tree8 late rows=8 visited=5 commits=5 rej=3 S=100000
+REJECT edit tree8 bonus rows=8 visited=5 commits=5 rej=0 S=100002
+REJECT edit tree16 early rows=16 visited=1 commits=1 rej=15 S=100001
+REJECT edit tree16 late rows=16 visited=8 commits=8 rej=8 S=100032
+REJECT edit tree16 bonus rows=16 visited=8 commits=8 rej=0 S=100003
+REJECT code suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100000
+REJECT code suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100017
+REJECT code suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100022
+REJECT code k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100002
+REJECT code k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT code k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT code k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100002
+REJECT code k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT code k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT code tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100002
+REJECT code tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT code tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT code tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100002
+REJECT code tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT code tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT code tree4 early rows=4 visited=1 commits=1 rej=3 S=100000
+REJECT code tree4 late rows=4 visited=2 commits=2 rej=2 S=100003
+REJECT code tree4 bonus rows=4 visited=2 commits=2 rej=0 S=100002
+REJECT code tree8 early rows=8 visited=1 commits=1 rej=7 S=100000
+REJECT code tree8 late rows=8 visited=4 commits=4 rej=4 S=100090
+REJECT code tree8 bonus rows=8 visited=4 commits=4 rej=0 S=100002
+REJECT code tree16 early rows=16 visited=1 commits=1 rej=15 S=100000
+REJECT code tree16 late rows=16 visited=8 commits=8 rej=8 S=100536
+REJECT code tree16 bonus rows=16 visited=8 commits=8 rej=0 S=100002
+REJECT reason suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100002
+REJECT reason suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100017
+REJECT reason suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100001
+REJECT reason k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100000
+REJECT reason k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT reason k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT reason k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100000
+REJECT reason k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT reason k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT reason tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100000
+REJECT reason tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT reason tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT reason tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100000
+REJECT reason tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT reason tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT reason tree4 early rows=4 visited=1 commits=1 rej=3 S=100007
+REJECT reason tree4 late rows=4 visited=1 commits=1 rej=3 S=100000
+REJECT reason tree4 bonus rows=4 visited=1 commits=1 rej=0 S=100001
+REJECT reason tree8 early rows=8 visited=1 commits=1 rej=7 S=100007
+REJECT reason tree8 late rows=8 visited=3 commits=3 rej=5 S=100021
+REJECT reason tree8 bonus rows=8 visited=3 commits=3 rej=0 S=100000
+REJECT reason tree16 early rows=16 visited=1 commits=1 rej=15 S=100007
+REJECT reason tree16 late rows=16 visited=1 commits=1 rej=15 S=100001
+REJECT reason tree16 bonus rows=16 visited=1 commits=1 rej=0 S=100000
+REJECT prose suffix early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=0 journal=84480 comp=24576 replay=1 S=100002
+REJECT prose suffix late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=0 journal=84480 comp=24576 replay=3 S=100008
+REJECT prose suffix bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100001
+REJECT prose k2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100012
+REJECT prose k2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT prose k2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT prose k3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100012
+REJECT prose k3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT prose k3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT prose tc2 early k=2 rows=3 visited=1 commits=1 rej=2 rej_at=0 ring=2 resid=1 journal=63360 comp=24576 replay=1 S=100012
+REJECT prose tc2 late k=2 rows=3 visited=2 commits=2 rej=1 rej_at=1 ring=1 resid=1 journal=63360 comp=24576 replay=2 S=100001
+REJECT prose tc2 bonus k=2 rows=3 visited=3 commits=3 rej=0 rej_at=2 ring=0 resid=0 journal=63360 comp=24576 replay=0 S=100000
+REJECT prose tc3 early k=3 rows=4 visited=1 commits=1 rej=3 rej_at=0 ring=3 resid=1 journal=84480 comp=24576 replay=1 S=100012
+REJECT prose tc3 late k=3 rows=4 visited=3 commits=3 rej=1 rej_at=2 ring=1 resid=1 journal=84480 comp=24576 replay=3 S=100000
+REJECT prose tc3 bonus k=3 rows=4 visited=4 commits=4 rej=0 rej_at=3 ring=0 resid=0 journal=84480 comp=24576 replay=0 S=100000
+REJECT prose tree4 early rows=4 visited=1 commits=1 rej=3 S=100002
+REJECT prose tree4 late rows=4 visited=2 commits=2 rej=2 S=100007
+REJECT prose tree4 bonus rows=4 visited=2 commits=2 rej=0 S=100000
+REJECT prose tree8 early rows=8 visited=1 commits=1 rej=7 S=100002
+REJECT prose tree8 late rows=8 visited=3 commits=3 rej=5 S=100065
+REJECT prose tree8 bonus rows=8 visited=3 commits=3 rej=0 S=100001
+REJECT prose tree16 early rows=16 visited=1 commits=1 rej=15 S=100002
+REJECT prose tree16 late rows=16 visited=5 commits=5 rej=11 S=100166
+REJECT prose tree16 bonus rows=16 visited=5 commits=5 rej=0 S=100000

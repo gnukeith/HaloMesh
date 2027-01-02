@@ -1,0 +1,73 @@
+D314 SUMMARY
+[legacy] digest=e5e4d6aa8dea5df8 checks=60851 failures=0 | OBS_CHECK checks=34560 failures=0 | TOTALS cases=18 early=260 late=118 run_wall_us=58946708.0 eval_wall_us=60528.9
+[corrected] digest=e5e4d6aa8dea5df8 checks=60851 failures=0 | OBS_CHECK checks=34560 failures=0 | TOTALS cases=18 early=260 late=118 run_wall_us=58026981.3 eval_wall_us=59577.8
+
+== common temp>0 filtered per family/arm (corrected binding, S=3, 128 tok/slot) ==
+fam arm steps tok rows unused rbRows v1row draws widths maxk first_on first_ser first_drift wall_us step_us ver_us
+edit   ord    128 384  384   0    0    0  384       1  0 none none none 2624121.0 20500.95
+edit   suffix  68 384  402  18   18  246  384     1,4  3 verify_mix64(seed,w1)@28/0/0 row0_mixer@28/0/0 phys_step<serial@28/0/1 1369713.1 20142.84
+edit   k2      44 384  390   6    6  381  384     1,3  2 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 619663.8 14083.27
+edit   k3      33 384  396  12   12  384  384       4  3 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 577551.9 17501.57
+edit   tc2     82 384  735 351  351  384  384     2,3  2 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@2/0/1 736646.4 8983.49
+edit   tc3     75 384  891 507  507  381  384     1,4  3 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@2/0/1 759295.1 10123.93
+code   ord    128 384  384   0    0    0  384       1  0 none none none 2754837.2 21522.17
+code   suffix 128 384  384   0    0    0  384       1  0 none none none 2896570.5 22629.46
+code   k2      68 384  603 219  219  381  384   1,2,3  2 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 763367.3 11225.99
+code   k3      67 384  789 405  405  381  384   1,2,4  3 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 759208.3 11331.47
+code   tc2     67 384  594 210  210  381  384   1,2,3  2 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 774234.7 11555.74
+code   tc3     59 384  699 315  315  381  384     1,4  3 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 713809.3 12098.46
+reason ord    128 384  384   0    0    0  384       1  0 none none none 2928214.9 22876.68
+reason suffix  94 384  453  69   69  159  384     1,4  3 verify_mix64(seed,w1)@20/0/0 row0_mixer@20/0/0 phys_step<serial@20/0/1 2009416.6 21376.77
+reason k2      46 384  411  27   27  384  384     2,3  2 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@1/0/1 624457.2 13575.16
+reason k3      38 384  456  72   72  384  384       4  3 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@1/0/1 664446.2 17485.43
+reason tc2     63 384  561 177  177  381  384     1,3  2 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@1/0/1 758568.6 12040.77
+reason tc3     58 384  684 300  300  381  384   1,3,4  3 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@1/0/1 706341.3 12178.30
+KIND_TOTALS ord=n1923/step1680/sedO1680/sedN1680/w1O1680/w1N1680/d11923/on0+0 acc=n2790/step42/sedO0/sedN0/w1O0/w1N0/d12790/on2790+2790 rej=n1326/step24/sedO0/sedN0/w1O0/w1N0/d10/on1326+1326 bonus=n873/step0/sedO0/sedN0/w1O0/w1N0/d1873/on873+873
+TOTAL verify_rows=4989 oldnew_seed_diff=4989 serial_match_new: seed=0 w1=0 (verify_rows=4989) old: seed=0 w1=0 step_eq=66 draws1=3663 ordinary_exact_all=3/3
+COST sum_wall_us legacy=23827892.7 corrected=23040463.4 ratio=0.967 | sum_run_us legacy=58946708.1 corrected=58026981.3 ratio=0.984 (noise; same work)
+
+== mixed exceptional adverse masks ==
+fam S mask steps tok rows v1 rb(slots/rows) slotrej(ord/E/M/L/A) widths first_on first_ser first_drift wall_us step_us
+edit   1   1 40  128  136  120    5/8 [8, 1, 1, 3, 27] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 243889.6 6097.24
+edit   3   0 40  384  408  360  24/24 [24, 0, 0, 24, 72] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 713747.3 17843.68
+edit   3   1 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 712863.8 17821.60
+edit   3   2 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 709828.3 17745.71
+edit   3   3 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 714434.8 17860.87
+edit   3   4 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 733460.0 18336.50
+edit   3   5 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 727082.7 18177.07
+edit   3   6 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 727776.7 18194.42
+edit   3   7 40  384  408  360  15/24 [24, 3, 3, 9, 81] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 718011.1 17950.28
+edit   8   0 40 1024 1088  960  64/64 [64, 0, 0, 64, 192] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1904069.9 47601.75
+edit   8   1 40 1024 1088  960  61/64 [64, 1, 1, 59, 195] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1996835.9 49920.90
+edit   8   3 40 1024 1088  960  58/64 [64, 2, 2, 54, 198] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1994602.4 49865.06
+edit   8   8 40 1024 1088  960  61/64 [64, 1, 1, 59, 195] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1889642.0 47241.05
+edit   8 255 40 1024 1088  960  40/64 [64, 8, 8, 24, 216] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1880226.0 47005.65
+code   1   1 40  128  136  120    5/8 [8, 1, 1, 3, 27] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 247182.4 6179.56
+code   3   0 40  384  408  360  24/24 [24, 0, 0, 24, 72] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 723349.1 18083.73
+code   3   1 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 752152.1 18803.80
+code   3   2 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 721272.3 18031.81
+code   3   3 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 707955.1 17698.88
+code   3   4 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 715299.0 17882.48
+code   3   5 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 714061.0 17851.52
+code   3   6 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 712670.1 17816.75
+code   3   7 40  384  408  360  15/24 [24, 3, 3, 9, 81] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 716307.7 17907.69
+code   8   0 40 1024 1088  960  64/64 [64, 0, 0, 64, 192] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1899600.4 47490.01
+code   8   1 40 1024 1088  960  61/64 [64, 1, 1, 59, 195] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1903655.6 47591.39
+code   8   3 40 1024 1088  960  58/64 [64, 2, 2, 54, 198] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1998296.9 49957.42
+code   8   8 40 1024 1088  960  61/64 [64, 1, 1, 59, 195] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1984233.0 49605.82
+code   8 255 40 1024 1088  960  40/64 [64, 8, 8, 24, 216] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1884879.9 47122.00
+reason 1   1 40  128  136  120    5/8 [8, 1, 1, 3, 27] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 255679.4 6391.99
+reason 3   0 40  384  408  360  24/24 [24, 0, 0, 24, 72] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 732361.0 18309.02
+reason 3   1 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 730154.6 18253.86
+reason 3   2 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 722649.1 18066.23
+reason 3   3 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 725074.8 18126.87
+reason 3   4 40  384  408  360  21/24 [24, 1, 1, 19, 75] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 709947.2 17748.68
+reason 3   5 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 731667.5 18291.69
+reason 3   6 40  384  408  360  18/24 [24, 2, 2, 14, 78] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 774429.4 19360.74
+reason 3   7 40  384  408  360  15/24 [24, 3, 3, 9, 81] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 757415.1 18935.38
+reason 8   0 40 1024 1088  960  64/64 [64, 0, 0, 64, 192] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1927445.7 48186.14
+reason 8   1 40 1024 1088  960  61/64 [64, 1, 1, 59, 195] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1947847.2 48696.18
+reason 8   3 40 1024 1088  960  58/64 [64, 2, 2, 54, 198] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1968729.4 49218.24
+reason 8   8 40 1024 1088  960  61/64 [64, 1, 1, 59, 195] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 2128263.2 53206.58
+reason 8 255 40 1024 1088  960  40/64 [64, 8, 8, 24, 216] 1,4 verify_mix64(seed,w1)@0/0/0 row0_mixer@0/0/0 phys_step<serial@0/0/1 1942929.1 48573.23
+MASK_GROUP code/S1:n=1,tok=128 code/S3:n=8,tok=3072 code/S8:n=5,tok=5120 edit/S1:n=1,tok=128 edit/S3:n=8,tok=3072 edit/S8:n=5,tok=5120 reason/S1:n=1,tok=128 reason/S3:n=8,tok=3072 reason/S8:n=5,tok=5120

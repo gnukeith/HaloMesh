@@ -1,0 +1,129 @@
+scenarios: ['all_active', 'dead', 'repeated_d50', 'one_bit_drift_d50', 'unique_d50', 'ho_repeated_d25', 'ho_repeated_d75', 'ho_unique_d25', 'ho_unique_d75', 'ho_drift_d50']
+
+Ratios vs baseline_scan (median_ms, lower is better):
+scenario                M      direct_ctz        row_plan    shared_whole     shared_word  shared_grouped
+all_active              1           1.712           1.752           1.754           1.750           1.758
+all_active              2           1.712           1.743           1.727           1.735           0.565
+all_active              4           1.709           1.742           1.771           1.758           0.366
+all_active              8           1.708           1.781           1.758           1.759           0.302
+dead                    1           0.065           0.076           0.075           0.078           0.075
+dead                    2           0.065           0.079           0.076           0.081           0.101
+dead                    4           0.066           0.075           0.075           0.078           0.120
+dead                    8           0.066           0.077           0.076           0.079           0.067
+repeated_d50            1           1.313           1.351           1.350           1.369           1.354
+repeated_d50            2           1.313           1.345           1.346           1.362           0.487
+repeated_d50            4           1.320           1.349           1.335           1.361           0.305
+repeated_d50            8           1.308           1.345           1.346           1.361           0.219
+one_bit_drift_d50       1           1.321           1.356           1.348           1.368           1.354
+one_bit_drift_d50       2           1.272           1.309           1.308           1.329           1.310
+one_bit_drift_d50       4           1.148           1.162           1.159           1.163           1.169
+one_bit_drift_d50       8           1.287           1.313           1.331           1.349           1.312
+unique_d50              1           1.313           1.324           1.362           1.376           1.351
+unique_d50              2           1.302           1.337           1.341           1.343           1.333
+unique_d50              4           1.319           1.352           1.344           1.331           1.369
+unique_d50              8           1.297           1.335           1.339           1.326           1.319
+ho_repeated_d25         1           0.952           0.985           0.979           1.008           0.979
+ho_repeated_d25         2           0.985           1.011           1.015           1.038           0.385
+ho_repeated_d25         4           0.990           1.020           1.013           1.041           0.243
+ho_repeated_d25         8           0.971           1.008           0.991           1.015           0.172
+ho_repeated_d75         1           1.543           1.573           1.534           1.593           1.570
+ho_repeated_d75         2           1.448           1.467           1.460           1.470           0.522
+ho_repeated_d75         4           1.540           1.623           1.567           1.581           0.338
+ho_repeated_d75         8           1.551           1.573           1.565           1.587           0.261
+ho_unique_d25           1           0.976           1.018           0.999           1.008           0.981
+ho_unique_d25           2           0.963           0.995           1.008           1.040           1.004
+ho_unique_d25           4           0.971           0.987           0.983           1.000           0.998
+ho_unique_d25           8           0.975           0.960           0.966           0.993           0.982
+ho_unique_d75           1           1.556           1.618           1.592           1.598           1.591
+ho_unique_d75           2           1.535           1.578           1.608           1.567           1.566
+ho_unique_d75           4           1.489           1.527           1.567           1.568           1.567
+ho_unique_d75           8           1.552           1.602           1.596           1.629           1.584
+ho_drift_d50            1           1.310           1.349           1.350           1.356           1.355
+ho_drift_d50            2           1.303           1.330           1.328           1.343           1.336
+ho_drift_d50            4           1.307           1.352           1.341           1.357           1.350
+ho_drift_d50            8           1.354           1.404           1.378           1.361           1.360
+
+Baseline median_ms:
+scenario                M    base_ms
+all_active              1     11.368
+all_active              2     23.121
+all_active              4     45.861
+all_active              8     92.682
+dead                    1      4.599
+dead                    2      9.156
+dead                    4     18.372
+dead                    8     36.137
+repeated_d50            1      8.796
+repeated_d50            2     17.478
+repeated_d50            4     35.251
+repeated_d50            8     70.324
+one_bit_drift_d50       1      8.688
+one_bit_drift_d50       2     18.194
+one_bit_drift_d50       4     41.788
+one_bit_drift_d50       8     72.543
+unique_d50              1      8.952
+unique_d50              2     17.644
+unique_d50              4     35.586
+unique_d50              8     72.432
+ho_repeated_d25         1      6.973
+ho_repeated_d25         2     13.639
+ho_repeated_d25         4     26.952
+ho_repeated_d25         8     56.044
+ho_repeated_d75         1     10.605
+ho_repeated_d75         2     22.531
+ho_repeated_d75         4     41.601
+ho_repeated_d75         8     83.063
+ho_unique_d25           1      7.188
+ho_unique_d25           2     14.098
+ho_unique_d25           4     28.588
+ho_unique_d25           8     59.458
+ho_unique_d75           1     10.390
+ho_unique_d75           2     20.599
+ho_unique_d75           4     41.987
+ho_unique_d75           8     80.583
+ho_drift_d50            1      8.756
+ho_drift_d50            2     17.687
+ho_drift_d50            4     34.993
+ho_drift_d50            8     70.799
+
+Key work counts (per step):
+all_active             M1 base_bit=5505024 base_nib=5505024 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=7168 whole_uniq=1 whole_peak=8980 group_nib=5505024 group_entries=5505024
+all_active             M2 base_bit=11010048 base_nib=11010048 whole_lookup_w=672 whole_cmp=1 whole_create_w=224 whole_entries=7168 whole_uniq=1 whole_peak=17960 group_nib=5505024 group_entries=5505024
+all_active             M4 base_bit=22020096 base_nib=22020096 whole_lookup_w=1568 whole_cmp=3 whole_create_w=224 whole_entries=7168 whole_uniq=1 whole_peak=35920 group_nib=5505024 group_entries=5505024
+all_active             M8 base_bit=44040192 base_nib=44040192 whole_lookup_w=3360 whole_cmp=7 whole_create_w=224 whole_entries=7168 whole_uniq=1 whole_peak=71840 group_nib=5505024 group_entries=5505024
+dead                   M1 base_bit=5505024 base_nib=0 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=0 whole_uniq=1 whole_peak=8980 group_nib=0 group_entries=0
+dead                   M2 base_bit=11010048 base_nib=0 whole_lookup_w=672 whole_cmp=1 whole_create_w=224 whole_entries=0 whole_uniq=1 whole_peak=17960 group_nib=0 group_entries=0
+dead                   M4 base_bit=22020096 base_nib=0 whole_lookup_w=1568 whole_cmp=3 whole_create_w=224 whole_entries=0 whole_uniq=1 whole_peak=35920 group_nib=0 group_entries=0
+dead                   M8 base_bit=44040192 base_nib=0 whole_lookup_w=3360 whole_cmp=7 whole_create_w=224 whole_entries=0 whole_uniq=1 whole_peak=71840 group_nib=0 group_entries=0
+repeated_d50           M1 base_bit=5505024 base_nib=2751744 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=3583 whole_uniq=1 whole_peak=8980 group_nib=2751744 group_entries=2751744
+repeated_d50           M2 base_bit=11010048 base_nib=5503488 whole_lookup_w=672 whole_cmp=1 whole_create_w=224 whole_entries=3583 whole_uniq=1 whole_peak=17960 group_nib=2751744 group_entries=2751744
+repeated_d50           M4 base_bit=22020096 base_nib=11006976 whole_lookup_w=1568 whole_cmp=3 whole_create_w=224 whole_entries=3583 whole_uniq=1 whole_peak=35920 group_nib=2751744 group_entries=2751744
+repeated_d50           M8 base_bit=44040192 base_nib=22013952 whole_lookup_w=3360 whole_cmp=7 whole_create_w=224 whole_entries=3583 whole_uniq=1 whole_peak=71840 group_nib=2751744 group_entries=2751744
+one_bit_drift_d50      M1 base_bit=5505024 base_nib=2751744 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=3583 whole_uniq=1 whole_peak=8980 group_nib=2751744 group_entries=2751744
+one_bit_drift_d50      M2 base_bit=11010048 base_nib=5504256 whole_lookup_w=448 whole_cmp=1 whole_create_w=448 whole_entries=7167 whole_uniq=2 whole_peak=17960 group_nib=5504256 group_entries=5504256
+one_bit_drift_d50      M4 base_bit=22020096 base_nib=11009280 whole_lookup_w=896 whole_cmp=6 whole_create_w=896 whole_entries=14335 whole_uniq=4 whole_peak=35920 group_nib=11009280 group_entries=11009280
+one_bit_drift_d50      M8 base_bit=44040192 base_nib=22019328 whole_lookup_w=1792 whole_cmp=28 whole_create_w=1792 whole_entries=28671 whole_uniq=8 whole_peak=71840 group_nib=22019328 group_entries=22019328
+unique_d50             M1 base_bit=5505024 base_nib=2751744 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=3583 whole_uniq=1 whole_peak=8980 group_nib=2751744 group_entries=2751744
+unique_d50             M2 base_bit=11010048 base_nib=5466624 whole_lookup_w=448 whole_cmp=1 whole_create_w=448 whole_entries=7118 whole_uniq=2 whole_peak=17960 group_nib=5466624 group_entries=5466624
+unique_d50             M4 base_bit=22020096 base_nib=10945536 whole_lookup_w=896 whole_cmp=6 whole_create_w=896 whole_entries=14252 whole_uniq=4 whole_peak=35920 group_nib=10945536 group_entries=10945536
+unique_d50             M8 base_bit=44040192 base_nib=21987840 whole_lookup_w=1792 whole_cmp=28 whole_create_w=1792 whole_entries=28630 whole_uniq=8 whole_peak=71840 group_nib=21987840 group_entries=21987840
+ho_repeated_d25        M1 base_bit=5505024 base_nib=1377792 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=1794 whole_uniq=1 whole_peak=8980 group_nib=1377792 group_entries=1377792
+ho_repeated_d25        M2 base_bit=11010048 base_nib=2755584 whole_lookup_w=672 whole_cmp=1 whole_create_w=224 whole_entries=1794 whole_uniq=1 whole_peak=17960 group_nib=1377792 group_entries=1377792
+ho_repeated_d25        M4 base_bit=22020096 base_nib=5511168 whole_lookup_w=1568 whole_cmp=3 whole_create_w=224 whole_entries=1794 whole_uniq=1 whole_peak=35920 group_nib=1377792 group_entries=1377792
+ho_repeated_d25        M8 base_bit=44040192 base_nib=11022336 whole_lookup_w=3360 whole_cmp=7 whole_create_w=224 whole_entries=1794 whole_uniq=1 whole_peak=71840 group_nib=1377792 group_entries=1377792
+ho_repeated_d75        M1 base_bit=5505024 base_nib=4157952 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=5414 whole_uniq=1 whole_peak=8980 group_nib=4157952 group_entries=4157952
+ho_repeated_d75        M2 base_bit=11010048 base_nib=8315904 whole_lookup_w=672 whole_cmp=1 whole_create_w=224 whole_entries=5414 whole_uniq=1 whole_peak=17960 group_nib=4157952 group_entries=4157952
+ho_repeated_d75        M4 base_bit=22020096 base_nib=16631808 whole_lookup_w=1568 whole_cmp=3 whole_create_w=224 whole_entries=5414 whole_uniq=1 whole_peak=35920 group_nib=4157952 group_entries=4157952
+ho_repeated_d75        M8 base_bit=44040192 base_nib=33263616 whole_lookup_w=3360 whole_cmp=7 whole_create_w=224 whole_entries=5414 whole_uniq=1 whole_peak=71840 group_nib=4157952 group_entries=4157952
+ho_unique_d25          M1 base_bit=5505024 base_nib=1377792 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=1794 whole_uniq=1 whole_peak=8980 group_nib=1377792 group_entries=1377792
+ho_unique_d25          M2 base_bit=11010048 base_nib=2766336 whole_lookup_w=448 whole_cmp=1 whole_create_w=448 whole_entries=3602 whole_uniq=2 whole_peak=17960 group_nib=2766336 group_entries=2766336
+ho_unique_d25          M4 base_bit=22020096 base_nib=5481984 whole_lookup_w=896 whole_cmp=6 whole_create_w=896 whole_entries=7138 whole_uniq=4 whole_peak=35920 group_nib=5481984 group_entries=5481984
+ho_unique_d25          M8 base_bit=44040192 base_nib=10940928 whole_lookup_w=1792 whole_cmp=28 whole_create_w=1792 whole_entries=14246 whole_uniq=8 whole_peak=71840 group_nib=10940928 group_entries=10940928
+ho_unique_d75          M1 base_bit=5505024 base_nib=4157952 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=5414 whole_uniq=1 whole_peak=8980 group_nib=4157952 group_entries=4157952
+ho_unique_d75          M2 base_bit=11010048 base_nib=8295936 whole_lookup_w=448 whole_cmp=1 whole_create_w=448 whole_entries=10802 whole_uniq=2 whole_peak=17960 group_nib=8295936 group_entries=8295936
+ho_unique_d75          M4 base_bit=22020096 base_nib=16471296 whole_lookup_w=896 whole_cmp=6 whole_create_w=896 whole_entries=21447 whole_uniq=4 whole_peak=35920 group_nib=16471296 group_entries=16471296
+ho_unique_d75          M8 base_bit=44040192 base_nib=32957952 whole_lookup_w=1792 whole_cmp=28 whole_create_w=1792 whole_entries=42914 whole_uniq=8 whole_peak=71840 group_nib=32957952 group_entries=32957952
+ho_drift_d50           M1 base_bit=5505024 base_nib=2752512 whole_lookup_w=224 whole_cmp=0 whole_create_w=224 whole_entries=3584 whole_uniq=1 whole_peak=8980 group_nib=2752512 group_entries=2752512
+ho_drift_d50           M2 base_bit=11010048 base_nib=5505792 whole_lookup_w=448 whole_cmp=1 whole_create_w=448 whole_entries=7169 whole_uniq=2 whole_peak=17960 group_nib=5505792 group_entries=5505792
+ho_drift_d50           M4 base_bit=22020096 base_nib=11012352 whole_lookup_w=896 whole_cmp=6 whole_create_w=896 whole_entries=14339 whole_uniq=4 whole_peak=35920 group_nib=11012352 group_entries=11012352
+ho_drift_d50           M8 base_bit=44040192 base_nib=22025472 whole_lookup_w=1792 whole_cmp=28 whole_create_w=1792 whole_entries=28679 whole_uniq=8 whole_peak=71840 group_nib=22025472 group_entries=22025472

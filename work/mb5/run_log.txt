@@ -1,0 +1,177 @@
+== 1. build ==
+== 2. selftest (engine static_assert identities) ==
+selftest: ok (0 failures)
+== 3. source audit (every compiled constant vs the cited source) ==
+audit exit=0
+source_audit: 85 constants, 81 verified by definition, 4 verified by static_assert, 0 unverified, 0 mismatches
+== 4. primary shape ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+== B5 per-rank memory reconciliation ==
+shape: 8 sessions x 409600 input tokens (+0 gen), 3 ranks, drafter=mtp
+kv_pool_bytes=4294967296 usable_pages=37701 (hard cap HM_KV_PAGE_SLOTS=37701)
+
+-- KV page occupancy (page = 113920 B = 128 tokens = 890 B/token) --
+  history                     25600
+  generation                      0
+  speculative transient          16
+  checkpoint pinned               0
+  cold prefill overlap            0
+  TOTAL                       25616  of 37701 usable
+  fragmentation waste             0 tokens (inside the counted pages)
+  rollback-pinned pages           8 (subset, never additive)
+  max generation tokens per session that still fits: 193280
+
+-- resident ledger --
+id                           group                         bytes        GiB  where
+workspace_arena              workspace                4765581312      4.438  W runtime/src/workspace.cpp
+kv_page_pool                 kv                       4295011840      4.000  W runtime/src/workspace.cpp size.pages / W runtime/src/engine.cpp hipMalloc(&e.kv_pages)
+expert_descriptors           device_aux                  3024912      0.003  W runtime/src/engine.cpp experts_dev/experts_u2_dev
+host_staging                 host                       94284288      0.088  W runtime/src/workspace.cpp size.staging
+device_signals               device_aux                        4      0.000  W runtime/src/workspace.cpp size.signals + device_error
+host_signals_block           host                           4096      0.000  W runtime/src/engine.cpp coherent_alloc(4096)
+rdma_pools                   rdma                     2684354560      2.500  W transport/src/rdma_fabric.cpp create_engine pools[]
+rdma_link_scratch            rdma                          40960      0.000  W transport/src/rdma_fabric.cpp alloc_aligned(4096) x5 per link
+rdma_control_ring            rdma                         262144      0.000  W transport/src/rdma_fabric.cpp control_ring
+engram_tier0_pin             engram                            0      0.000  W runtime/src/engine.cpp engram_policy
+engram_tier1_cache           engram                            0      0.000  W runtime/src/engine.cpp engram_policy
+host_plan_buffers            host                        1808456      0.002  W runtime/src/engine.cpp workspace_init reserves
+host_seq_state               host                        6553600      0.006  W runtime/src/spec.cpp TokenHistory::grow + W runtime/src/engine.cpp SeqState::pages
+weights_backbone             weights                           0      0.000  G src/main.rs HALOMESH_BACKBONE_BYTES
+weights_drafter              weights                           0      0.000  G src/main.rs HALOMESH_DRAFTER_BYTES
+
+-- required reserve (headroom, not resident) --
+engram_required_reserve               268435456      0.250  W runtime/src/runtime_internal.hpp kEngramReserve
+
+resident per rank                 11850926172     11.037 GiB
+required reserve                    268435456      0.250 GiB
+resident + reserve                12119361628     11.287 GiB
+control plane accounted                     0      0.000 GiB
+unaccounted by control            11850926172     11.037 GiB
+
+-- control plane model --
+  kv_limit                                0
+  runtime KV pool bytes          4294897920  control_exceeds_runtime=no
+  kv_used while live               21839216  (ACTIVE_SEQ_STATE x sessions only)
+  kv_used after publish          2960030432
+  engram_used                             0  (never reserved in production)
+  user_quota                              1  per_user_need 367273902  blocks=yes
+
+-- checks --
+  all checks passed
+primary exit=0 (expect 0)
+== 5. primary shape with a cold prefill overlapping decode ==
+cold exit=0 (expect 0)
+  TOTAL                       28816  of 37701 usable
+  max generation tokens per session that still fits: 142080
+resident per rank                 11850926172     11.037 GiB
+resident + reserve                12119361628     11.287 GiB
+== 6. illustrative operator inputs (hypothetical, NOT the cluster value) ==
+illustrative exit=0 (expect 0)
+resident per rank                 84865370204     79.037 GiB
+unaccounted by control            11850926172     11.037 GiB
+  kv_limit                      64424509440
+  runtime KV pool bytes          4294897920  control_exceeds_runtime=yes
+  kv_used while live               21839216  (ACTIVE_SEQ_STATE x sessions only)
+  kv_used after publish          2960030432
+  user_quota                    16106127360  per_user_need 367273902  blocks=no
+== 6b. control plane admits more KV than the runtime pool can hold ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (1 checks)
+  KV pool exhausted: 25616 live pages > 18850 usable pages (runtime returns E_CAPACITY)
+neg_pool exit=1 (expect 1: the runtime pool is smaller than the admitted shape)
+== 7. negative control: drop a separate allocation (rdma_pools) ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (1 checks)
+  missing required allocation: rdma_pools
+neg_drop_rdma exit=1 (expect 1)
+== 8. negative control: drop the required Engram reserve ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (1 checks)
+  missing required allocation: engram_required_reserve
+neg_drop_reserve exit=1 (expect 1)
+== 9. negative control: drop the fragmented-page term ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (1 checks)
+  missing required allocation: kv.fragmented_page
+neg_drop_frag exit=1 (expect 1)
+== 9b. negative control: drop one arena region (h_bf16) ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (1 checks)
+  arena itemisation mismatch: regions sum 4430036992 vs workspace_arena 4765581312
+neg_drop_region exit=1 (expect 1)
+== 10. negative control: drop the speculative transient pages ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (1 checks)
+  missing required allocation: kv.speculative_transient
+neg_drop_spec exit=1 (expect 1)
+== 11. negative control: mix full and prefix-shared counts ==
+INCOMPLETE: HALOMESH_NODE_BUDGET_BYTES/BACKBONE/DRAFTER unset; the runtime-side reconciliation is exact, the node total is not
+RECONCILIATION FAILED (2 checks)
+  history pages 3200 != private-history expectation 25600 (full and prefix-shared counts were mixed)
+  kv page subtotal mismatch: 3216 vs 25616
+neg_mix exit=1 (expect 1)
+== 12. blocked shapes (each must exit 2 and produce no reconciliation) ==
+--- --sessions 300
+BLOCKED: unsupported shape, no reconciliation produced
+  sessions               0 < sessions <= 256 sequence slots  [W runtime/src/engine.cpp seq_lookup]
+  spec_slots             sessions exceed kSpecSlots  [W runtime/src/runtime_internal.hpp kSpecSlots]
+exit=2
+--- --input-tokens 409601
+BLOCKED: unsupported shape, no reconciliation produced
+  prefix_target          prefix attach target must be a multiple of 128  [W runtime/src/prefix.cpp PrefixRequest::valid]
+  control_pages          the control plane floors tokens/128 and would drop the tail page  [G src/prefix.rs insert_checkpoint_with_images]
+exit=2
+--- --ranks 2
+BLOCKED: unsupported shape, no reconciliation produced
+  ranks                  world_size must be exactly 3  [W include/halomesh_engine.h HM_ENGINE_WORLD_SIZE]
+exit=2
+--- --max-context-tokens 262144
+BLOCKED: unsupported shape, no reconciliation produced
+  control_context        input exceeds HALOMESH_MAX_CONTEXT_TOKENS  [G src/main.rs parse_context_env]
+exit=2
+--- --input-tokens 1048577
+BLOCKED: unsupported shape, no reconciliation produced
+  context                input + generation exceeds HM_CONTEXT_MAX  [W runtime/src/engine.cpp step_plan_build E_CAPACITY]
+  control_context        input exceeds HALOMESH_MAX_CONTEXT_TOKENS  [G src/main.rs parse_context_env]
+  prefix_target          prefix attach target must be a multiple of 128  [W runtime/src/prefix.cpp PrefixRequest::valid]
+  control_pages          the control plane floors tokens/128 and would drop the tail page  [G src/prefix.rs insert_checkpoint_with_images]
+exit=2
+--- --spec-drafts 600
+BLOCKED: unsupported shape, no reconciliation produced
+  spec_drafts            exceeds kSpecMaxDrafts  [W runtime/src/engine.cpp E_CAPACITY]
+  spec_drafts_total      sessions x drafts exceeds kSpecMaxDrafts  [W runtime/src/engine.cpp E_CAPACITY]
+  spec_rows              verify rows exceed kSpecBatchRows  [W runtime/src/engine.cpp plan.spec_verify E_CAPACITY]
+exit=2
+--- --kv-pool-bytes 1000
+BLOCKED: unsupported shape, no reconciliation produced
+  kv_pool_bytes          below one KV page  [W runtime/src/engine.cpp workspace_init]
+exit=2
+--- --prefix-shared-tokens 409600
+BLOCKED: unsupported shape, no reconciliation produced
+  prefix_shared_tokens   the assignment requires private, unshared histories  [shape]
+exit=2
+--- --spec-drafts 100
+BLOCKED: unsupported shape, no reconciliation produced
+  spec_drafts_total      sessions x drafts exceeds kSpecMaxDrafts  [W runtime/src/engine.cpp E_CAPACITY]
+  spec_rows              verify rows exceed kSpecBatchRows  [W runtime/src/engine.cpp plan.spec_verify E_CAPACITY]
+exit=2
+== 13. checksums ==
+702a83797cb71a1aa86a976cbe37019c67d502e6589609c99d198f88e67f088c  memrecon.cpp
+b5e01fda4cff0de46ed9c5b42fa5ce87d34ce02117ba78a34abcc48f40fc2fba  source_audit.py
+73a9fd17aa9050a9c6155499d421a69875cda656db89b1e44eeeb2bd802128b4  run.sh
+accffc74d739f9d0d9fbf9b4c6c6ce516e3069a7ab2ccf0204075656269d15c4  PLAN.md
+b1f499f62219c562d9330d40ae155405f8161c1fd43288bb05cbb7913405b4cb  REPORT.md
+e06d661695ded99ac8f2cb148a9732d790d2d8a952ad02481a7605859719937b  primary.json
+e4382fcf10e83ecc0b734d5450868fac5d463a227d81901e94d5a9141f14773b  primary_cold.json
+23347869560bfe1a3c902e3c25b303d6ba59de73d622ef3eb6ecaa242c932eae  illustrative.json
+3bf2112f8c939d9f9c181d31684b1a22588e9261bef01db676a6e8b22994319a  neg_drop_rdma.json
+b8b0051dcbc1bee90563d2996c3aa0d00df269e21fc137c4ccd91ed8c7a6cd40  neg_drop_reserve.json
+7ac8bee1ac93fdc27d0131aa64c60d0a4d30bd7d22e853334091529ffa1180ca  neg_drop_frag.json
+56c0377e5dbbec55d93e995e09d7a54a3ea96d080ee3fcd4a420ba490a4dda5c  neg_drop_spec.json
+88c1446933aadad8823b894d52813906e3558b0ee3ac69522b05c69adce4bb83  neg_mix.json
+d2d0138845e912dbee5c433f143137054360ba44b7aa16c4a44735a370c74497  neg_pool.json
+dbe345f3e18d149026837fc0ba8ac90736fcbac07c722afc9c8eaeac075e74d7  neg_drop_region.json
+bb88475235cd7db53bda3566e0d57654e02e398eaf79b09602ca192d6ec3aee7  constants.tsv
+7df1cda81525fc8552e10a5c265cd9b3e04d548f18802dc2520573ad4fea9636  audit.txt
+fe4a5f08905c3f75fceea814b9845b6a019a488372d0ac2a41b47405c18c7b17  blocked.txt
+== done ==

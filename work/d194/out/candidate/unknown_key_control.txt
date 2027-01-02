@@ -1,0 +1,14 @@
+mode    site      value    base       v4         origin     what
+normal  snapshot  'ZZZ'    unchanged  changed    new in v4  unknown snapshot key, string
+        base codes=[]
+        v4   codes=['count_type']
+throw   census    'ZZZ'    changed    changed    inherited  unknown unverified-census key, string
+        base codes=['census_value']
+        v4   codes=['census_value', 'unknown_record_counts']
+throw   snapshot  'ZZZ'    unchanged  changed    new in v4  unknown snapshot key, string
+        base codes=[]
+        v4   codes=['count_type', 'unknown_record_counts']
+normal  snapshot  987654   unchanged  unchanged  neither    unknown snapshot key, uint
+        base codes=[]
+        v4   codes=[]
+failures: 0

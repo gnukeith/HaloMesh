@@ -1,0 +1,2 @@
+--- g++ diff
+calls=621 rows=4127 sorted_oracle=4127 exact_order_oracle=2658 d166_fields_delta=0 d166_flags_delta=0 d166_status_delta=0 y16_flags_delta=0 y16_status_delta=61

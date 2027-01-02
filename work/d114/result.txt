@@ -1,0 +1,32 @@
+exact_matrix: 572 cases passed
+ties_large: passed
+negative_page_updates: passed
+nonfinite_malformed: passed
+  single prefill dense L2/8/14               shared=1
+  single prefill candidate L20 (block_ids)   shared=1
+  single prefill compact L24..36             shared=0
+  multi-run prefill (batch)                  shared=0
+  single decode kind0, m=1                   shared=0
+  spec verify kind0 single seq m=513         shared=0
+  mixed 2 slots prefill+decode               shared=0
+dispatch_matrix: passed
+
+per full 8192-row prefill: copy/layer = 8192*stride*4; dense=3xcr2+1xcr1(layer20)
+     ctx    cr   str    cap  ch2  ch1  chC   copyB/l   denseCh    save4MB     rem4MB    cmp4ch
+    4096   1/2    32   4096    2    2    4   1048576         8       4.19       4.19        16
+   32768   1/2   256   1024    4    8    4   8388608        20      33.55      33.55        16
+  131072   1/2  1024    256   16   32   16  33554432        80     134.22     134.22        64
+  409524   1/2  3200     81   51  102   51 104857600       255     419.43     419.43       204
+  524288   1/2  4096     64   64  128   64 134217728       320     536.87     536.87       256
+ 1048576   1/2  8192     32  128  256  128 268435456       640    1073.74    1073.74       512
+dispatch: layers 2/8/14 (cr=2),20(cr=1 candidates) shared; 24/28/32/36 compact replicated
+  layer 2: shared single-slot prefill
+  layer 8: shared single-slot prefill
+  layer 14: shared single-slot prefill
+  layer 20: shared single-slot prefill
+  layer 24: compact candidate_ids: replicated
+  layer 28: compact candidate_ids: replicated
+  layer 32: compact candidate_ids: replicated
+  layer 36: compact candidate_ids: replicated
+
+checks=1134039 failures=0

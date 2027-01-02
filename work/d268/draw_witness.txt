@@ -1,0 +1,1 @@
+SERIAL_DRAW_WITNESS seq=1 step=2 seed=3dfc6e8d4de7f3b8 draws=1 w1=a13a7fc63898cbc6 vs ordinary filtered_rng step=2 seed=d89958ab331c68c6 draws=1 w1=7c5c5f83d277c74d => FAIL

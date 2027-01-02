@@ -1,0 +1,231 @@
+d268 Y21 reachable decode caller replay {CPU host mock only; actual verify_one_row}
+selector=y21 max_depth=max_count; controls=y20/v8; plan/parse/resolve source-bound
+mode-selector: Greedy/OneHot/Lossless(sparse,dense)/Missing, plan roundtrip+bad reject OK
+gate-unit: words mismatch=9/9/9 code=7 term-mismatch timeout=5103us OK
+merge parity: shapes=7 cells=80616 mismatches=0 host_median rows=64 k=1024 y20=433.9us base=1781.1us ratio=4.10x
+orig-wide NNN gate=0 offers=1/1/1 ent=1/1/1 status=0/0/0 gate_rounds=0 gate_bytes=0 wall=396us
+orig-wide NNN gate=1 offers=1/1/1 ent=1/1/1 status=0/0/0 gate_rounds=1 gate_bytes=612 wall=426us
+orig-wide UNN gate=0 offers=2/1/1 ent=1/0/0 status=0/9/9 gate_rounds=0 gate_bytes=0 wall=200353us
+orig-wide UNN gate=1 offers=2/1/1 ent=0/0/0 status=9/9/9 gate_rounds=1 gate_bytes=220 wall=107us
+orig-wide NUN gate=0 offers=1/2/1 ent=1/1/1 status=0/0/0 gate_rounds=0 gate_bytes=0 wall=408us
+orig-wide NUN gate=1 offers=1/2/1 ent=1/1/1 status=0/0/0 gate_rounds=1 gate_bytes=612 wall=407us
+orig-wide UUN gate=0 offers=2/2/1 ent=1/1/0 status=0/0/9 gate_rounds=0 gate_bytes=0 wall=200461us
+orig-wide UUN gate=1 offers=2/2/1 ent=0/0/0 status=9/9/9 gate_rounds=1 gate_bytes=416 wall=93us
+orig-wide NNU gate=0 offers=1/1/2 ent=1/1/1 status=0/0/0 gate_rounds=0 gate_bytes=0 wall=235us
+orig-wide NNU gate=1 offers=1/1/2 ent=1/1/1 status=0/0/0 gate_rounds=1 gate_bytes=612 wall=252us
+orig-wide UNU gate=0 offers=2/1/2 ent=1/0/1 status=0/9/0 gate_rounds=0 gate_bytes=0 wall=300420us
+orig-wide UNU gate=1 offers=2/1/2 ent=0/0/0 status=9/9/9 gate_rounds=1 gate_bytes=416 wall=80us
+orig-wide NUU gate=0 offers=1/2/2 ent=1/1/1 status=0/0/0 gate_rounds=0 gate_bytes=0 wall=241us
+orig-wide NUU gate=1 offers=1/2/2 ent=1/1/1 status=0/0/0 gate_rounds=1 gate_bytes=612 wall=242us
+orig-wide UUU gate=0 offers=2/2/2 ent=1/1/1 status=0/0/0 gate_rounds=0 gate_bytes=0 wall=321us
+orig-wide UUU gate=1 offers=2/2/2 ent=1/1/1 status=0/0/0 gate_rounds=1 gate_bytes=612 wall=335us
+out-of-order S=2 K=2 greedy suffix=0 gate=0 ent=1/1/1 status=0/0/0 inner_rounds=2 inner_mismatch=0 emitted=2 gate_bytes=0 wall=1652us
+out-of-order S=2 K=2 greedy suffix=0 gate=1 ent=0/0/0 status=9/9/9 inner_rounds=0 inner_mismatch=0 emitted=0 gate_bytes=612 wall=75us
+missing-rank rank2 absent: status=9/9/99 entries=0/0/0 timeouts=1 gate_bytes=408 wall=25160us
+sink-close slot0 idx1: status=0/0/0 terms=3/0 events=6 sink_rej=1 stream=3 tokens
+callback-bad slot0 idx0: status=9/9/9 terms=4/4/4/4 events=3
+am/S1/K2/greedy                    S=1 K=2 greedy st= 5 ent=1/1/1 plan=3..3 tok= 12 bon= 3 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt= 983040 trim=245760 gate=  5/ 2100 inn=10/ 2160 wall=   4549us
+am/S1/K2/greedy/stock              S=1 K=2 greedy st= 5 ent=1/1/1 plan=3..3 tok= 12 bon= 3 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt= 983040 trim=245760 gate=  0/    0 inn=10/ 2160 wall=   4489us
+am/S1/K2/1hot                      S=1 K=2 1hot   st= 5 ent=1/1/1 plan=3..3 tok= 12 bon= 3 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt= 983040 trim=245760 gate=  5/ 2100 inn=15/ 2460 wall=  22445us
+am/S1/K2/1hot/stock                S=1 K=2 1hot   st= 5 ent=1/1/1 plan=3..3 tok= 12 bon= 3 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt= 983040 trim=245760 gate=  0/    0 inn=15/ 2460 wall=  21674us
+am/S1/K2/sparse                    S=1 K=2 sparse st= 5 ent=1/1/1 plan=3..3 tok= 12 bon= 3 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt= 983040 trim=245760 gate=  5/ 2100 inn=15/ 2460 wall=  19730us
+am/S1/K2/sparse/stock              S=1 K=2 sparse st= 5 ent=1/1/1 plan=3..3 tok= 12 bon= 3 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt= 983040 trim=245760 gate=  0/    0 inn=15/ 2460 wall=  20119us
+am/S1/K3/greedy                    S=1 K=3 greedy st= 7 ent=1/1/1 plan=4..4 tok= 22 bon= 4 cor= 3 eos= 0 rb= 3/ 6 cb= 22 pkt=1376256 trim=516096 gate=  7/ 2940 inn=21/ 4536 wall=   8252us
+am/S1/K3/greedy/stock              S=1 K=3 greedy st= 7 ent=1/1/1 plan=4..4 tok= 22 bon= 4 cor= 3 eos= 0 rb= 3/ 6 cb= 22 pkt=1376256 trim=516096 gate=  0/    0 inn=21/ 4536 wall=   8422us
+am/S1/K3/1hot                      S=1 K=3 1hot   st= 7 ent=1/1/1 plan=4..4 tok= 22 bon= 4 cor= 3 eos= 0 rb= 3/ 6 cb= 22 pkt=1376256 trim=516096 gate=  7/ 2940 inn=28/ 4956 wall=  38079us
+am/S1/K3/1hot/stock                S=1 K=3 1hot   st= 7 ent=1/1/1 plan=4..4 tok= 22 bon= 4 cor= 3 eos= 0 rb= 3/ 6 cb= 22 pkt=1376256 trim=516096 gate=  0/    0 inn=28/ 4956 wall=  36955us
+am/S1/K3/sparse                    S=1 K=3 sparse st= 7 ent=1/1/1 plan=4..4 tok= 22 bon= 4 cor= 3 eos= 0 rb= 3/ 6 cb= 22 pkt=1376256 trim=516096 gate=  7/ 2940 inn=28/ 4956 wall=  35978us
+am/S1/K3/sparse/stock              S=1 K=3 sparse st= 7 ent=1/1/1 plan=4..4 tok= 22 bon= 4 cor= 3 eos= 0 rb= 3/ 6 cb= 22 pkt=1376256 trim=516096 gate=  0/    0 inn=28/ 4956 wall=  35832us
+am/S2/K2/greedy                    S=2 K=2 greedy st= 5 ent=1/1/1 plan=3..3 tok= 24 bon= 6 cor= 4 eos= 0 rb= 4/ 6 cb= 24 pkt=1966080 trim=491520 gate=  5/ 3060 inn=10/ 2160 wall=   8750us
+am/S2/K2/greedy/stock              S=2 K=2 greedy st= 5 ent=1/1/1 plan=3..3 tok= 24 bon= 6 cor= 4 eos= 0 rb= 4/ 6 cb= 24 pkt=1966080 trim=491520 gate=  0/    0 inn=10/ 2160 wall=   8597us
+am/S2/K2/1hot                      S=2 K=2 1hot   st= 5 ent=1/1/1 plan=3..3 tok= 24 bon= 6 cor= 4 eos= 0 rb= 4/ 6 cb= 24 pkt=1966080 trim=491520 gate=  5/ 3060 inn=15/ 2460 wall=  40621us
+am/S2/K2/1hot/stock                S=2 K=2 1hot   st= 5 ent=1/1/1 plan=3..3 tok= 24 bon= 6 cor= 4 eos= 0 rb= 4/ 6 cb= 24 pkt=1966080 trim=491520 gate=  0/    0 inn=15/ 2460 wall=  40925us
+am/S2/K2/sparse                    S=2 K=2 sparse st= 5 ent=1/1/1 plan=3..3 tok= 24 bon= 6 cor= 4 eos= 0 rb= 4/ 6 cb= 24 pkt=1966080 trim=491520 gate=  5/ 3060 inn=15/ 2460 wall=  37858us
+am/S2/K2/sparse/stock              S=2 K=2 sparse st= 5 ent=1/1/1 plan=3..3 tok= 24 bon= 6 cor= 4 eos= 0 rb= 4/ 6 cb= 24 pkt=1966080 trim=491520 gate=  0/    0 inn=15/ 2460 wall=  38398us
+am/S2/K3/greedy                    S=2 K=3 greedy st= 7 ent=1/1/1 plan=4..4 tok= 44 bon= 8 cor= 6 eos= 0 rb= 6/12 cb= 44 pkt=2752512 trim=1032192 gate=  7/ 4284 inn=21/ 4536 wall=  15144us
+am/S2/K3/greedy/stock              S=2 K=3 greedy st= 7 ent=1/1/1 plan=4..4 tok= 44 bon= 8 cor= 6 eos= 0 rb= 6/12 cb= 44 pkt=2752512 trim=1032192 gate=  0/    0 inn=21/ 4536 wall=  15176us
+am/S2/K3/1hot                      S=2 K=3 1hot   st= 7 ent=1/1/1 plan=4..4 tok= 44 bon= 8 cor= 6 eos= 0 rb= 6/12 cb= 44 pkt=2752512 trim=1032192 gate=  7/ 4284 inn=28/ 4956 wall=  71722us
+am/S2/K3/1hot/stock                S=2 K=3 1hot   st= 7 ent=1/1/1 plan=4..4 tok= 44 bon= 8 cor= 6 eos= 0 rb= 6/12 cb= 44 pkt=2752512 trim=1032192 gate=  0/    0 inn=28/ 4956 wall=  72241us
+am/S2/K3/sparse                    S=2 K=3 sparse st= 7 ent=1/1/1 plan=4..4 tok= 44 bon= 8 cor= 6 eos= 0 rb= 6/12 cb= 44 pkt=2752512 trim=1032192 gate=  7/ 4284 inn=28/ 4956 wall=  67819us
+am/S2/K3/sparse/stock              S=2 K=3 sparse st= 7 ent=1/1/1 plan=4..4 tok= 44 bon= 8 cor= 6 eos= 0 rb= 6/12 cb= 44 pkt=2752512 trim=1032192 gate=  0/    0 inn=28/ 4956 wall=  68636us
+am/S8/K2/greedy                    S=8 K=2 greedy st= 5 ent=1/1/1 plan=3..3 tok= 96 bon=24 cor=16 eos= 0 rb=16/24 cb= 96 pkt=7864320 trim=1966080 gate=  5/ 8820 inn=10/ 2160 wall=  31180us
+am/S8/K2/greedy/stock              S=8 K=2 greedy st= 5 ent=1/1/1 plan=3..3 tok= 96 bon=24 cor=16 eos= 0 rb=16/24 cb= 96 pkt=7864320 trim=1966080 gate=  0/    0 inn=10/ 2160 wall=  31212us
+am/S8/K2/1hot                      S=8 K=2 1hot   st= 5 ent=1/1/1 plan=3..3 tok= 96 bon=24 cor=16 eos= 0 rb=16/24 cb= 96 pkt=7864320 trim=1966080 gate=  5/ 8820 inn=15/ 2460 wall= 155056us
+am/S8/K2/1hot/stock                S=8 K=2 1hot   st= 5 ent=1/1/1 plan=3..3 tok= 96 bon=24 cor=16 eos= 0 rb=16/24 cb= 96 pkt=7864320 trim=1966080 gate=  0/    0 inn=15/ 2460 wall= 154327us
+am/S8/K2/sparse                    S=8 K=2 sparse st= 5 ent=1/1/1 plan=3..3 tok= 96 bon=24 cor=16 eos= 0 rb=16/24 cb= 96 pkt=7864320 trim=1966080 gate=  5/ 8820 inn=15/ 2460 wall= 146042us
+am/S8/K2/sparse/stock              S=8 K=2 sparse st= 5 ent=1/1/1 plan=3..3 tok= 96 bon=24 cor=16 eos= 0 rb=16/24 cb= 96 pkt=7864320 trim=1966080 gate=  0/    0 inn=15/ 2460 wall= 147023us
+am/S8/K3/greedy                    S=8 K=3 greedy st= 7 ent=1/1/1 plan=4..4 tok=176 bon=32 cor=24 eos= 0 rb=24/48 cb=176 pkt=11010048 trim=4128768 gate=  7/12348 inn=21/ 4536 wall=  57143us
+am/S8/K3/greedy/stock              S=8 K=3 greedy st= 7 ent=1/1/1 plan=4..4 tok=176 bon=32 cor=24 eos= 0 rb=24/48 cb=176 pkt=11010048 trim=4128768 gate=  0/    0 inn=21/ 4536 wall=  56971us
+am/S8/K3/1hot                      S=8 K=3 1hot   st= 7 ent=1/1/1 plan=4..4 tok=176 bon=32 cor=24 eos= 0 rb=24/48 cb=176 pkt=11010048 trim=4128768 gate=  7/12348 inn=28/ 4956 wall= 277765us
+am/S8/K3/1hot/stock                S=8 K=3 1hot   st= 7 ent=1/1/1 plan=4..4 tok=176 bon=32 cor=24 eos= 0 rb=24/48 cb=176 pkt=11010048 trim=4128768 gate=  0/    0 inn=28/ 4956 wall= 275234us
+am/S8/K3/sparse                    S=8 K=3 sparse st= 7 ent=1/1/1 plan=4..4 tok=176 bon=32 cor=24 eos= 0 rb=24/48 cb=176 pkt=11010048 trim=4128768 gate=  7/12348 inn=28/ 4956 wall= 257652us
+am/S8/K3/sparse/stock              S=8 K=3 sparse st= 7 ent=1/1/1 plan=4..4 tok=176 bon=32 cor=24 eos= 0 rb=24/48 cb=176 pkt=11010048 trim=4128768 gate=  0/    0 inn=28/ 4956 wall= 258463us
+rag/S2/K2/greedy                   S=2 K=2 greedy st= 3 ent=1/1/1 plan=2..3 tok= 12 bon= 4 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt=1179648 trim=294912 gate=  3/ 1836 inn= 6/ 1296 wall=   4452us
+rag/S2/K2/1hot                     S=2 K=2 1hot   st= 3 ent=1/1/1 plan=2..3 tok= 12 bon= 4 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt=1179648 trim=294912 gate=  3/ 1836 inn= 9/ 1476 wall=  20517us
+rag/S2/K2/sparse                   S=2 K=2 sparse st= 3 ent=1/1/1 plan=2..3 tok= 12 bon= 4 cor= 2 eos= 0 rb= 2/ 3 cb= 12 pkt=1179648 trim=294912 gate=  3/ 1836 inn= 9/ 1476 wall=  19267us
+rag/S2/K3/greedy                   S=2 K=3 greedy st= 3 ent=1/1/1 plan=2..4 tok= 14 bon= 4 cor= 2 eos= 0 rb= 2/ 4 cb= 14 pkt=1179648 trim=442368 gate=  3/ 1836 inn= 9/ 1944 wall=   5240us
+rag/S2/K3/1hot                     S=2 K=3 1hot   st= 3 ent=1/1/1 plan=2..4 tok= 14 bon= 4 cor= 2 eos= 0 rb= 2/ 4 cb= 14 pkt=1179648 trim=442368 gate=  3/ 1836 inn=12/ 2124 wall=  23547us
+rag/S2/K3/sparse                   S=2 K=3 sparse st= 3 ent=1/1/1 plan=2..4 tok= 14 bon= 4 cor= 2 eos= 0 rb= 2/ 4 cb= 14 pkt=1179648 trim=442368 gate=  3/ 1836 inn=12/ 2124 wall=  22446us
+rag/S8/K2/greedy                   S=8 K=2 greedy st= 3 ent=1/1/1 plan=2..3 tok= 52 bon=16 cor= 8 eos= 0 rb= 8/11 cb= 52 pkt=4718592 trim=1179648 gate=  3/ 5292 inn= 6/ 1296 wall=  16587us
+rag/S8/K2/1hot                     S=8 K=2 1hot   st= 3 ent=1/1/1 plan=2..3 tok= 52 bon=16 cor= 8 eos= 0 rb= 8/11 cb= 52 pkt=4718592 trim=1179648 gate=  3/ 5292 inn= 9/ 1476 wall=  83962us
+rag/S8/K2/sparse                   S=8 K=2 sparse st= 3 ent=1/1/1 plan=2..3 tok= 52 bon=16 cor= 8 eos= 0 rb= 8/11 cb= 52 pkt=4718592 trim=1179648 gate=  3/ 5292 inn= 9/ 1476 wall=  79308us
+rag/S8/K3/greedy                   S=8 K=3 greedy st= 3 ent=1/1/1 plan=2..4 tok= 57 bon=16 cor= 8 eos= 0 rb= 8/15 cb= 57 pkt=4718592 trim=1769472 gate=  3/ 5292 inn= 9/ 1944 wall=  19362us
+rag/S8/K3/1hot                     S=8 K=3 1hot   st= 3 ent=1/1/1 plan=2..4 tok= 57 bon=16 cor= 8 eos= 0 rb= 8/15 cb= 57 pkt=4718592 trim=1769472 gate=  3/ 5292 inn=12/ 2124 wall=  91945us
+rag/S8/K3/sparse                   S=8 K=3 sparse st= 3 ent=1/1/1 plan=2..4 tok= 57 bon=16 cor= 8 eos= 0 rb= 8/15 cb= 57 pkt=4718592 trim=1769472 gate=  3/ 5292 inn=12/ 2124 wall=  87245us
+clip/S1/K2/greedy                  S=1 K=2 greedy st= 2 ent=0/0/0 plan=1..1 tok=  4 bon= 2 cor= 0 eos= 0 rb= 0/ 0 cb=  4 pkt= 196608 trim= 49152 gate=  2/  444 inn= 2/  432 wall=   1372us
+clip/S1/K2/1hot                    S=1 K=2 1hot   st= 2 ent=0/0/0 plan=1..1 tok=  4 bon= 2 cor= 0 eos= 0 rb= 0/ 0 cb=  4 pkt= 196608 trim= 49152 gate=  2/  444 inn= 3/  492 wall=   7123us
+clip/S1/K2/sparse                  S=1 K=2 sparse st= 2 ent=0/0/0 plan=1..1 tok=  4 bon= 2 cor= 0 eos= 0 rb= 0/ 0 cb=  4 pkt= 196608 trim= 49152 gate=  2/  444 inn= 3/  492 wall=  11839us
+clip/S1/K3/greedy                  S=1 K=3 greedy st= 2 ent=0/0/0 plan=1..1 tok=  5 bon= 2 cor= 0 eos= 0 rb= 0/ 0 cb=  5 pkt= 196608 trim= 73728 gate=  2/  444 inn= 3/  648 wall=   1645us
+clip/S1/K3/1hot                    S=1 K=3 1hot   st= 2 ent=0/0/0 plan=1..1 tok=  5 bon= 2 cor= 0 eos= 0 rb= 0/ 0 cb=  5 pkt= 196608 trim= 73728 gate=  2/  444 inn= 4/  708 wall=   8516us
+clip/S1/K3/sparse                  S=1 K=3 sparse st= 2 ent=0/0/0 plan=1..1 tok=  5 bon= 2 cor= 0 eos= 0 rb= 0/ 0 cb=  5 pkt= 196608 trim= 73728 gate=  2/  444 inn= 4/  708 wall=  13089us
+clip/S2/K2/greedy                  S=2 K=2 greedy st= 2 ent=0/0/0 plan=1..1 tok=  8 bon= 4 cor= 0 eos= 0 rb= 0/ 0 cb=  8 pkt= 393216 trim= 98304 gate=  2/  636 inn= 2/  432 wall=   2262us
+clip/S2/K2/1hot                    S=2 K=2 1hot   st= 2 ent=0/0/0 plan=1..1 tok=  8 bon= 4 cor= 0 eos= 0 rb= 0/ 0 cb=  8 pkt= 393216 trim= 98304 gate=  2/  636 inn= 3/  492 wall=  13228us
+clip/S2/K2/sparse                  S=2 K=2 sparse st= 2 ent=0/0/0 plan=1..1 tok=  8 bon= 4 cor= 0 eos= 0 rb= 0/ 0 cb=  8 pkt= 393216 trim= 98304 gate=  2/  636 inn= 3/  492 wall=  22483us
+clip/S2/K3/greedy                  S=2 K=3 greedy st= 2 ent=0/0/0 plan=1..1 tok= 10 bon= 4 cor= 0 eos= 0 rb= 0/ 0 cb= 10 pkt= 393216 trim=147456 gate=  2/  636 inn= 3/  648 wall=   2903us
+clip/S2/K3/1hot                    S=2 K=3 1hot   st= 2 ent=0/0/0 plan=1..1 tok= 10 bon= 4 cor= 0 eos= 0 rb= 0/ 0 cb= 10 pkt= 393216 trim=147456 gate=  2/  636 inn= 4/  708 wall=  16712us
+clip/S2/K3/sparse                  S=2 K=3 sparse st= 2 ent=0/0/0 plan=1..1 tok= 10 bon= 4 cor= 0 eos= 0 rb= 0/ 0 cb= 10 pkt= 393216 trim=147456 gate=  2/  636 inn= 4/  708 wall=  25836us
+clip/S8/K2/greedy                  S=8 K=2 greedy st= 2 ent=0/0/0 plan=1..1 tok= 32 bon=16 cor= 0 eos= 0 rb= 0/ 0 cb= 32 pkt=1572864 trim=393216 gate=  2/ 1788 inn= 2/  432 wall=   8158us
+clip/S8/K2/1hot                    S=8 K=2 1hot   st= 2 ent=0/0/0 plan=1..1 tok= 32 bon=16 cor= 0 eos= 0 rb= 0/ 0 cb= 32 pkt=1572864 trim=393216 gate=  2/ 1788 inn= 3/  492 wall=  72186us
+clip/S8/K2/sparse                  S=8 K=2 sparse st= 2 ent=0/0/0 plan=1..1 tok= 32 bon=16 cor= 0 eos= 0 rb= 0/ 0 cb= 32 pkt=1572864 trim=393216 gate=  2/ 1788 inn= 3/  492 wall=  88008us
+clip/S8/K3/greedy                  S=8 K=3 greedy st= 2 ent=0/0/0 plan=1..1 tok= 40 bon=16 cor= 0 eos= 0 rb= 0/ 0 cb= 40 pkt=1572864 trim=589824 gate=  2/ 1788 inn= 3/  648 wall=  10149us
+clip/S8/K3/1hot                    S=8 K=3 1hot   st= 2 ent=0/0/0 plan=1..1 tok= 40 bon=16 cor= 0 eos= 0 rb= 0/ 0 cb= 40 pkt=1572864 trim=589824 gate=  2/ 1788 inn= 4/  708 wall=  62948us
+clip/S8/K3/sparse                  S=8 K=3 sparse st= 2 ent=0/0/0 plan=1..1 tok= 40 bon=16 cor= 0 eos= 0 rb= 0/ 0 cb= 40 pkt=1572864 trim=589824 gate=  2/ 1788 inn= 4/  708 wall=  99718us
+eos/S1/K2/greedy/p0                S=1 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  1 bon= 0 cor= 0 eos= 1 rb= 1/ 2 cb=  1 pkt= 196608 trim= 49152 gate=  1/  420 inn= 2/  432 wall=   1040us
+eos/S1/K2/greedy/p1                S=1 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  2 bon= 0 cor= 0 eos= 1 rb= 1/ 1 cb=  2 pkt= 196608 trim= 49152 gate=  1/  420 inn= 2/  432 wall=    972us
+eos/S1/K2/greedy/p2                S=1 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  3 bon= 0 cor= 0 eos= 1 rb= 0/ 0 cb=  3 pkt= 196608 trim= 49152 gate=  1/  420 inn= 2/  432 wall=    956us
+eos/S1/K2/1hot/p0                  S=1 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  1 bon= 0 cor= 0 eos= 1 rb= 1/ 2 cb=  1 pkt= 196608 trim= 49152 gate=  1/  420 inn= 3/  492 wall=   2396us
+eos/S1/K2/1hot/p1                  S=1 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  2 bon= 0 cor= 0 eos= 1 rb= 1/ 1 cb=  2 pkt= 196608 trim= 49152 gate=  1/  420 inn= 3/  492 wall=   3577us
+eos/S1/K2/1hot/p2                  S=1 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  3 bon= 0 cor= 0 eos= 1 rb= 0/ 0 cb=  3 pkt= 196608 trim= 49152 gate=  1/  420 inn= 3/  492 wall=   4804us
+eos/S1/K2/sparse/p0                S=1 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  1 bon= 0 cor= 0 eos= 1 rb= 1/ 2 cb=  1 pkt= 196608 trim= 49152 gate=  1/  420 inn= 3/  492 wall=   2204us
+eos/S1/K2/sparse/p1                S=1 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  2 bon= 0 cor= 0 eos= 1 rb= 1/ 1 cb=  2 pkt= 196608 trim= 49152 gate=  1/  420 inn= 3/  492 wall=   3330us
+eos/S1/K2/sparse/p2                S=1 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  3 bon= 0 cor= 0 eos= 1 rb= 0/ 0 cb=  3 pkt= 196608 trim= 49152 gate=  1/  420 inn= 3/  492 wall=   4404us
+eos/S1/K3/greedy/p0                S=1 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  1 bon= 0 cor= 0 eos= 1 rb= 1/ 3 cb=  1 pkt= 196608 trim= 73728 gate=  1/  420 inn= 3/  648 wall=   1188us
+eos/S1/K3/greedy/p1                S=1 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  2 bon= 0 cor= 0 eos= 1 rb= 1/ 2 cb=  2 pkt= 196608 trim= 73728 gate=  1/  420 inn= 3/  648 wall=   1195us
+eos/S1/K3/greedy/p2                S=1 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  3 bon= 0 cor= 0 eos= 1 rb= 1/ 1 cb=  3 pkt= 196608 trim= 73728 gate=  1/  420 inn= 3/  648 wall=   1198us
+eos/S1/K3/greedy/p3                S=1 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  4 bon= 0 cor= 0 eos= 1 rb= 0/ 0 cb=  4 pkt= 196608 trim= 73728 gate=  1/  420 inn= 3/  648 wall=   1187us
+eos/S1/K3/1hot/p0                  S=1 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  1 bon= 0 cor= 0 eos= 1 rb= 1/ 3 cb=  1 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   2559us
+eos/S1/K3/1hot/p1                  S=1 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  2 bon= 0 cor= 0 eos= 1 rb= 1/ 2 cb=  2 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   3665us
+eos/S1/K3/1hot/p2                  S=1 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  3 bon= 0 cor= 0 eos= 1 rb= 1/ 1 cb=  3 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   4970us
+eos/S1/K3/1hot/p3                  S=1 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  4 bon= 0 cor= 0 eos= 1 rb= 0/ 0 cb=  4 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   6184us
+eos/S1/K3/sparse/p0                S=1 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  1 bon= 0 cor= 0 eos= 1 rb= 1/ 3 cb=  1 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   2336us
+eos/S1/K3/sparse/p1                S=1 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  2 bon= 0 cor= 0 eos= 1 rb= 1/ 2 cb=  2 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   3585us
+eos/S1/K3/sparse/p2                S=1 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  3 bon= 0 cor= 0 eos= 1 rb= 1/ 1 cb=  3 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   4693us
+eos/S1/K3/sparse/p3                S=1 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  4 bon= 0 cor= 0 eos= 1 rb= 0/ 0 cb=  4 pkt= 196608 trim= 73728 gate=  1/  420 inn= 4/  708 wall=   5699us
+eos/S2/K2/greedy/p0                S=2 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  2 bon= 0 cor= 0 eos= 2 rb= 2/ 4 cb=  2 pkt= 393216 trim= 98304 gate=  1/  612 inn= 2/  432 wall=   1691us
+eos/S2/K2/greedy/p1                S=2 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  4 bon= 0 cor= 0 eos= 2 rb= 2/ 2 cb=  4 pkt= 393216 trim= 98304 gate=  1/  612 inn= 2/  432 wall=   1739us
+eos/S2/K2/greedy/p2                S=2 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  6 bon= 0 cor= 0 eos= 2 rb= 0/ 0 cb=  6 pkt= 393216 trim= 98304 gate=  1/  612 inn= 2/  432 wall=   1917us
+eos/S2/K2/1hot/p0                  S=2 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  2 bon= 0 cor= 0 eos= 2 rb= 2/ 4 cb=  2 pkt= 393216 trim= 98304 gate=  1/  612 inn= 3/  492 wall=   4266us
+eos/S2/K2/1hot/p1                  S=2 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  4 bon= 0 cor= 0 eos= 2 rb= 2/ 2 cb=  4 pkt= 393216 trim= 98304 gate=  1/  612 inn= 3/  492 wall=   6911us
+eos/S2/K2/1hot/p2                  S=2 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  6 bon= 0 cor= 0 eos= 2 rb= 0/ 0 cb=  6 pkt= 393216 trim= 98304 gate=  1/  612 inn= 3/  492 wall=   9124us
+eos/S2/K2/sparse/p0                S=2 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  2 bon= 0 cor= 0 eos= 2 rb= 2/ 4 cb=  2 pkt= 393216 trim= 98304 gate=  1/  612 inn= 3/  492 wall=   4236us
+eos/S2/K2/sparse/p1                S=2 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  4 bon= 0 cor= 0 eos= 2 rb= 2/ 2 cb=  4 pkt= 393216 trim= 98304 gate=  1/  612 inn= 3/  492 wall=   6569us
+eos/S2/K2/sparse/p2                S=2 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  6 bon= 0 cor= 0 eos= 2 rb= 0/ 0 cb=  6 pkt= 393216 trim= 98304 gate=  1/  612 inn= 3/  492 wall=   8599us
+eos/S2/K3/greedy/p0                S=2 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  2 bon= 0 cor= 0 eos= 2 rb= 2/ 6 cb=  2 pkt= 393216 trim=147456 gate=  1/  612 inn= 3/  648 wall=   2236us
+eos/S2/K3/greedy/p1                S=2 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  4 bon= 0 cor= 0 eos= 2 rb= 2/ 4 cb=  4 pkt= 393216 trim=147456 gate=  1/  612 inn= 3/  648 wall=   2263us
+eos/S2/K3/greedy/p2                S=2 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  6 bon= 0 cor= 0 eos= 2 rb= 2/ 2 cb=  6 pkt= 393216 trim=147456 gate=  1/  612 inn= 3/  648 wall=   2237us
+eos/S2/K3/greedy/p3                S=2 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  8 bon= 0 cor= 0 eos= 2 rb= 0/ 0 cb=  8 pkt= 393216 trim=147456 gate=  1/  612 inn= 3/  648 wall=   2202us
+eos/S2/K3/1hot/p0                  S=2 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  2 bon= 0 cor= 0 eos= 2 rb= 2/ 6 cb=  2 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=   4568us
+eos/S2/K3/1hot/p1                  S=2 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  4 bon= 0 cor= 0 eos= 2 rb= 2/ 4 cb=  4 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=   7141us
+eos/S2/K3/1hot/p2                  S=2 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  6 bon= 0 cor= 0 eos= 2 rb= 2/ 2 cb=  6 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=   9784us
+eos/S2/K3/1hot/p3                  S=2 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  8 bon= 0 cor= 0 eos= 2 rb= 0/ 0 cb=  8 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=  11917us
+eos/S2/K3/sparse/p0                S=2 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  2 bon= 0 cor= 0 eos= 2 rb= 2/ 6 cb=  2 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=   4233us
+eos/S2/K3/sparse/p1                S=2 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  4 bon= 0 cor= 0 eos= 2 rb= 2/ 4 cb=  4 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=   6893us
+eos/S2/K3/sparse/p2                S=2 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  6 bon= 0 cor= 0 eos= 2 rb= 2/ 2 cb=  6 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=  12007us
+eos/S2/K3/sparse/p3                S=2 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  8 bon= 0 cor= 0 eos= 2 rb= 0/ 0 cb=  8 pkt= 393216 trim=147456 gate=  1/  612 inn= 4/  708 wall=  11430us
+eos/S8/K2/greedy/p0                S=8 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok=  8 bon= 0 cor= 0 eos= 8 rb= 8/16 cb=  8 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 2/  432 wall=   6515us
+eos/S8/K2/greedy/p1                S=8 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok= 16 bon= 0 cor= 0 eos= 8 rb= 8/ 8 cb= 16 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 2/  432 wall=   6323us
+eos/S8/K2/greedy/p2                S=8 K=2 greedy st= 1 ent=1/1/1 plan=3..3 tok= 24 bon= 0 cor= 0 eos= 8 rb= 0/ 0 cb= 24 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 2/  432 wall=   6319us
+eos/S8/K2/1hot/p0                  S=8 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok=  8 bon= 0 cor= 0 eos= 8 rb= 8/16 cb=  8 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 3/  492 wall=  16255us
+eos/S8/K2/1hot/p1                  S=8 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok= 16 bon= 0 cor= 0 eos= 8 rb= 8/ 8 cb= 16 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 3/  492 wall=  27104us
+eos/S8/K2/1hot/p2                  S=8 K=2 1hot   st= 1 ent=1/1/1 plan=3..3 tok= 24 bon= 0 cor= 0 eos= 8 rb= 0/ 0 cb= 24 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 3/  492 wall=  36381us
+eos/S8/K2/sparse/p0                S=8 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok=  8 bon= 0 cor= 0 eos= 8 rb= 8/16 cb=  8 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 3/  492 wall=  15095us
+eos/S8/K2/sparse/p1                S=8 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok= 16 bon= 0 cor= 0 eos= 8 rb= 8/ 8 cb= 16 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 3/  492 wall=  25057us
+eos/S8/K2/sparse/p2                S=8 K=2 sparse st= 1 ent=1/1/1 plan=3..3 tok= 24 bon= 0 cor= 0 eos= 8 rb= 0/ 0 cb= 24 pkt=1572864 trim=393216 gate=  1/ 1764 inn= 3/  492 wall=  34357us
+eos/S8/K3/greedy/p0                S=8 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok=  8 bon= 0 cor= 0 eos= 8 rb= 8/24 cb=  8 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 3/  648 wall=   8296us
+eos/S8/K3/greedy/p1                S=8 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok= 16 bon= 0 cor= 0 eos= 8 rb= 8/16 cb= 16 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 3/  648 wall=   8295us
+eos/S8/K3/greedy/p2                S=8 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok= 24 bon= 0 cor= 0 eos= 8 rb= 8/ 8 cb= 24 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 3/  648 wall=   8259us
+eos/S8/K3/greedy/p3                S=8 K=3 greedy st= 1 ent=1/1/1 plan=4..4 tok= 32 bon= 0 cor= 0 eos= 8 rb= 0/ 0 cb= 32 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 3/  648 wall=   8266us
+eos/S8/K3/1hot/p0                  S=8 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok=  8 bon= 0 cor= 0 eos= 8 rb= 8/24 cb=  8 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  16912us
+eos/S8/K3/1hot/p1                  S=8 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok= 16 bon= 0 cor= 0 eos= 8 rb= 8/16 cb= 16 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  27266us
+eos/S8/K3/1hot/p2                  S=8 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok= 24 bon= 0 cor= 0 eos= 8 rb= 8/ 8 cb= 24 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  39032us
+eos/S8/K3/1hot/p3                  S=8 K=3 1hot   st= 1 ent=1/1/1 plan=4..4 tok= 32 bon= 0 cor= 0 eos= 8 rb= 0/ 0 cb= 32 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  46353us
+eos/S8/K3/sparse/p0                S=8 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok=  8 bon= 0 cor= 0 eos= 8 rb= 8/24 cb=  8 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  15549us
+eos/S8/K3/sparse/p1                S=8 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok= 16 bon= 0 cor= 0 eos= 8 rb= 8/16 cb= 16 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  25453us
+eos/S8/K3/sparse/p2                S=8 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok= 24 bon= 0 cor= 0 eos= 8 rb= 8/ 8 cb= 24 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  35167us
+eos/S8/K3/sparse/p3                S=8 K=3 sparse st= 1 ent=1/1/1 plan=4..4 tok= 32 bon= 0 cor= 0 eos= 8 rb= 0/ 0 cb= 32 pkt=1572864 trim=589824 gate=  1/ 1764 inn= 4/  708 wall=  43166us
+
+== legacy D225 section: checks=6542 failures=0 (expected 6542/0) ==
+merge controls: y21/y20/v8 live parity + dead poison + clamp cells=25536 OK
+selector replay controls: y20/v8 vs y21 live stream/state identical OK
+failure controls: cb-bad and sink-close committed state == serial prefix OK
+WL ordinary      S=1 m=0 steps=6 tok=5 cb=5 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=2440 gate=144 inner=0 jrnl=105600 rr=0 compB=0 first_us=208.5/127.9/291.4 ev_us=146.4 wall_us=1541.9 tok_us=308.39 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/7756800/316800/0/0/1220/3660/60 noeff=1/0
+WL ordinary      S=1 m=1 steps=6 tok=5 cb=5 rb=0/0 ring=0 comp=0 v1row=0 draws=5 pkt=0 plan=2440 gate=144 inner=0 jrnl=105600 rr=0 compB=0 first_us=1277.8/647.6/1922.6 ev_us=779.7 wall_us=9575.5 tok_us=1915.10 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/7756800/316800/0/0/1220/3660/60 noeff=1/0
+WL ordinary      S=1 m=2 steps=6 tok=5 cb=5 rb=0/0 ring=0 comp=0 v1row=0 draws=5 pkt=0 plan=2440 gate=144 inner=0 jrnl=105600 rr=0 compB=0 first_us=5205.2/2178.5/7893.4 ev_us=3036.5 wall_us=34818.3 tok_us=6963.65 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/7756800/316800/0/0/1220/3660/60 noeff=1/0
+WL ordinary      S=2 m=0 steps=6 tok=11 cb=11 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=4072 gate=144 inner=0 jrnl=232320 rr=0 compB=0 first_us=273.2/123.3/439.0 ev_us=245.1 wall_us=2829.8 tok_us=257.25 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/17064960/696960/0/0/2036/6108/132 noeff=1/0
+WL ordinary      S=2 m=1 steps=6 tok=11 cb=11 rb=0/0 ring=0 comp=0 v1row=0 draws=11 pkt=0 plan=4072 gate=144 inner=0 jrnl=232320 rr=0 compB=0 first_us=1782.0/654.8/3103.8 ev_us=2099.3 wall_us=20449.3 tok_us=1859.02 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/17064960/696960/0/0/2036/6108/132 noeff=1/0
+WL ordinary      S=2 m=2 steps=6 tok=11 cb=11 rb=0/0 ring=0 comp=0 v1row=0 draws=11 pkt=0 plan=4072 gate=144 inner=0 jrnl=232320 rr=0 compB=0 first_us=5680.0/2332.0/9330.5 ev_us=7504.7 wall_us=74078.9 tok_us=6734.45 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/17064960/696960/0/0/2036/6108/132 noeff=1/0
+WL ordinary      S=3 m=0 steps=6 tok=17 cb=17 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=5704 gate=144 inner=0 jrnl=359040 rr=0 compB=0 first_us=360.0/136.5/618.9 ev_us=425.8 wall_us=4260.0 tok_us=250.59 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/26373120/1077120/0/0/2852/8556/204 noeff=1/0
+WL ordinary      S=3 m=1 steps=6 tok=17 cb=17 rb=0/0 ring=0 comp=0 v1row=0 draws=17 pkt=0 plan=5704 gate=144 inner=0 jrnl=359040 rr=0 compB=0 first_us=2168.6/673.8/3942.1 ev_us=2721.3 wall_us=31683.5 tok_us=1863.73 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/26373120/1077120/0/0/2852/8556/204 noeff=1/0
+WL ordinary      S=3 m=2 steps=6 tok=17 cb=17 rb=0/0 ring=0 comp=0 v1row=0 draws=17 pkt=0 plan=5704 gate=144 inner=0 jrnl=359040 rr=0 compB=0 first_us=6601.5/2691.6/14691.4 ev_us=11446.3 wall_us=114342.7 tok_us=6726.04 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/26373120/1077120/0/0/2852/8556/204 noeff=1/0
+WL ordinary      S=4 m=0 steps=6 tok=23 cb=23 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=7336 gate=144 inner=0 jrnl=485760 rr=0 compB=0 first_us=455.0/144.2/797.1 ev_us=604.5 wall_us=5737.3 tok_us=249.45 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/35681280/1457280/0/0/3668/11004/276 noeff=1/0
+WL ordinary      S=4 m=1 steps=6 tok=23 cb=23 rb=0/0 ring=0 comp=0 v1row=0 draws=23 pkt=0 plan=7336 gate=144 inner=0 jrnl=485760 rr=0 compB=0 first_us=2449.5/674.8/4570.7 ev_us=3295.2 wall_us=42661.9 tok_us=1854.86 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/35681280/1457280/0/0/3668/11004/276 noeff=1/0
+WL ordinary      S=4 m=2 steps=6 tok=23 cb=23 rb=0/0 ring=0 comp=0 v1row=0 draws=23 pkt=0 plan=7336 gate=144 inner=0 jrnl=485760 rr=0 compB=0 first_us=6241.6/2741.1/10962.7 ev_us=15019.3 wall_us=156689.9 tok_us=6812.61 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/35681280/1457280/0/0/3668/11004/276 noeff=1/0
+WL ordinary      S=8 m=0 steps=6 tok=47 cb=47 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=13864 gate=144 inner=0 jrnl=992640 rr=0 compB=0 first_us=741.8/165.4/1367.9 ev_us=1341.9 wall_us=10907.8 tok_us=232.08 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/72913920/2977920/0/0/6932/20796/564 noeff=1/0
+WL ordinary      S=8 m=1 steps=6 tok=47 cb=47 rb=0/0 ring=0 comp=0 v1row=0 draws=47 pkt=0 plan=13864 gate=144 inner=0 jrnl=992640 rr=0 compB=0 first_us=3053.2/692.4/8188.9 ev_us=8407.1 wall_us=87518.4 tok_us=1862.09 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/72913920/2977920/0/0/6932/20796/564 noeff=1/0
+WL ordinary      S=8 m=2 steps=6 tok=47 cb=47 rb=0/0 ring=0 comp=0 v1row=0 draws=47 pkt=0 plan=13864 gate=144 inner=0 jrnl=992640 rr=0 compB=0 first_us=5842.2/2366.5/8436.3 ev_us=29218.5 wall_us=319069.1 tok_us=6788.70 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/72913920/2977920/0/0/6932/20796/564 noeff=1/0
+WL spec-defaults S=1 m=0 steps=7 tok=30 cb=30 rb=2/16 ring=16 comp=2 v1row=0 draws=0 pkt=983040 plan=5456 gate=2148 inner=8640 jrnl=971520 rr=337920 compB=49152 first_us=1488.8/131.3/2456.8 ev_us=2081.6 wall_us=12281.8 tok_us=409.39 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=983040/3932160/983040/71362560/2914560/1013760/221184/2728/8184/360 noeff=1/0
+WL spec-defaults S=1 m=1 steps=7 tok=30 cb=30 rb=2/16 ring=16 comp=2 v1row=29 draws=30 pkt=983040 plan=5456 gate=2148 inner=8940 jrnl=971520 rr=337920 compB=49152 first_us=7035.7/709.4/14143.2 ev_us=10211.5 wall_us=48516.2 tok_us=1617.21 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=983040/3932160/983040/71362560/2914560/1013760/221184/2728/8184/360 noeff=1/0
+WL spec-defaults S=1 m=2 steps=7 tok=30 cb=30 rb=2/16 ring=16 comp=2 v1row=29 draws=30 pkt=983040 plan=5456 gate=2148 inner=8940 jrnl=971520 rr=337920 compB=49152 first_us=7257.6/1281.2/12669.5 ev_us=10570.7 wall_us=49927.2 tok_us=1664.24 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=983040/3932160/983040/71362560/2914560/1013760/221184/2728/8184/360 noeff=1/0
+WL spec-defaults S=2 m=0 steps=7 tok=27 cb=27 rb=4/8 ring=8 comp=4 v1row=0 draws=0 pkt=2162688 plan=6256 gate=3504 inner=2592 jrnl=739200 rr=168960 compB=98304 first_us=847.9/138.6/1475.4 ev_us=947.2 wall_us=9472.5 tok_us=350.83 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=2162688/8650752/540672/54297600/2217600/506880/442368/3128/9384/324 noeff=1/0
+WL spec-defaults S=2 m=1 steps=7 tok=27 cb=27 rb=4/8 ring=8 comp=4 v1row=25 draws=27 pkt=2162688 plan=6256 gate=3504 inner=2952 jrnl=739200 rr=168960 compB=98304 first_us=3644.6/713.3/7914.5 ev_us=5882.2 wall_us=45669.7 tok_us=1691.47 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=2162688/8650752/540672/54297600/2217600/506880/442368/3128/9384/324 noeff=1/0
+WL spec-defaults S=2 m=2 steps=7 tok=27 cb=27 rb=4/8 ring=8 comp=4 v1row=25 draws=27 pkt=2162688 plan=6256 gate=3504 inner=2952 jrnl=739200 rr=168960 compB=98304 first_us=4051.6/1029.0/11082.7 ev_us=5562.3 wall_us=52930.9 tok_us=1960.40 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=2162688/8650752/540672/54297600/2217600/506880/442368/3128/9384/324 noeff=1/0
+WL spec-defaults S=3 m=0 steps=7 tok=42 cb=42 rb=6/12 ring=12 comp=6 v1row=0 draws=0 pkt=3342336 plan=8976 gate=4656 inner=2592 jrnl=1140480 rr=253440 compB=147456 first_us=1147.5/143.3/1996.8 ev_us=1191.4 wall_us=14225.7 tok_us=338.71 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=3342336/13369344/835584/83773440/3421440/760320/663552/4488/13464/504 noeff=1/0
+WL spec-defaults S=3 m=1 steps=7 tok=42 cb=42 rb=6/12 ring=12 comp=6 v1row=39 draws=42 pkt=3342336 plan=8976 gate=4656 inner=2952 jrnl=1140480 rr=253440 compB=147456 first_us=4067.1/698.7/7609.1 ev_us=7978.2 wall_us=68691.8 tok_us=1635.52 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=3342336/13369344/835584/83773440/3421440/760320/663552/4488/13464/504 noeff=1/0
+WL spec-defaults S=3 m=2 steps=7 tok=42 cb=42 rb=6/12 ring=12 comp=6 v1row=39 draws=42 pkt=3342336 plan=8976 gate=4656 inner=2952 jrnl=1140480 rr=253440 compB=147456 first_us=4370.6/1204.9/9372.9 ev_us=7223.3 wall_us=79181.8 tok_us=1885.28 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=3342336/13369344/835584/83773440/3421440/760320/663552/4488/13464/504 noeff=1/0
+WL spec-defaults S=4 m=0 steps=6 tok=23 cb=23 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=7336 gate=144 inner=0 jrnl=485760 rr=0 compB=0 first_us=440.0/142.8/764.5 ev_us=540.8 wall_us=5591.7 tok_us=243.12 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/35681280/1457280/0/0/3668/11004/276 noeff=1/4
+WL spec-defaults S=4 m=1 steps=6 tok=23 cb=23 rb=0/0 ring=0 comp=0 v1row=0 draws=23 pkt=0 plan=7336 gate=144 inner=0 jrnl=485760 rr=0 compB=0 first_us=2486.7/672.6/5538.5 ev_us=3895.5 wall_us=42624.3 tok_us=1853.23 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/35681280/1457280/0/0/3668/11004/276 noeff=1/4
+WL spec-defaults S=4 m=2 steps=6 tok=23 cb=23 rb=0/0 ring=0 comp=0 v1row=0 draws=23 pkt=0 plan=7336 gate=144 inner=0 jrnl=485760 rr=0 compB=0 first_us=6267.7/2303.4/13629.9 ev_us=14870.1 wall_us=153588.9 tok_us=6677.78 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/35681280/1457280/0/0/3668/11004/276 noeff=1/4
+WL spec-defaults S=8 m=0 steps=6 tok=47 cb=47 rb=0/0 ring=0 comp=0 v1row=0 draws=0 pkt=0 plan=13864 gate=144 inner=0 jrnl=992640 rr=0 compB=0 first_us=722.0/147.5/1370.2 ev_us=918.2 wall_us=10760.6 tok_us=228.95 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/72913920/2977920/0/0/6932/20796/564 noeff=1/4
+WL spec-defaults S=8 m=1 steps=6 tok=47 cb=47 rb=0/0 ring=0 comp=0 v1row=0 draws=47 pkt=0 plan=13864 gate=144 inner=0 jrnl=992640 rr=0 compB=0 first_us=3128.3/701.5/8205.8 ev_us=8476.1 wall_us=86535.9 tok_us=1841.19 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/72913920/2977920/0/0/6932/20796/564 noeff=1/4
+WL spec-defaults S=8 m=2 steps=6 tok=47 cb=47 rb=0/0 ring=0 comp=0 v1row=0 draws=47 pkt=0 plan=13864 gate=144 inner=0 jrnl=992640 rr=0 compB=0 first_us=6330.2/2535.2/12175.7 ev_us=27727.9 wall_us=311376.8 tok_us=6625.04 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=0/0/0/72913920/2977920/0/0/6932/20796/564 noeff=1/4
+WL k3-active8    S=1 m=0 steps=7 tok=30 cb=30 rb=2/16 ring=16 comp=2 v1row=0 draws=0 pkt=983040 plan=5456 gate=2148 inner=8640 jrnl=971520 rr=337920 compB=49152 first_us=1482.8/130.9/2405.7 ev_us=1476.3 wall_us=12225.7 tok_us=407.52 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=983040/3932160/983040/71362560/2914560/1013760/221184/2728/8184/360 noeff=1/0
+WL k3-active8    S=1 m=1 steps=7 tok=30 cb=30 rb=2/16 ring=16 comp=2 v1row=29 draws=30 pkt=983040 plan=5456 gate=2148 inner=8940 jrnl=971520 rr=337920 compB=49152 first_us=6903.4/705.9/13512.2 ev_us=10467.6 wall_us=47698.5 tok_us=1589.95 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=983040/3932160/983040/71362560/2914560/1013760/221184/2728/8184/360 noeff=1/0
+WL k3-active8    S=1 m=2 steps=7 tok=30 cb=30 rb=2/16 ring=16 comp=2 v1row=29 draws=30 pkt=983040 plan=5456 gate=2148 inner=8940 jrnl=971520 rr=337920 compB=49152 first_us=7393.5/1312.6/12602.5 ev_us=9793.1 wall_us=50501.7 tok_us=1683.39 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=983040/3932160/983040/71362560/2914560/1013760/221184/2728/8184/360 noeff=1/0
+WL k3-active8    S=2 m=0 steps=7 tok=34 cb=34 rb=4/12 ring=12 comp=4 v1row=0 draws=0 pkt=2162688 plan=6960 gate=3504 inner=3888 jrnl=971520 rr=253440 compB=98304 first_us=1065.8/148.6/1905.4 ev_us=1200.0 wall_us=12119.1 tok_us=356.44 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=2162688/8650752/811008/71362560/2914560/760320/442368/3480/10440/408 noeff=1/0
+WL k3-active8    S=2 m=1 steps=7 tok=34 cb=34 rb=4/12 ring=12 comp=4 v1row=32 draws=34 pkt=2162688 plan=6960 gate=3504 inner=4248 jrnl=971520 rr=253440 compB=98304 first_us=4186.6/704.9/8073.8 ev_us=8219.7 wall_us=55635.4 tok_us=1636.34 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=2162688/8650752/811008/71362560/2914560/760320/442368/3480/10440/408 noeff=1/0
+WL k3-active8    S=2 m=2 steps=7 tok=34 cb=34 rb=4/12 ring=12 comp=4 v1row=32 draws=34 pkt=2162688 plan=6960 gate=3504 inner=4248 jrnl=971520 rr=253440 compB=98304 first_us=4431.0/1130.9/8834.1 ev_us=7576.6 wall_us=61542.8 tok_us=1810.08 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=2162688/8650752/811008/71362560/2914560/760320/442368/3480/10440/408 noeff=1/0
+WL k3-active8    S=3 m=0 steps=7 tok=53 cb=53 rb=6/18 ring=18 comp=6 v1row=0 draws=0 pkt=3342336 plan=10064 gate=4656 inner=3888 jrnl=1499520 rr=380160 compB=147456 first_us=1438.9/140.4/2604.0 ev_us=1638.8 wall_us=18323.7 tok_us=345.73 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=3342336/13369344/1253376/110146560/4498560/1140480/663552/5032/15096/636 noeff=1/0
+WL k3-active8    S=3 m=1 steps=7 tok=53 cb=53 rb=6/18 ring=18 comp=6 v1row=50 draws=53 pkt=3342336 plan=10064 gate=4656 inner=4248 jrnl=1499520 rr=380160 compB=147456 first_us=4559.7/716.3/11176.9 ev_us=10829.8 wall_us=84895.4 tok_us=1601.80 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=3342336/13369344/1253376/110146560/4498560/1140480/663552/5032/15096/636 noeff=1/0
+WL k3-active8    S=3 m=2 steps=7 tok=53 cb=53 rb=6/18 ring=18 comp=6 v1row=50 draws=53 pkt=3342336 plan=10064 gate=4656 inner=4248 jrnl=1499520 rr=380160 compB=147456 first_us=5209.7/1588.8/12612.9 ev_us=10192.0 wall_us=98694.9 tok_us=1862.17 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=3342336/13369344/1253376/110146560/4498560/1140480/663552/5032/15096/636 noeff=1/0
+WL k3-active8    S=4 m=0 steps=7 tok=72 cb=72 rb=8/24 ring=24 comp=8 v1row=0 draws=0 pkt=4521984 plan=13168 gate=5808 inner=3888 jrnl=2027520 rr=506880 compB=196608 first_us=1951.2/153.7/3477.8 ev_us=2200.6 wall_us=25428.4 tok_us=353.17 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=4521984/18087936/1695744/148930560/6082560/1520640/884736/6584/19752/864 noeff=1/0
+WL k3-active8    S=4 m=1 steps=7 tok=72 cb=72 rb=8/24 ring=24 comp=8 v1row=68 draws=72 pkt=4521984 plan=13168 gate=5808 inner=4248 jrnl=2027520 rr=506880 compB=196608 first_us=4874.5/725.5/8647.5 ev_us=13901.1 wall_us=114443.6 tok_us=1589.49 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=4521984/18087936/1695744/148930560/6082560/1520640/884736/6584/19752/864 noeff=1/0
+WL k3-active8    S=4 m=2 steps=7 tok=72 cb=72 rb=8/24 ring=24 comp=8 v1row=68 draws=72 pkt=4521984 plan=13168 gate=5808 inner=4248 jrnl=2027520 rr=506880 compB=196608 first_us=5419.5/1696.9/9469.8 ev_us=13393.8 wall_us=127921.2 tok_us=1776.68 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=4521984/18087936/1695744/148930560/6082560/1520640/884736/6584/19752/864 noeff=1/0
+WL k3-active8    S=8 m=0 steps=7 tok=148 cb=148 rb=16/48 ring=48 comp=16 v1row=0 draws=0 pkt=9240576 plan=25584 gate=10416 inner=3888 jrnl=4139520 rr=1013760 compB=393216 first_us=3338.0/204.8/6367.0 ev_us=3881.8 wall_us=50144.1 tok_us=338.81 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=9240576/36962304/3465216/304066560/12418560/3041280/1769472/12792/38376/1776 noeff=1/0
+WL k3-active8    S=8 m=1 steps=7 tok=148 cb=148 rb=16/48 ring=48 comp=16 v1row=140 draws=148 pkt=9240576 plan=25584 gate=10416 inner=4248 jrnl=4139520 rr=1013760 compB=393216 first_us=5909.5/747.1/9633.8 ev_us=25954.1 wall_us=234405.2 tok_us=1583.82 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=9240576/36962304/3465216/304066560/12418560/3041280/1769472/12792/38376/1776 noeff=1/0
+WL k3-active8    S=8 m=2 steps=7 tok=148 cb=148 rb=16/48 ring=48 comp=16 v1row=140 draws=148 pkt=9240576 plan=25584 gate=10416 inner=4248 jrnl=4139520 rr=1013760 compB=393216 first_us=6359.5/2535.9/12145.6 ev_us=23158.3 wall_us=259171.3 tok_us=1751.16 copies[proj/pkt/merge/tgt/jrnl/ring/comp/plan/parse/hist]=9240576/36962304/3465216/304066560/12418560/3041280/1769472/12792/38376/1776 noeff=1/0
+DRAW_PARITY mode1/2 serial-consecutive vs physical: tokens=1827 mismatches=712 mode2_unfiltered_words_unknown=609
+DRAW_PARITY_WITNESS seq=1 idx=0 mode=filtered replay step=2 seed=3dfc6e8d4de7f3b8 draws=1 tok=124881 vs serial step=2 seed=d89958ab331c68c6 w1=7c5c5f83d277c74d tok=124881 (matches=1)
+DRAW_PARITY_STATUS OBSTRUCTION-FAIL
+
+== stage thread-time over 351 positive steps (avg per rank per step; wall=
+   whole-step wall; overlaps across 3 ranks are not additive) ==
+  propose      total3=   1260.4us per_step_rank=   1.20us
+  plan         total3=   1118.0us per_step_rank=   1.06us
+  plan_wire    total3=   1136.0us per_step_rank=   1.08us
+  resolve      total3=  32540.8us per_step_rank=  30.90us
+  gate         total3=  70328.0us per_step_rank=  66.79us
+  proj_mock    total3=  18227.5us per_step_rank=  17.31us
+  packet       total3= 248281.1us per_step_rank= 235.78us
+  merge        total3= 109738.6us per_step_rank= 104.22us
+  select       total3=  68811.3us per_step_rank=  65.35us
+  inner_agree  total3=2030423.4us per_step_rank=1928.23us
+  target_logits total3=  78725.3us per_step_rank=  74.76us
+  verify       total3=8389289.1us per_step_rank=7967.04us
+  rollback     total3=   5894.9us per_step_rank=   5.60us
+  commit_cb    total3=   6512.4us per_step_rank=   6.18us
+  sum_stages   total3=11062286.9us per_step_rank=10505.50us
+  wall         total=4172053.6us per_step=11886.19us (main wall incl. 3-thread sync)
+bytes: full_packet=249495552 trim_hyp=79994880 plan_wire=624072 gate_desc=219348 inner=198000 journal=94279680 ring_rb=20908800 comp=13639680
+semantic: tokens=3474 bonus=714 corr=390 eos=231 rb_rows=990 callbacks=3474
+unknown/unmeasured: device target GEMM+attn+MoE+head kernels, target logit readback/exchange, RDMA wire latency, block/BF16 layout, comp_state float arithmetic, NVMe/Engram IO, HIP launch/sync, tokenizer+client receipt, cancel/resume races, sampled law variance, long ctx>window prefix
+digest=b52f823964b815c2 checks=20758 failures=0

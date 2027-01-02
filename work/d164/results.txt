@@ -1,0 +1,82 @@
+planner invariants: checks=2222 failures=0
+V adverse ok
+c17 adverse ok
+d164 adverse ok
+c17d164 adverse ok
+adverse failures=0
+PASS parity V/d164 endpoint_aligned       exact persistent state, progress, captures, seeds, outputs and continuation | split=1 fallback_small=0
+PASS parity V/d164 endpoint_unaligned     exact persistent state, progress, captures, seeds, outputs and continuation | split=1 fallback_small=0
+PASS parity V/d164 endpoint_emit_gap      exact persistent state, progress, captures, seeds, outputs and continuation | split=3 fallback_small=0
+PASS parity V/d164 nonaligned_chunks      exact persistent state, progress, captures, seeds, outputs and continuation | split=31 fallback_small=0
+PASS parity V/d164 ragged_small           exact persistent state, progress, captures, seeds, outputs and continuation | split=3 fallback_small=0
+PASS parity V/d164 small_fallback         exact persistent state, progress, captures, seeds, outputs and continuation | split=1 fallback_small=1
+PASS parity V/d164 image_fallback         exact persistent state, progress, captures, seeds, outputs and continuation | split=0 fallback_small=0
+PASS parity V/d164 spec_plan              exact persistent state, progress, captures, seeds, outputs and continuation | split=0 fallback_small=0
+PASS parity V/d164 malformed_dead         both rejected identically | split=1 fallback_small=0
+  malformed rejection: layer=20 ffn=0 op=0 row=100 msg=normalize
+PASS parity V/d164 malformed_live         both rejected identically | split=1 fallback_small=0
+  malformed rejection: layer=20 ffn=0 op=0 row=2000 msg=normalize
+PASS parity V/d164 poison_dead_l20        exact persistent state, progress, captures, seeds, outputs and continuation | split=3 fallback_small=0
+PASS parity V/d164 max_endpoints          exact persistent state, progress, captures, seeds, outputs and continuation | split=25 fallback_small=0
+NEG detected drop layer20 global KV for source-only rows | endpoint_emit_gap | one arm failed
+NEG detected drop layer20 index keys for source-only rows | endpoint_emit_gap | one arm failed
+NEG detected drop layer20 ring update on source-only spans | endpoint_emit_gap | one arm failed
+NEG detected use begin(21,E) instead of begin(21,E)-127 | endpoint_emit_gap | hidden_trace 3525715768299617850 != 12993066536921162779
+NEG detected drop layer20 FFN on live rows      | endpoint_unaligned | state_digest 12305494711906913620 != 123335869860818273
+NEG detected prewrite ring before live attention | endpoint_emit_gap | one arm failed
+NEG detected drop layer20 index query on live rows | endpoint_aligned | one arm failed
+negative controls: 7/7 detected
+PASS parity V/d164 full_409600 exact persistent state, progress, captures, seeds, outputs and continuation | split_steps=100
+PASS parity c17/c17d164 full_409600 exact persistent state, progress, captures, seeds, outputs and continuation | split_steps=100
+
+=== 409600 logical counters (100 x 4096 chunks, endpoint 409600) ===
+counter                                          V_orig_default                V_no_cone           V_dist_default               C17_strong           D164_candidate
+layers0_19_full_rows                                    8192000                  8192000                  8192000                  8192000                  8192000
+layer20_source_rows                                      409600                   409600                   409600                   409600                   409600
+layer20_full_query_rows                                  409600                   409600                   409600                   409600                     2559
+layer20_full_attn_rows                                   409600                   409600                   409600                   409600                     2559
+layer20_wo_rows                                          409600                   409600                   409600                   409600                     2559
+layer20_ffn_rows                                         409600                   409600                   409600                   409600                     2559
+layer20_residual_rows                                    409600                   409600                   409600                   409600                     2559
+layer20_index_query_rows                                 409600                   409600                   409600                   409600                     2559
+layer20_candidate_block_rows                             409600                   409600                   409600                   409600                     2559
+layer20_q_projection_rows                                409600                   409600                   409600                   409600                     2559
+layer20_source_normalize_rows                            409600                   409600                   409600                   409600                   409600
+layer20_source_wkv_rows                                  409600                   409600                   409600                   409600                   409600
+layer20_source_pack_window_rows                          409600                   409600                   409600                   409600                   409600
+layer20_source_comp_kv_rows                              409600                   409600                   409600                   409600                   409600
+layer20_source_comp_key_rows                             409600                   409600                   409600                   409600                   409600
+layer20_source_pages_rows                                409600                   409600                   409600                   409600                   409600
+layer20_source_ikey_rows                                 409600                   409600                   409600                   409600                   409600
+layer20_ring_update_rows                                  12800                    12800                    12800                    12800                    12928
+layer20_table_fill_rows                                  409600                   409600                   409600                        0                        0
+layer20_dist_calls                                            0                        0                       93                       93                        1
+layer20_dist_rounds                                           0                        0                      465                       97                        3
+layer20_dist_wire_posted_bytes                                0                        0               3902226432                815218688                 26214396
+layer20_dist_wire_received_bytes                              0                        0               7804452864               1630437376                 52428792
+layer20_dist_validate_wire_rows                               0                        0                   380928                   380928                     2559
+layer20_dist_dead_validate_rows                               0                        0                        0                   376832                        0
+layer20_dist_dead_validate_d2h_bytes                          0                        0                        0               3087007744                        0
+layers21_39_kv_only_rows                                   2413                        0                     2413                     2413                     2413
+layers21_39_full_rows                                     24320                  7782400                    24320                    24320                    24320
+layers21_39_index_query_rows                               5120                  1638400                     5120                     5120                     5120
+
+-- deltas vs strongest qualifying mode (C17_strong) --
+layer20_full_query_rows                409600 -> 2559 (-407041)
+layer20_full_attn_rows                 409600 -> 2559 (-407041)
+layer20_wo_rows                        409600 -> 2559 (-407041)
+layer20_ffn_rows                       409600 -> 2559 (-407041)
+layer20_residual_rows                  409600 -> 2559 (-407041)
+layer20_index_query_rows               409600 -> 2559 (-407041)
+layer20_candidate_block_rows           409600 -> 2559 (-407041)
+layer20_q_projection_rows              409600 -> 2559 (-407041)
+layer20_ring_update_rows               12800 -> 12928 (+128)
+layer20_dist_calls                     93 -> 1 (-92)
+layer20_dist_rounds                    97 -> 3 (-94)
+layer20_dist_wire_posted_bytes         815218688 -> 26214396 (-789004292)
+layer20_dist_wire_received_bytes       1630437376 -> 52428792 (-1578008584)
+layer20_dist_validate_wire_rows        380928 -> 2559 (-378369)
+layer20_dist_dead_validate_rows        376832 -> 0 (-376832)
+layer20_dist_dead_validate_d2h_bytes   3087007744 -> 0 (-3087007744)
+
+SUMMARY planner_failures=0 parity_checks=26 parity_failures=0 neg=7/7

@@ -1,0 +1,50 @@
+== control 1 · all-success: eight simultaneous 409,600-token prompts ==
+reference: status=drained pure=100 decode=8191 mixed=0 refusals=7 prefills=100
+  outcomes=[(1, 'budget', 8192), (2, 'deadline', 0), (3, 'deadline', 0), (4, 'deadline', 0), (5, 'deadline', 0), (6, 'deadline', 0), (7, 'deadline', 0), (8, 'deadline', 0)]
+  emitted=[(1, 8192)]
+  first_token_engine_step=[(1, 100)]
+  rows_consumed_by_refused_sequences=0
+mb8: status=drained pure=800 decode=8191 mixed=0 refusals=0 prefills=800
+  outcomes=[(1, 'budget', 8192), (2, 'budget', 8192), (3, 'budget', 8192), (4, 'budget', 8192), (5, 'budget', 8192), (6, 'budget', 8192), (7, 'budget', 8192), (8, 'budget', 8192)]
+  emitted=[(1, 8192), (2, 8192), (3, 8192), (4, 8192), (5, 8192), (6, 8192), (7, 8192), (8, 8192)]
+  first_token_engine_step=[(1, 793), (2, 794), (3, 795), (4, 796), (5, 797), (6, 798), (7, 799), (8, 800)]
+  rows_consumed_by_refused_sequences=0
+  every sequence received the shipped 100 x 4096 grant sequence
+== control 2 · all-loss: one non-cold admission ==
+reference: status=drained pure=1 decode=3 mixed=0 refusals=8 prefills=1
+  outcomes=[(1, 'deadline', 0), (2, 'deadline', 0), (3, 'deadline', 0), (4, 'deadline', 0), (5, 'deadline', 0), (6, 'deadline', 0), (7, 'deadline', 0), (8, 'deadline', 0), (9, 'budget', 4)]
+  emitted=[(9, 4)]
+  first_token_engine_step=[(9, 1)]
+  rows_consumed_by_refused_sequences=0
+mb8: status=drained pure=1 decode=3 mixed=0 refusals=8 prefills=1
+  outcomes=[(1, 'deadline', 0), (2, 'deadline', 0), (3, 'deadline', 0), (4, 'deadline', 0), (5, 'deadline', 0), (6, 'deadline', 0), (7, 'deadline', 0), (8, 'deadline', 0), (9, 'budget', 4)]
+  emitted=[(9, 4)]
+  first_token_engine_step=[(9, 1)]
+  rows_consumed_by_refused_sequences=0
+  the reserve never engaged and the shipped outcome is unchanged
+== control 4 · exposure: a late non-cold arrival abandons the reserve ==
+mb8: status=drained pure=401 decode=8189 mixed=2 refusals=7 prefills=403
+  outcomes=[(1, 'budget', 8192), (2, 'deadline', 0), (3, 'deadline', 0), (4, 'deadline', 0), (5, 'deadline', 0), (6, 'deadline', 0), (7, 'deadline', 0), (8, 'deadline', 0), (9, 'budget', 4)]
+  emitted=[(1, 8192), (9, 4)]
+  first_token_engine_step=[(1, 401), (9, 403)]
+  rows_consumed_by_refused_sequences=1232896
+reference: status=drained pure=100 decode=8189 mixed=2 refusals=7 prefills=102
+  outcomes=[(1, 'budget', 8192), (2, 'deadline', 0), (3, 'deadline', 0), (4, 'deadline', 0), (5, 'deadline', 0), (6, 'deadline', 0), (7, 'deadline', 0), (8, 'deadline', 0), (9, 'budget', 4)]
+  emitted=[(1, 8192), (9, 4)]
+  first_token_engine_step=[(1, 100), (9, 402)]
+  rows_consumed_by_refused_sequences=0
+  the outcome equals the reference, but the seven refused sequences already consumed 1232896 rows the reference never spent
+== control 3 · censored: observation stops after 900 steps ==
+mb8: status=censored pure=800 decode=100 mixed=0 refusals=0 prefills=800
+  outcomes=[]
+  emitted=[(1, 101), (2, 101), (3, 101), (4, 101), (5, 101), (6, 101), (7, 101), (8, 101)]
+  first_token_engine_step=[(1, 793), (2, 794), (3, 795), (4, 796), (5, 797), (6, 798), (7, 799), (8, 800)]
+  rows_consumed_by_refused_sequences=0
+  no deadline refusal, no completion claimed, 800 grants already spent
+== disproof · a single joint finish step changes the emitting head ==
+  reference final chunk: head_rows=1 head_chunk=(0, 1) entry=gemv
+  joint finish (M=8):    head_rows=8 head_chunk=(0, 8) entry=gemm
+  ring: 8 x 4096 = 32768 > 8192, so the reference tail cannot be joint
+  caps whose tail fits a joint finish: 3054 of 7681, max tail 1024, fewest grants (51, 8172, 1000)
+  every fitting cap changes the pure chunk size, so none is head-neutral
+OK

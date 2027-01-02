@@ -1,0 +1,92 @@
+== hashes ==
+d7be937bdac329df4acaaf67b7aaa9ca1f0685889a3ba162c7c19301b0480081  dense_orig.hip
+e1e8fa99869dd7ee6f7768e0fc84b2cb64aff9b0fdef1ce9a92c44f5bfe12760  reference_orig.hip
+f88ab9e5cb15c0d97269de738a2640c557cbafe277cb18ce52a671cb69e43503  w2_dense2.hip
+3bb185e0a78dfb37abf65fa87002304ce6095ca44cee23df63c6ce4a0c56a2dc  check.cpp
+0ae7bfa4951d35cfdb80e90a1573dea34992e4133bc8e41486ba8bbaff055179  mutants.py
+== counts ==
+# N=1536 G=224 K=7168 U=1; 40 CU x 2 SIMD32
+
+dense4: blocks=12 warps/launch=96 wave-groups=2688 wave-j=86016
+  waveform LDG: nibble b16 86016 (2 sect each, 172032 sect, 5505024 B)
+                scale  b32 2688 (4 sect each, 10752 sect, 344064 B)
+  act uniform wave-LDG 86016, asc uniform 2688; x checks 86016
+  FMAs wave=344064 scalar=11010048; decode row-j=344064
+  post-group add/mul row-ops=64512; finish warps=48
+  LDS stage-write B=49152 finish-read B=49152 (8 reads/out)
+  barrier/block=12; total vector LDG if uniform act/asc not hoisted=177408
+  if act/asc hoist scalar: vector LDG=88704, scalar LDG=88704
+
+dense2: blocks=24 warps/launch=192 wave-groups=5376 wave-j=172032
+  waveform LDG: nibble b8 172032 (1 sect each, 172032 sect, 5505024 B)
+                scale  b16 5376 (2 sect each, 10752 sect, 344064 B)
+  act uniform wave-LDG 172032, asc uniform 5376; x checks 172032
+  FMAs wave=344064 scalar=11010048; decode row-j=344064
+  post-group add/mul row-ops=64512; finish warps=48
+  LDS stage-write B=49152 finish-read B=49152 (8 reads/out)
+  barrier/block=24; total vector LDG if uniform act/asc not hoisted=354816
+  if act/asc hoist scalar: vector LDG=177408, scalar LDG=177408
+
+sparse_fullmask: blocks=24 warps/launch=192 wave-groups=5376 wave-j=172032
+  waveform LDG: nibble b8 172032 (1 sect each, 172032 sect, 5505024 B)
+                scale  b16 5376 (2 sect each, 10752 sect, 344064 B)
+  act uniform wave-LDG 172032, asc uniform 5376; x checks 172032
+  FMAs wave=344064 scalar=11010048; decode row-j=344064
+  post-group add/mul row-ops=64512; finish warps=48
+  LDS stage-write B=49152 finish-read B=49152 (8 reads/out)
+  barrier/block=24; total vector LDG if uniform act/asc not hoisted=354816
+  if act/asc hoist scalar: vector LDG=177408, scalar LDG=177408
+
+# 32B-sector totals (weight body):
+  nibble sectors=172032, scale sectors=10752, total=182784
+
+# occupancy, wave32 512 VGPR/SIMD (64KiB), granule8, block=8 waves=4/SIMD, max 32 waves/CU:
+  vgpr   1.. 32: alloc=  8 waves/SIMD=16 blocks/CU=4 warps/CU=32 (100%)
+  vgpr  33.. 40: alloc= 40 waves/SIMD=12 blocks/CU=3 warps/CU=24 ( 75%)
+  vgpr  41.. 48: alloc= 48 waves/SIMD=10 blocks/CU=2 warps/CU=16 ( 50%)
+  vgpr  49.. 56: alloc= 56 waves/SIMD= 9 blocks/CU=2 warps/CU=16 ( 50%)
+  vgpr  57.. 64: alloc= 64 waves/SIMD= 8 blocks/CU=2 warps/CU=16 ( 50%)
+  vgpr  65.. 96: alloc= 72 waves/SIMD= 5 blocks/CU=1 warps/CU= 8 ( 25%)
+  vgpr  97..128: alloc=104 waves/SIMD= 4 blocks/CU=1 warps/CU= 8 ( 25%)
+
+# gfx1151 40 CU / 80 SIMD, 1 wave-instr/cycle/SIMD issue floors (no stalls):
+  dense4      v=108 blk/CU=1: nibble-load issue 1075 cyc, scale-load 34 cyc, FMA 4301 cyc
+  dense2<=40  v= 40 blk/CU=3: nibble-load issue 2150 cyc, scale-load 67 cyc, FMA 4301 cyc
+  dense2<=64  v= 64 blk/CU=2: nibble-load issue 2150 cyc, scale-load 67 cyc, FMA 4301 cyc
+  sparse36    v= 36 blk/CU=3: nibble-load issue 2150 cyc, scale-load 67 cyc, FMA 4301 cyc
+== g++ O3 full ==
+g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+sign_case ok (-0 witness)
+rounding witnesses ok
+controls ok
+edges ok
+PASS cases=15 rows=44029 mode-final=3
+== clang++ O3 full ==
+clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+sign_case ok (-0 witness)
+rounding witnesses ok
+controls ok
+edges ok
+PASS cases=15 rows=44029 mode-final=3
+== clang++ ASan+UBSan quick ==
+sign_case ok (-0 witness)
+rounding witnesses ok
+controls ok
+edges ok
+PASS cases=7 rows=1021 mode-final=3
+== mutants (quick suite, each must FAIL) ==
+mutant row_swap             FAIL: FAIL sign bits
+mutant finish_col_swap      FAIL: FAIL sign bits
+mutant p_tree_flat          FAIL: FAIL p-tree witness value
+mutant finish_tree_swap     FAIL: FAIL finish-tree witness value
+mutant mul_order            FAIL: FAIL mul-order witness overflow
+mutant drop_tail_j          FAIL: FAIL nonzero tail x
+mutant drop_inf_x           FAIL: FAIL nonfinite x
+mutant drop_asc_mantissa    FAIL: FAIL bad asc
+mutant drop_asc_zero        FAIL: FAIL bad asc
+mutant drop_scale_hi        FAIL: FAIL scale 255
+mutant drop_scale_lo        FAIL: FAIL scale 255
+mutant drop_pad_sib         FAIL: FAIL pad sibling scale exact
+mutant drop_result_check    FAIL: FAIL mul-order witness overflow
+mutant grid_div128          FAIL: FAIL slot status
+PASS all

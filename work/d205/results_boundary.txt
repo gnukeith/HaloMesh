@@ -1,0 +1,1 @@
+PASS d205_boundary cases=6 tie_lane=0x3a80 post_mask=0x1 rival_mask=0x3

@@ -1,0 +1,166 @@
+d179 production-shape scheduler/routing cost comparison
+scope: L1 math + L2 deterministic host model; NOT throughput or hardware timing
+source geometry: layers=40 ranks=3 hidden=5120 inter=2304 inter/rank=768 experts=384 topk=6 shared=1 MTP_experts=128 MTP_topk=3
+caps: kSpecBatchRows=576 kSpecMaxRows=513 kSpecMaxDrafts=512 kMaxDraftBlock=8 kDspine2Block=8 kDspine2Rows=8 kDspine2HybridMaxRows=16 kDedupChunkRows=64 grouped_min=65 spec_max_active=3 spec_multi_k=2 dspine2_k=8 suffix_limit=128
+grouped geometry check: expert_rows(65..576)=16 ksteps_first=40 ksteps_down=6 ksteps_shared_first=80 ksteps_shared_down=12 kgroup_per_full_expert=344
+
+=== FEASIBILITY (requested R x S; source-derived caps) ===
+S R  suffix_def_rows suffix_full_rows learned_def_rows learned_full_rows branch_ok total_rows_full fit576 source_gap
+1 32  32 32 9 9 0 32 yes learned-max9;branch-unsupported;
+1 63  63 63 9 9 0 63 yes learned-max9;branch-unsupported;
+2 32  32 32 3 7 0 64 yes learned-max9;branch-unsupported;
+2 63  63 63 3 7 0 126 yes learned-max9;branch-unsupported;
+4 32  17 32 1 7 0 128 yes default-suffix-cap;learned-max9;branch-unsupported;
+4 63  17 63 1 7 0 252 yes default-suffix-cap;learned-max9;branch-unsupported;
+8 32  17 32 1 7 0 256 yes default-suffix-cap;learned-max9;branch-unsupported;
+8 63  17 63 1 7 0 504 yes default-suffix-cap;learned-max9;branch-unsupported;
+first_unattainable_branch_requested: S=1 R=32 (any multi-node tree; plan is linear and V forward passes pa.tree=nullptr; attention tree mask only m<=16)
+first_unattainable_learned_chain_requested: S=1 R=32 (DSpine2 max 8 drafts = 9 rows; hybrid cap 16 rows)
+first_unattainable_suffix_chain_default: S=4 R=32 (active=4 > spec_max_active=3 -> suffix cap 16 drafts = 17 rows)
+first_unattainable_total_rows_beyond_grid: S=8 R=73 (584 > kSpecBatchRows=576; requested S=8 R=63 total 504 fits)
+
+=== ROW / DEPENDENCY ACCOUNTING (per slot rows; branch depth is hypothetical) ===
+S R planned_rows roots dependent_rows chain_max_depth branch_min_depth branch_internal_min learned_max_rows suffix_full_rows suffix_default_rows all_miss_commits all_miss_rollback
+1 32 32 1 31 31 5 16 9 32 32 1 31
+1 63 63 1 62 62 5 31 9 63 63 1 62
+2 32 64 2 62 31 5 16 3 32 32 2 62
+2 63 126 2 124 62 5 31 3 63 63 2 124
+4 32 128 4 124 31 5 16 1 32 17 4 124
+4 63 252 4 248 62 5 31 1 63 17 4 248
+8 32 256 8 248 31 5 16 1 32 17 8 248
+8 63 504 8 496 62 5 31 1 63 17 8 496
+
+=== PRODUCTION-SHAPE ROUTING/DISPATCH TABLE (full config suffix plans; per layer per rank unless L40R3 noted) ===
+S R m dispatch pat active maxload routed_tiles routed_chains_q06 shared_tiles shared_chains_q06 pad_jobs shared_pad trav_stock trav_q06 kgroup_stock kgroup_q06 lds_stock lds_q06 launches_L40 memsets_L40 moe_collectives_L40 rank_min/max
+1 32 32 dedup spread 192 1 0 0 0 0 0 0 193 193 66392 66392 633 633 320 0 80 193/193
+1 32 32 dedup seeded 150 4 0 0 0 0 0 0 151 151 51944 51944 647 647 320 0 80 151/151
+1 32 32 dedup hot6 6 32 0 0 0 0 0 0 7 7 2408 2408 375 375 320 0 80 7/7
+1 32 32 dedup cluster 24 8 0 0 0 0 0 0 25 25 8600 8600 321 321 320 0 80 25/25
+1 63 63 dedup spread 378 1 0 0 0 0 0 0 379 379 130376 130376 1243 1243 320 0 80 379/379
+1 63 63 dedup seeded 234 6 0 0 0 0 0 0 235 235 80840 80840 1223 1223 320 0 80 235/235
+1 63 63 dedup hot6 6 63 0 0 0 0 0 0 7 7 2408 2408 739 739 320 0 80 7/7
+1 63 63 dedup cluster 48 8 0 0 0 0 0 0 49 49 16856 16856 697 697 320 0 80 49/49
+2 32 64 dedup spread 384 1 0 0 0 0 0 0 385 385 132440 132440 1261 1261 320 0 80 385/385
+2 32 64 dedup seeded 236 7 0 0 0 0 0 0 237 237 81528 81528 1229 1229 320 0 80 237/237
+2 32 64 dedup hot6 6 64 0 0 0 0 0 0 7 7 2408 2408 739 739 320 0 80 7/7
+2 32 64 dedup cluster 48 8 0 0 0 0 0 0 49 49 16856 16856 733 733 320 0 80 49/49
+2 63 126 grouped spread 384 2 384 384 2 1 5388 2 386 385 132784 132440 545101 545193 360 40 80 386/386
+2 63 126 grouped seeded 321 8 321 321 2 1 4380 2 323 322 111112 110768 456901 456993 360 40 80 323/323
+2 63 126 grouped hot6 6 126 48 24 2 1 12 2 50 25 17200 8600 74701 76329 360 40 80 50/50
+2 63 126 grouped cluster 96 8 96 96 2 1 780 2 98 97 33712 33368 141901 141993 360 40 80 98/98
+4 32 128 grouped spread 384 2 384 384 2 1 5376 0 386 385 132784 132440 545101 545193 360 40 80 386/386
+4 32 128 grouped seeded 323 8 323 323 2 1 4400 0 325 324 111800 111456 459701 459793 360 40 80 325/325
+4 32 128 grouped hot6 6 128 48 24 2 1 0 0 50 25 17200 8600 74701 76329 360 40 80 50/50
+4 32 128 grouped cluster 96 8 96 96 2 1 768 0 98 97 33712 33368 141901 141993 360 40 80 98/98
+4 63 252 grouped spread 384 4 384 384 4 2 4632 4 388 386 133472 132784 552597 552781 360 40 80 388/388
+4 63 252 grouped seeded 379 11 379 379 4 2 4552 4 383 381 131752 131064 545597 545781 360 40 80 383/383
+4 63 252 grouped hot6 6 252 96 48 4 2 24 4 100 50 34400 17200 149397 152653 360 40 80 100/100
+4 63 252 grouped cluster 192 8 192 192 4 2 1560 4 196 194 67424 66736 283797 283981 360 40 80 196/196
+8 32 256 grouped spread 384 4 384 384 4 2 4608 0 388 386 133472 132784 552597 552781 360 40 80 388/388
+8 32 256 grouped seeded 379 11 379 379 4 2 4528 0 383 381 131752 131064 545597 545781 360 40 80 383/383
+8 32 256 grouped hot6 6 256 96 48 4 2 0 0 100 50 34400 17200 149397 152653 360 40 80 100/100
+8 32 256 grouped cluster 192 8 192 192 4 2 1536 0 196 194 67424 66736 283797 283981 360 40 80 196/196
+8 63 504 grouped spread 384 8 384 384 8 4 3120 8 392 388 134848 133472 567589 567957 360 40 80 392/392
+8 63 504 grouped seeded 384 18 385 384 8 4 3136 8 393 388 135192 133472 568989 569421 360 40 80 393/393
+8 63 504 grouped hot6 6 504 192 96 8 4 48 8 200 100 68800 34400 298789 305301 360 40 80 200/200
+8 63 504 grouped cluster 378 8 378 378 8 4 3024 8 386 382 132784 131408 559189 559557 360 40 80 386/386
+
+=== DISPATCH BOUNDARY (slice.original >= grouped_min=65) ===
+pattern m dispatch active trav_stock trav_q06 lds_stock lds_q06 pad_jobs
+spread 63 dedup 378 379 379 1243 1243 0
+spread 64 dedup 384 385 385 1261 1261 0
+spread 65 grouped 384 386 385 545101 545193 5754
+spread 126 grouped 384 386 385 545101 545193 5388
+seeded 63 dedup 234 235 235 1223 1223 0
+seeded 64 dedup 236 237 237 1229 1229 0
+seeded 65 grouped 237 239 238 339301 339393 3402
+seeded 126 grouped 321 323 322 456901 456993 4380
+hot6 63 dedup 6 7 7 739 739 0
+hot6 64 dedup 6 7 7 739 739 0
+hot6 65 grouped 6 32 19 49501 50361 90
+hot6 126 grouped 6 50 25 74701 76329 12
+cluster 63 dedup 48 49 49 697 697 0
+cluster 64 dedup 48 49 49 733 733 0
+cluster 65 grouped 54 56 55 83101 83193 474
+cluster 126 grouped 96 98 97 141901 141993 780
+
+=== COLD DRAFT (no prior target save; all slots request desired R=63) ===
+cfg S planned_rows_total DSpine2_wave_slots DSpine2_rows(8*slots) stage_row_passes(3x) spine_row_passes(2x) tail_hoist_rows(7*slots) draft_A_spread draft_trav_spread_perrank draft_A_hot3 draft_trav_hot3_perrank tail_steps pass1_sync pass1_allgather agree_rounds VPP_cold_rows VPP_draft_wave
+default 1 9 1 8 24 16 7 24 75 3 12 7 1 1 9 1 0
+default 2 6 2 16 48 32 14 48 147 3 12 1 1 1 3 2 0
+default 4 4 0 0 0 0 0 0 0 0 0 0 0 0 0 4 0
+default 8 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8 0
+full 1 9 1 8 24 16 7 24 75 3 12 7 1 1 9 1 0
+full 2 14 2 16 48 32 14 48 147 3 12 5 1 1 7 2 0
+full 4 28 4 32 96 64 28 96 291 3 12 5 1 1 7 4 0
+full 8 56 8 64 192 128 56 128 387 3 12 5 1 1 7 8 0
+cold_draft_threshold_S: cfg=default S=1 prod_rows=9 VPP_rows=1 all_accept_prod_commits=9 VPP_commits=1 prod_wins_iff_dT/T_vpp<8.000000 3x_iff_Tprod/Tvpp<3.000000 all_miss_A=0 prod_wins_iff_dT/T_vpp<0
+cold_draft_threshold_S: cfg=default S=2 prod_rows=6 VPP_rows=2 all_accept_prod_commits=6 VPP_commits=2 prod_wins_iff_dT/T_vpp<2.000000 3x_iff_Tprod/Tvpp<1.000000 all_miss_A=0 prod_wins_iff_dT/T_vpp<0
+cold_draft_threshold_S: cfg=default S=4 prod_rows=4 VPP_rows=4 all_accept_prod_commits=4 VPP_commits=4 prod_wins_iff_dT/T_vpp<0.000000 3x_iff_Tprod/Tvpp<0.333333 all_miss_A=0 prod_wins_iff_dT/T_vpp<0
+cold_draft_threshold_S: cfg=default S=8 prod_rows=8 VPP_rows=8 all_accept_prod_commits=8 VPP_commits=8 prod_wins_iff_dT/T_vpp<0.000000 3x_iff_Tprod/Tvpp<0.333333 all_miss_A=0 prod_wins_iff_dT/T_vpp<0
+
+=== ALL-MISS DEBT SEQUENCE (12 steps, full config suffix, pattern=spread) ===
+R S arm planned commits rollback corrected_slots decode_steps grouped_steps trav_stock_L40R3 trav_q06_L40R3 lds_stock_L40R3 lds_q06_L40R3 pad_jobs_L40R3 launches_L40 moe_collectives_L40 step_width_totals
+32 1 prod 384 12 372 12 12 0 277920 277920 911520 911520 0 3840 960 32,32,32,32,32,32,32,32,32,32,32,32
+32 1 vpp 54 12 42 12 12 0 40320 40320 75960 75960 0 3840 960 32,2,2,2,2,2,2,2,2,2,2,2
+32 2 prod 214 24 190 10 12 0 155520 155520 453960 453960 0 3840 960 64,64,64,2,2,2,4,2,2,2,4,2
+32 2 vpp 108 24 84 24 12 0 79200 79200 151320 151320 0 3840 960 64,4,4,4,4,4,4,4,4,4,4,4
+32 4 prod 428 48 380 20 9 3 171720 171360 196236360 196269480 1935360 3960 960 128,128,128,4,4,4,8,4,4,4,8,4
+32 4 vpp 216 48 168 48 11 1 111000 110880 65412120 65423160 645120 3880 960 128,8,8,8,8,8,8,8,8,8,8,8
+32 8 prod 856 96 760 40 9 3 204120 203400 198934920 199001160 1658880 3960 960 256,256,256,8,8,8,16,8,8,8,16,8
+32 8 vpp 432 96 336 96 11 1 174600 174360 66311640 66333720 552960 3880 960 256,16,16,16,16,16,16,16,16,16,16,16
+63 1 prod 756 12 744 12 12 0 545760 545760 1789920 1789920 0 3840 960 63,63,63,63,63,63,63,63,63,63,63,63
+63 1 vpp 85 12 73 12 12 0 62640 62640 149160 149160 0 3840 960 63,2,2,2,2,2,2,2,2,2,2,2
+63 2 prod 400 24 376 10 9 3 155880 155520 196236360 196269480 1939680 3960 960 126,126,126,2,2,2,4,2,2,2,4,2
+63 2 vpp 170 24 146 24 11 1 79320 79200 65412120 65423160 646560 3880 960 126,4,4,4,4,4,4,4,4,4,4,4
+63 4 prod 800 48 752 20 9 3 172440 171720 198934920 199001160 1667520 3960 960 252,252,252,4,4,4,8,4,4,4,8,4
+63 4 vpp 340 48 292 48 11 1 111240 111000 66311640 66333720 555840 3880 960 252,8,8,8,8,8,8,8,8,8,8,8
+63 8 prod 1600 96 1504 40 9 3 205560 204120 204332040 204464520 1123200 3960 960 504,504,504,8,8,8,16,8,8,8,16,8
+63 8 vpp 680 96 584 96 11 1 175080 174600 68110680 68154840 374400 3880 960 504,16,16,16,16,16,16,16,16,16,16,16
+allmiss_debt_checks: S1_prod_widths=63x12; S8_prod_widths=63,63,63,1,1,1,2,1,1,1,2,1; VPP_S1_widths=63,2,2,2,2,2,2,2,2,2,2,2; VPP_S8_widths=504,16,16,16,16,16,16,16,16,16,16,16; S8_R63_allmiss_row_crossover_step=166 prod_rows=3136 vpp_rows=3144
+
+=== MIXED DETERMINISTIC SURVIVAL TRACE (S=8, 12 steps, full config suffix) ===
+R pat arm planned commits rollback corrected full_accept decode_steps grouped_steps trav_stock_L40R3 trav_q06_L40R3 lds_stock_L40R3 pad_jobs_L40R3 step_rows
+32 spread prod 2795 1596 1199 53 36 0 12 558720 555840 795739680 6834960 256,256,256,225,225,225,226,225,225,225,226,225
+32 spread vpp 1514 1296 218 60 36 0 12 556200 554640 786294720 7757280 256,168,108,110,108,110,108,110,108,110,108,110
+32 hot6 prod 2795 1596 1199 53 36 0 12 137520 72000 206059680 95760 256,256,256,225,225,225,226,225,225,225,226,225
+32 hot6 vpp 1514 1296 218 60 36 0 12 73080 40560 109926720 27360 256,168,108,110,108,110,108,110,108,110,108,110
+63 spread prod 5492 3096 2396 53 36 0 12 563400 558720 813280320 4893120 504,504,504,442,442,442,443,442,442,442,443,442
+63 spread vpp 2858 2486 372 60 36 0 12 559440 556200 798438240 6789600 504,324,202,204,202,204,202,204,202,204,202,204
+63 hot6 prod 5492 3096 2396 53 36 0 12 261000 131040 389920320 54720 504,504,504,442,442,442,443,442,442,442,443,442
+63 hot6 vpp 2858 2486 372 60 36 0 12 138240 73080 208758240 50400 504,324,202,204,202,204,202,204,202,204,202,204
+
+=== ELAPSED-TIME THRESHOLDS / COUNTEREXAMPLES (symbolic units, no ms) ===
+counterexample_dispatch_width: pat=spread R32_S2(m64,dedup)_trav=385 R63_S2(m126,grouped_stock)_trav=386 actual_trav_ratio=1.002597 naive_width_ratio=1.968750 lds=1261->545101 lds_ratio=432.276764 width_equiv_iff_traversal_dominated_T63/T32_equals_1.968750 (actual counts ratio=1.002597)
+counterexample_dispatch_width: pat=hot6 R32_S2(m64,dedup)_trav=7 R63_S2(m126,grouped_stock)_trav=50 actual_trav_ratio=7.142857 naive_width_ratio=1.968750 lds=739->74701 lds_ratio=101.083897 width_equiv_iff_traversal_dominated_T63/T32_equals_1.968750 (actual counts ratio=7.142857)
+q06_threshold: pat=spread m=126 stock_trav=386 q06_trav=385 saved_trav=1 rout_saved=0 bar_stock=545101 bar_q06=545193 bar_delta=92 win_condition=(t_barrier/t_weight_traversal) < 0.010870; (t_barrier/t_kgroup) < 3.739130
+q06_weight_only_max_speedup: pat=spread = 1.002597 (stock/q06 traversals; below 3x regardless of barrier cost, with finite barriers lower)
+q06_threshold: pat=hot6 m=126 stock_trav=50 q06_trav=25 saved_trav=25 rout_saved=24 bar_stock=74701 bar_q06=76329 bar_delta=1628 win_condition=(t_barrier/t_weight_traversal) < 0.015356; (t_barrier/t_kgroup) < 5.282555
+q06_weight_only_max_speedup: pat=hot6 = 2.000000 (stock/q06 traversals; below 3x regardless of barrier cost, with finite barriers lower)
+q06_noop_decode: m=64 (S=2,R=32) stock_trav=7 q06_trav=7 bar_delta=0 (q06 chain is padded-only)
+concentration_threshold: m=126 spread_trav=386 hot6_trav=50 trav_saved_by_hot6=336 bar_stock_spread=545101 bar_stock_hot6=74701 bar_delta_hot6=-470400 pad_spread=5388 pad_hot6=12
+concentration_hot6_wins_for_all_positive_traversal_savings
+rank_concentration: source_TP_model rank_traversals=[386,386,386] min/max=1; naive_EP_contiguous_hot6_rank0_active=6 naive_rank1=0 naive_rank2=0 (not V)
+VPP_threshold: R=32 pat=spread S=8 mixed commits prod=1596 vpp=1296 commit_ratio=0.812030 trav_ratio=0.995490 lds_ratio=0.988131 VPP_wins_per_token_iff T_vpp/T_prod < 0.812030 3x_iff T_vpp/T_prod < 0.270677 (h_max=-0.729323)
+VPP_threshold: R=32 pat=hot6 S=8 mixed commits prod=1596 vpp=1296 commit_ratio=0.812030 trav_ratio=0.531414 lds_ratio=0.533470 VPP_wins_per_token_iff T_vpp/T_prod < 0.812030 3x_iff T_vpp/T_prod < 0.270677 (h_max=-0.729323)
+VPP_threshold: R=63 pat=spread S=8 mixed commits prod=3096 vpp=2486 commit_ratio=0.802972 trav_ratio=0.992971 lds_ratio=0.981750 VPP_wins_per_token_iff T_vpp/T_prod < 0.802972 3x_iff T_vpp/T_prod < 0.267657 (h_max=-0.732343)
+VPP_threshold: R=63 pat=hot6 S=8 mixed commits prod=3096 vpp=2486 commit_ratio=0.802972 trav_ratio=0.529655 lds_ratio=0.535387 VPP_wins_per_token_iff T_vpp/T_prod < 0.802972 3x_iff T_vpp/T_prod < 0.267657 (h_max=-0.732343)
+cold_draft_threshold: S=1 default learned prod_width=9 VPP_width=1 accepted_draft_limit=0 commits_prod=1 commits_vpp=1 prod_wins_per_token_iff (T_prod-T_vpp)/T_vpp < 0.000000 3x_iff T_prod/T_vpp < 0.333333
+cold_draft_threshold: S=1 default learned prod_width=9 VPP_width=1 accepted_draft_limit=8 commits_prod=9 commits_vpp=1 prod_wins_per_token_iff (T_prod-T_vpp)/T_vpp < 8.000000 3x_iff T_prod/T_vpp < 3.000000
+allmiss_thresholds: S=1 R63 production width stays 63 forever (draft_cap early return active<=1); VPP width becomes 2 after first step, so VPP row cost < production for every horizon H>=1. S=8 R63 production width cycles 1,1,1,2 after 3 full steps; VPP width is 2 after first step, so VPP wins until row totals cross: equality_horizon=165 row-work steps, production lower for H>=166 (equal row-unit elapsed assumption; counts from all-miss table).
+branch_chain_threshold: requested R32 chain rows=32 dependent_rows=31 chain_max_depth=31 branch_min_depth=5 branch_internal_min=16 suffix_learned_draft_waves=0 (suffix) vs learned_max_drafts=8 shortfall_nodes=23 branch_feasible=0; if a tree arm ever exists, branch_wins_per_token_iff T_branch/T_chain < commits_branch/commits_chain and 3x_iff < commits_branch/(3*commits_chain); width-only equality is refuted by source tree-mask m<=16/null pa.tree, dependency shape and routing/dispatch counters above
+branch_extra_round_threshold: any added branch round/barrier cost delta_rel requires commits_branch/commits_chain > 1+delta_rel for per-token parity; 3x requires commits_branch/commits_chain > 3*(1+delta_rel)
+
+=== NEGATIVE CONTROLS ===
+NC1 PASS: blind width model predicts equal at m=126 (126==126) while actual stock traversals spread=386 hot6=50
+NC2 PASS: same m=126, same width, padding spread=5388 hot6=12, traversals 386 vs 50
+NC3 PASS: naive contiguous EP shard active=[6,0,0] while V source TP rank traversals=[50,50,50] equal
+NC4 PASS: q06 no-op on m=64 decode; routed_saved=0 on spread m=126; hot6 saved=25 barrier_delta=1628 (cost tw=1000,tb=1 delta=-23372 wins; tw=1,tb=1000 delta=1627975 loses)
+NC5 PASS: all-miss commits one token per slot; S=1 prod width=63 all steps vs VPP post-miss width=2 (probe, no deadlock)
+NC6 PASS: default S=8 learned wave_slots=0/width=1; full-config wave_slots=8 width=7 (max 6 drafts); hybrid cap 16 < R32; VPP cold rows=8 no wave
+NC7 PASS: R32 suffix chain feasible at S=1, but branch is unattainable (attention tree m<=16; forward sets pa.tree=nullptr; plan rows linear)
+NC8 PASS: mixed R=32 commit_ratio=0.812030; T_vpp/T_prod=0.5 wins, T_vpp/T_prod=1.5 loses (threshold is commit ratio, not counts alone)
+
+TARGET COUNTS SUMMARY (per-layer-per-rank unless L40R3; no timing claim)
+CHECKS failures=0
+RESULT: PASS

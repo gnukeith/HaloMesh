@@ -1,0 +1,220 @@
+A2/D136 exact depth-conditioned survival denominators + count contract
+no upstream code executed; rules transcribed from pinned sources
+pinned constants: kMaxK=16 kMaxSlots=256 kMaxSlotGens=256 kSpecMaxDrafts=512 kSpecMaxRows=513 kSpecBatchRows=576
+  kMtpBlock=5 kDspine2Block=8 kDspine2HybridMaxRows=16 kMaxDraftBlock=8 kSuffixLimit=128 spec_max_active=3 spec_multi_k=2 min_cum_prob=0.30
+
+== A. actual count contract: prefixes, EOS, censoring, mixed eligibility, delivery ==
+  exhaustive prefix/stop contract cases: 578 (prefix=153, eos/censor=425), all against a110 formulas
+  budget-cut (realized - k) cases: 36
+  deferred growth: offer=3 eligible=3 grant=3 realized=5 -> k=5 rows=6, growth=2, suppressed=0
+  early-stop/share/cut: identical aggregate; chain rows suppressed=4 share_loss=4 ineligible=4
+  cancellation: offer=3 eligible=0 grant=0 realized=3 -> k=0 rows=0 commits=0 cut=3 (no anchor); unknown=1
+  mixed eligibility: streams=7 spec=6 plain=1 rows=53 commits=21 cut=4 suppressed=1 growth=4 cancels=1
+  delivery: ack=5 refused=1 suppressed=13 unattempted=2 (refusal latched across later slots)
+
+== B. regression cross-checks from predecessor pinned fixtures (ma2 transcription) ==
+  B1 K=512 rejected@500: proposed=512 reached=501 accepted=500 committed=501 rows=513 overflow=496/485/484
+  B2 S=8 K=71: rows=576 proposed=568 reached=370 accepted=368 committed=372 wasted=204
+
+== C. counterexamples, pooled-source tests, censoring and per-source strata ==
+  cause-blind: identical aggregate; early stop suppressed=32, quota share loss=32, plan cut ineligible=32
+  no-offer blindness: identical aggregate; suppressed rows invisible=64 (policy cap=0)
+  C2 steady min=900 bursty min=100 (floor 400); initial=0 ns final=100000000 ns max_stall=100000000 ns p99=100000000 ns
+  C2 mean=90.0 tok/s both runs; bursty worst_start=0 right=0
+  C2 exact [start,start+10s): boundary@0=5, right-limit@0=7, boundary@10s=7, right-limit@10s=400; min=5
+  C2 censoring: initial-silence min=0, final-silence min=0, short-censored=1, unknown-completion-censored=1
+  C3 pooled accepted/proposed=0.666667 accepted/reached=0.800000; profiles X=0.7500 1.0000 0.6667 Y=1.0000 0.5000 1.0000; depth-1 projections 1.7500 vs 2.0000
+  C4 greedy/sampled split is absent from every emitted count field
+  C5 unconditional mean=0.6450; survivor depth-1=0.8387 depth-4=0.9000; suppressed rows=293
+  C6 pooled-source counterexample: byte-identical aggregate; pooled depth-0 s=0.500 vs source s=1.0/0; remediation differs
+  per-source depth-conditioned survival (C6 run X):
+    source    d      planned  verified   accepted
+    suffix    0            2         2         0 
+    suffix    1            2         0         0 (no verified denominator)
+    suffix    2            2         0         0 (no verified denominator)
+    suffix    3            2         0         0 (no verified denominator)
+    dspine2   0            2         2         2 
+    dspine2   1            2         2         2 
+    dspine2   2            2         2         2 
+    dspine2   3            2         2         2 
+  per-source depth-conditioned survival (C6 run Y):
+    source    d      planned  verified   accepted
+    suffix    0            2         2         2 
+    suffix    1            2         2         2 
+    suffix    2            2         2         2 
+    suffix    3            2         2         2 
+    dspine2   0            2         2         0 
+    dspine2   1            2         0         0 (no verified denominator)
+    dspine2   2            2         0         0 (no verified denominator)
+    dspine2   3            2         0         0 (no verified denominator)
+  C7 per-source strata: dspine2/suffix/dspark/dfly/external checked against explicit arrays; pooled depth0=8/9 hides dspark=0/1
+  per-source depth-conditioned survival (C7 all sources):
+    source    d      planned  verified   accepted
+    suffix    0            3         3         3 
+    suffix    1            3         3         3 
+    suffix    2            3         3         3 
+    suffix    3            3         2         2 
+    suffix    4            2         1         1 
+    suffix    5            1         1         1 
+    suffix    6            1         1         1 
+    suffix    7            1         1         1 
+    suffix    8            1         1         1 
+    suffix    9            1         1         1 
+    suffix    10           1         1         1 
+    suffix    11           1         1         1 
+    suffix    12           1         1         1 
+    suffix    13           1         1         1 
+    suffix    14           1         1         1 
+    suffix    15           1         1         1 
+    suffix    >=16         2         2         2 overflow
+    external  0            1         1         1 
+    external  1            1         1         1 
+    external  2            1         1         0 
+    dspark    0            1         1         0 
+    dspark    1            1         0         0 (no verified denominator)
+    dspark    2            1         0         0 (no verified denominator)
+    dspark    3            1         0         0 (no verified denominator)
+    dspark    4            1         0         0 (no verified denominator)
+    dfly      0            2         2         2 
+    dfly      1            2         2         2 
+    dfly      2            1         1         1 
+    dfly      3            1         1         1 
+    dfly      4            1         1         1 
+    dfly      5            1         1         1 
+    dfly      6            1         1         1 
+    dfly      7            1         1         1 
+    dfly      8            1         1         1 
+    dfly      9            1         1         1 
+    dfly      10           1         1         1 
+    dfly      11           1         1         1 
+    dfly      12           1         1         1 
+    dfly      13           1         1         1 
+    dfly      14           1         1         1 
+    dfly      15           1         1         1 
+    dfly      >=16         4         2         1 overflow
+    dspine2   0            2         2         2 
+    dspine2   1            2         2         2 
+    dspine2   2            2         2         1 
+    dspine2   3            2         1         1 
+    dspine2   4            2         1         1 
+    dspine2   5            2         1         1 
+    dspine2   6            2         1         1 
+    dspine2   7            2         1         1 
+
+== D. 3x and 5x: commits, verification time, phase fraction and survival ==
+  speedup X = c/(b*r): c candidate commits/step, b baseline commits/step,
+  r = candidate step time / baseline step time. No phase fraction assumed.
+  X-fold requires c >= X*b*r; r_max(c)=c/(X*b); max commits = K+1;
+  total verification time T_v <= T_b*c/(X*b) - T_other (T_other outside verification).
+  phase-only: 1/(1-f+f/s+h) >= X  <=>  s >= f/(1/X - 1 + f - h), denominator > 0.
+
+  X    b      r      c_req     K    max_commits  s_min     r_max@c=K+1   
+  3    1.0    1.0    3.000     2    3            1.00000   1.000         
+  3    1.0    1.0    3.000     4    5            0.74127   1.667         
+  3    1.0    1.0    3.000     8    9            0.67657   3.000         
+  3    1.0    0.8    2.400     2    3            0.78452   1.000         
+  3    1.0    0.8    2.400     4    5            0.62218   1.667         
+  3    1.0    0.8    2.400     8    9            0.58677   3.000         
+  3    2.0    1.0    6.000     2    3            infeas    0.500         
+  3    2.0    1.0    6.000     4    5            infeas    0.833         
+  3    2.0    1.0    6.000     8    9            0.89434   1.500         
+  3    2.0    0.8    4.800     2    3            infeas    0.500         
+  3    2.0    0.8    4.800     4    5            0.97959   0.833         
+  3    2.0    0.8    4.800     8    9            0.83106   1.500         
+  3    3.0    1.0    9.000     2    3            infeas    0.333         
+  3    3.0    1.0    9.000     4    5            infeas    0.556         
+  3    3.0    1.0    9.000     8    9            1.00000   1.000         
+  3    3.0    0.8    7.200     2    3            infeas    0.333         
+  3    3.0    0.8    7.200     4    5            infeas    0.556         
+  3    3.0    0.8    7.200     8    9            0.94304   1.000         
+  3    5.0    1.0    15.000    2    3            infeas    0.200         
+  3    5.0    1.0    15.000    4    5            infeas    0.333         
+  3    5.0    1.0    15.000    8    9            infeas    0.600         
+  3    5.0    0.8    12.000    2    3            infeas    0.200         
+  3    5.0    0.8    12.000    4    5            infeas    0.333         
+  3    5.0    0.8    12.000    8    9            infeas    0.600         
+  3    9.0    1.0    27.000    2    3            infeas    0.111         
+  3    9.0    1.0    27.000    4    5            infeas    0.185         
+  3    9.0    1.0    27.000    8    9            infeas    0.333         
+  3    9.0    0.8    21.600    2    3            infeas    0.111         
+  3    9.0    0.8    21.600    4    5            infeas    0.185         
+  3    9.0    0.8    21.600    8    9            infeas    0.333         
+  3    17.0   1.0    51.000    2    3            infeas    0.059         
+  3    17.0   1.0    51.000    4    5            infeas    0.098         
+  3    17.0   1.0    51.000    8    9            infeas    0.176         
+  3    17.0   0.8    40.800    2    3            infeas    0.059         
+  3    17.0   0.8    40.800    4    5            infeas    0.098         
+  3    17.0   0.8    40.800    8    9            infeas    0.176         
+  5    1.0    1.0    5.000     2    3            infeas    0.600         
+  5    1.0    1.0    5.000     4    5            1.00000   1.000         
+  5    1.0    1.0    5.000     8    9            0.84300   1.800         
+  5    1.0    0.8    4.000     2    3            infeas    0.600         
+  5    1.0    0.8    4.000     4    5            0.88818   1.000         
+  5    1.0    0.8    4.000     8    9            0.77530   1.800         
+  5    2.0    1.0    10.000    2    3            infeas    0.300         
+  5    2.0    1.0    10.000    4    5            infeas    0.500         
+  5    2.0    1.0    10.000    8    9            infeas    0.900         
+  5    2.0    0.8    8.000     2    3            infeas    0.300         
+  5    2.0    0.8    8.000     4    5            infeas    0.500         
+  5    2.0    0.8    8.000     8    9            0.97025   0.900         
+  5    3.0    1.0    15.000    2    3            infeas    0.200         
+  5    3.0    1.0    15.000    4    5            infeas    0.333         
+  5    3.0    1.0    15.000    8    9            infeas    0.600         
+  5    3.0    0.8    12.000    2    3            infeas    0.200         
+  5    3.0    0.8    12.000    4    5            infeas    0.333         
+  5    3.0    0.8    12.000    8    9            infeas    0.600         
+  5    5.0    1.0    25.000    2    3            infeas    0.120         
+  5    5.0    1.0    25.000    4    5            infeas    0.200         
+  5    5.0    1.0    25.000    8    9            infeas    0.360         
+  5    5.0    0.8    20.000    2    3            infeas    0.120         
+  5    5.0    0.8    20.000    4    5            infeas    0.200         
+  5    5.0    0.8    20.000    8    9            infeas    0.360         
+  5    9.0    1.0    45.000    2    3            infeas    0.067         
+  5    9.0    1.0    45.000    4    5            infeas    0.111         
+  5    9.0    1.0    45.000    8    9            infeas    0.200         
+  5    9.0    0.8    36.000    2    3            infeas    0.067         
+  5    9.0    0.8    36.000    4    5            infeas    0.111         
+  5    9.0    0.8    36.000    8    9            infeas    0.200         
+  5    17.0   1.0    85.000    2    3            infeas    0.035         
+  5    17.0   1.0    85.000    4    5            infeas    0.059         
+  5    17.0   1.0    85.000    8    9            infeas    0.106         
+  5    17.0   0.8    68.000    2    3            infeas    0.035         
+  5    17.0   0.8    68.000    4    5            infeas    0.059         
+  5    17.0   0.8    68.000    8    9            infeas    0.106         
+
+  per-stratum baseline commitments b must be measured, not assumed 1:
+    stratum                    S          K_b cap      b range         
+    dspine2 learned            1          8            1..9            
+    dspark learned             1          5            1..6            
+    learned                    2..3       2            1..3            
+    learned                    >=4        0            1..1            
+    suffix                     1..3       min(n,128)   1..129          
+    suffix                     >=4        16           1..17           
+    backed off                 any        0 or 1 probe 1 or 2          
+  citations: draft_cap V/runtime_internal.hpp:657-673; defaults :1515-1530; spec_verify_plan V/spec.cpp:202-217
+  baseline b never assumed 1: at S=8 non-suffix source cap is 0, so b=1 only under that baseline configuration; measured b must be supplied.
+
+  required speedup for the per-session floor, from archived unqualified client rates (not a measured win here)
+    solo prose (short)       rate= 39.37 target=100.0  required X=2.540  3x suffices
+    solo repetitive edit     rate= 90.43 target=100.0  required X=1.106  3x suffices
+    S=2 slowest prose        rate= 22.16 target= 40.0  required X=1.805  3x suffices
+    S=2 slowest edit         rate= 16.33 target= 40.0  required X=2.449  3x suffices
+    S=4 slowest prose        rate= 13.89 target= 40.0  required X=2.880  3x suffices
+    S=4 slowest edit         rate= 10.11 target= 40.0  required X=3.956  3x is NOT enough
+    S=8 slowest prose        rate=  8.64 target= 40.0  required X=4.630  3x is NOT enough
+    S=8 slowest edit         rate=  6.53 target= 40.0  required X=6.126  5x is NOT enough
+  at S=8 non-suffix b=1 under baseline source defaults, the floor needs c >= 4.630 (prose) and 6.126 (edit) commits/step at r=1
+
+  per-stream floor (events.md): every eligible session needs >=40 committed tok/s and >=400 tokens in every complete rolling 10 s
+    step time 0.100 s -> 100 steps/window; floor needs c_i >= 4.00 (rate) and >= 4.00 (window)
+    eight sessions c={5,5,5,5,5,5,5,1}: mean=4.500 clears aggregate target, min=1 violates per-session floor
+    binding S=8 non-suffix stratum (b=1, r=1): X=3 needs c>=3 (K>=2); X=5 needs c>=5 (K>=4)
+
+== E. negative controls ==
+  proposed vs reached denominators: exact=2.5000 wrong=1.5000
+  projected commits depth-4 policy: exact=5.0000 bonus-counted=6.0000
+  K=128 suffix overflow: planned=112 verified=85 accepted=84 granted=112 realized=112
+  bonus/correction/accepted EOS: commits 4/2/3; bonus 1/0/0; unused 0/2/1; double-count mutant rejected
+
+== F. summary ==
+  checks run: 31177, failed: 0

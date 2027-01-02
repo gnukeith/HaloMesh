@@ -1,0 +1,55 @@
+y15 GREEDY DSpine2 tail gather - CPU differential
+kVocab=129280 kDspine2Slots=16 kDspine2Block=8 kDspine2Pass1TopK=1024 kRdmaMaxPayload=83886080
+
+== randomised differential sweep ==
+sweep cases=132
+
+== crafted exactness ==
+E1 signed zero: stock=00000000 gather=00000000 identity-control=80000000
+E2 sNaN: in=7f800001 stock=7fc00001 gather=7fc00001
+E3 inf/unowned: [inf -inf 3 4 0]
+E4-E7 token=7 mutant-control=9
+E8 empty slices: rounds=1 bytes=[12 0 0]
+E9 no active slot: total_bytes=0 rounds=0
+
+== negative controls (each must FAIL to match) ==
+N1 reverse order: correct=20 reversed=30
+N2 bad fill: stock[0]=ff800000 wrong[0]=00000000
+N3 pinned order: ((a+b)+c)=7fc00001 ((b+a)+c)=7fc00002
+
+== malformed input, transport status, partial packets ==
+F1 shape guards: all four rejected
+F2 overlapping shards: agreed=0
+F3 out-of-range shard: agreed=0
+F4 incapable rank: capable=0
+F5 capability drift: HM_ENGINE_E_PROTOCOL
+F6 broken peer-link map: HM_ENGINE_E_PROTOCOL
+F7 zero-row shard: agreed=0
+F9 partial packet: status=4 fatal=1
+F10 occupied slot: status=4
+F12 layout digest separates differing tables
+F13 capacity guard: oversized refused, normal accepted
+
+== patched call-site model (3 ranks, owner decides) ==
+call-site model: 24 steps, cross-rank state identical, owner token == stock token
+call-site divergence over 16 seeds: digest/protocol=1 wire/rdma=15 accepted=0
+
+== resource accounting vs stock (bs in 1/2/4/8/16, k_cand=1024) ==
+bs=1  k=1024 full   active=1  | stock one-round tx_max=8192     tx_total=24576     phases=1 | new tx_max=2888     tx_total=8040      phases=1 | ratio_max=2.836 ratio_total=3.056 | root-gather=5152      (1.560 of new)
+bs=1  k=1024 ragged active=1  | stock one-round tx_max=8192     tx_total=24576     phases=1 | new tx_max=2840     tx_total=8072      phases=1 | ratio_max=2.884 ratio_total=3.044 | root-gather=5448      (1.481 of new)
+bs=2  k=1024 full   active=2  | stock one-round tx_max=16384    tx_total=49152     phases=1 | new tx_max=5688     tx_total=16096     phases=1 | ratio_max=2.880 ratio_total=3.053 | root-gather=10848     (1.483 of new)
+bs=2  k=1024 ragged active=0  | stock one-round tx_max=16384    tx_total=49152     phases=1 | new tx_max=0        tx_total=0         phases=0 | ratio_max=n/a ratio_total=n/a | root-gather=0         (n/a of new)
+bs=4  k=1024 full   active=4  | stock one-round tx_max=32768    tx_total=98304     phases=1 | new tx_max=10872    tx_total=32176     phases=1 | ratio_max=3.013 ratio_total=3.055 | root-gather=21560     (1.492 of new)
+bs=4  k=1024 ragged active=1  | stock one-round tx_max=32768    tx_total=98304     phases=1 | new tx_max=2768     tx_total=8080      phases=1 | ratio_max=11.83 ratio_total=12.16 | root-gather=5448      (1.483 of new)
+bs=8  k=1024 full   active=8  | stock one-round tx_max=65536    tx_total=196608    phases=1 | new tx_max=21792    tx_total=64600     phases=1 | ratio_max=3.007 ratio_total=3.043 | root-gather=43304     (1.491 of new)
+bs=8  k=1024 ragged active=7  | stock one-round tx_max=65536    tx_total=196608    phases=1 | new tx_max=19128    tx_total=56488     phases=1 | ratio_max=3.426 ratio_total=3.480 | root-gather=37496     (1.506 of new)
+bs=16 k=1024 full   active=16 | stock two-round tx_max=87424    tx_total=262144    phases=2 | new tx_max=43728    tx_total=128696    phases=1 | ratio_max=1.999 ratio_total=2.036 | root-gather=86256     (1.492 of new)
+bs=16 k=1024 ragged active=8  | stock two-round tx_max=87424    tx_total=262144    phases=2 | new tx_max=21904    tx_total=64632     phases=1 | ratio_max=3.991 ratio_total=4.055 | root-gather=43080     (1.500 of new)
+
+== disproof of naive primitive reuse ==
+D1 local-only table: agreed=[12 12 8] guessed=[12 12 12] rank0_rc=14 fatal=1
+D2 inline cap: HM_RDMA_INLINE_MAX_BYTES=96 vs measured payload 64700 bytes (674.0x over)
+D3 allreduce payload is dense: pad=(bs*k_cand+31)&~31 regardless of ran_mask
+
+== summary ==
+checks passed=4102 failed=0

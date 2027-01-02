@@ -1,0 +1,77 @@
+shards: 43104 43104 43072 (offsets 0 43104 86208) max=43104
+
+== A1 dominant finite logits t=.6 L=20 + low tails (draft q + verify p) ==
+spec q_d / verify p_d      tok=    13 t=0.600000024 L=20 inv=1.66666663 v_old=33.3333325 v_f32=33.3333321 max=33.3333321 sum=1 | q_old=1.00000047684(FAIL) q_new=1(ok) kern=1 | p_new/q_new err=0
+  rank local_max/sum: [33.3333321/1] [-166.666656/43104] [-166.666656/43072] w=[1 5.97e-83 5.96e-83]
+
+== A2 t=.01 L=.1 + low tails ==
+spec q_d / verify p_d      tok=  4131 t=0.00999999978 L=0.100000001 inv=100 v_old=10.0000001 v_f32=10 max=10 sum=1 | q_old=1.00000014901(FAIL) q_new=1(ok) kern=1 | p_new/q_new err=0
+  rank local_max/sum: [10/1] [-10000/43104] [-10000/43072]
+
+== A3 negative dominant t=.6 L=-20 (sign) ==
+negative max               tok=    13 t=0.600000024 L=-20 inv=1.66666663 v_old=-33.3333325 v_f32=-33.3333321 max=-33.3333321 sum=1 | q_old=0.999999523163(ok) q_new=1(ok) kern=1 | p_new/q_new err=0
+
+== A4 multi-rank: dominant rank1, two low-tail ranks, tie max rank0+2 ==
+rank1 dominant             tok= 43881 t=0.600000024 L=20 inv=1.66666663 v_old=33.3333325 v_f32=33.3333321 max=33.3333321 sum=1 | q_old=1.00000047684(FAIL) q_new=1(ok) kern=1 | p_new/q_new err=0
+  w=[1.38391e-87 1 2.14938e-51] max=33.3333321 sum=1
+tie rank0                  tok=    13 t=0.600000024 L=20 inv=1.66666663 v_old=33.3333325 v_f32=33.3333321 max=33.3333321 sum=2 | q_old=0.500000238419(ok) q_new=0.5(ok) kern=0.5 | p_new/q_new err=0
+tie rank2                  tok=126208 t=0.600000024 L=20 inv=1.66666663 v_old=33.3333325 v_f32=33.3333321 max=33.3333321 sum=2 | q_old=0.500000238419(ok) q_new=0.5(ok) kern=0.5 | p_new/q_new err=0
+  tie sum=2 w=[1 2.14938e-51 1]
+
+== A5 ordinary logits t=1.2/0.8 with real peaks (both old/new valid, diff size) ==
+  tok     13 q_old=0.185144976305625 q_new=0.185144981823376 rel=2.98e-08
+  tok  43881 q_old=0.331780078201331 q_new=0.331780198173529 rel=3.62e-07
+  tok 126208 q_old=0.23773089171779 q_new=0.23773097579234 rel=3.54e-07
+  tok  87442 q_old=3.14439789527677e-07 q_new=3.14439774265203e-07 rel=4.85e-08
+  tok      7 q_old=2.13420411608506e-08 q_new=2.13420438444555e-08 rel=1.26e-07
+  max_rel_old_vs_new=3.62e-07 sum_v=3.0140436515050144
+
+== A6 invalid: NaN/+inf/-inf/tiny/temperature edges ==
+finite max                 tok=    13 t=0.600000024 L=20 inv=1.66666663 v_old=33.3333325 v_f32=33.3333321 max=33.3333321 sum=1 | q_old=1.00000047684(FAIL) q_new=1(ok) kern=1 | p_new/q_new err=0
+  -inf token new=0 (isfinite guard->0)
+  +inf logit: combine ok=0 local_max0=nan (nan => exchange E_HIP)
+  NaN logit: combine ok=0 local_max0=nan
+temp 1e-9 clamp inv=1e5    tok=    13 t=9.99999972e-10 L=1.40129846e-45 inv=100000 v_old=1.40129846e-40 v_f32=1.40129846e-40 max=1.40129846e-40 sum=2 | q_old=0.5(ok) q_new=0.5(ok) kern=0.5 | p_new/q_new err=0
+temp 1e-9 clamp inv=1e5    tok=    14 t=9.99999972e-10 L=0 inv=100000 v_old=0 v_f32=0 max=1.40129846e-40 sum=2 | q_old=0.5(ok) q_new=0.5(ok) kern=0.5 | p_new/q_new err=0
+  temp=inf inv=0 combine=1 max=0 sum=2 q_new(13)=0.5 q_new(14)=0.5
+  raw 1e35 t=1e-5: v_f32=inf local_max_rank=nan combine=0
+
+== B scan: old q>1 vs new range on max/sampled-reachable tokens (RN-off actual build) ==
+  configs=11340 elig=13362 old_q>1=3206 old_fixed_by_new=3206 new_bad=0 new_zero=0 old_qzero=11325 max_new=1 min_new=6.12415e-53
+  bound: min global log-exponent for reachable sampled = -48.1 - 103.97 = -152.1 > -745 (double subnormal)
+
+== C FMA sum-loop variant (hypothetical -ffp-contract=fast): range hole ==
+  FMA hole t=0.0500000007 L=-19.6000004 P=-392.000008 m=-392 sum_fma=0.999992371 q_new=1.00000762945 old=1.00000000003
+  FMA hole t=0.0500000007 L=-19.2000008 P=-384.000015 m=-384 sum_fma=0.999984741 q_new=1.00001525902 old=1.00000000012
+  FMA hole t=0.0500000007 L=-18.6000004 P=-372.000008 m=-372 sum_fma=0.999992371 q_new=1.00000762945 old=1.00000000003
+  FMA hole t=0.0500000007 L=-18.2000008 P=-364.000015 m=-364 sum_fma=0.999984741 q_new=1.00001525902 old=1.00000000012
+  (actual CMake runtime_ops.hip line 65 has -ffp-contract=off -> FMA holes closed)
+
+== D seeded accept flip (base vs cand, both in range; same seed same draft) ==
+  t=9.99999975e-05 inv=10000 Lq=19.9997883 Lp=20.0002117 Le=20.0002766 (dq=-0.00778 dp=0.00778)
+  q_old=0.992248218810734 q_new=1 | p_old=0.344251071819837 p_new=0.341582512836919 p_e=0.658417526388165
+  accept threshold u_old=0.346940478494828 u_new=0.341582512836919 wedge=0.00536
+  seed=3 u_verify=0.343271701333036 old_acc=1 new_acc=0 | draft_tok=13 (q owner=0 uq=0.656847)
+  u_res=0.972415079986182 residual_shard_sum=0.658417523 (p_e=0.658418) -> base 1st=13 cand 1st=14
+
+== E sampled law + rejection mass (exact host accept + kernel float residual, V=129280) ==
+  ordinary_t1.2    okq=1 okp=1 invq=0.833333313 invp=0.833333313 sum_qh=1.00000030369 sum_ph=1.00000005281
+    sum(qact)=1.00000030371 sum(pact)=1.00000004965 sum_pc=1.00000001584 sum_qc=1.00000026573 Zsh=[0.00112346269 0.00110418873 0.251058996] sum=0.253286647145
+    host-vs-kernel maxrel q=1.01e-06 p=1.01e-06 | CAND R=0.253286575848 (R-Z=-7.13e-08) TV(pdbl)=1.45e-07 TV(pact)=5.83e-08 max=1.1e-07
+    old_range=1 OLD R=0.253286521832 (R-Z=-1.25e-07) TV(pdbl)=1.98e-07 TV(pact)=1.13e-07 max=1.52e-07
+  ordinary_1.2/.8  okq=1 okp=1 invq=0.833333313 invp=1.25 sum_qh=1.00000030369 sum_ph=1.00000029707
+    sum(qact)=1.00000030371 sum(pact)=1.00000030112 sum_pc=1.00000027324 sum_qc=1.00000026573 Zsh=[0 0.0142587423 0.36951226] sum=0.383771002293
+    host-vs-kernel maxrel q=1.01e-06 p=1.01e-06 | CAND R=0.383770690297 (R-Z=-3.12e-07) TV(pdbl)=5.6e-08 TV(pact)=1.51e-07 max=4.26e-08
+    old_range=1 OLD R=0.383770711202 (R-Z=-2.91e-07) TV(pdbl)=3.59e-08 TV(pact)=1.51e-07 max=3.37e-08
+  peaky_t.6        okq=1 okp=1 invq=1.66666663 invp=1.66666663 sum_qh=1 sum_ph=0.999999965529
+    sum(qact)=1 sum(pact)=0.999999970175 sum_pc=1 sum_qc=1 Zsh=[0.500374794 0 0] sum=0.500374794006
+    host-vs-kernel maxrel q=0 p=9.3e-09 | CAND R=0.500374811159 (R-Z=1.72e-08) TV(pdbl)=3.01e-07 TV(pact)=1.96e-08 max=3.01e-07
+    old_range=0 OLD has q/p>1 -> E_PROTOCOL in this config
+  tiny_t.01        okq=1 okp=1 invq=100 invp=100 sum_qh=1.00000000329 sum_ph=1.00000001455
+    sum(qact)=1 sum(pact)=1 sum_pc=0.999999940395 sum_qc=1.0000000298 Zsh=[0.0149974525 0 0] sum=0.0149974524975
+    host-vs-kernel maxrel q=6.61e-09 p=2.99e-08 | CAND R=0.0149974750808 (R-Z=2.26e-08) TV(pdbl)=1.5e-08 TV(pact)=1.46e-08 max=1.5e-08
+    old_range=0 OLD has q/p>1 -> E_PROTOCOL in this config
+
+== F compiled FMA / rounding spot check ==
+  t=0.6 L=20: inv=0x3fd55555 v_f32=33.3333321 (hex 0x1.0aaaaa000p+5) P_dbl-v=4.77e-07 exp(v-m)-1=0 exp(P-m)-1=4.77e-07
+  t=.01 L=.1: inv2=100 v2=10 P2-v2=1.49e-07 exp(P2-v2)-1=1.49e-07 (cand q on sum=1: 1.0)

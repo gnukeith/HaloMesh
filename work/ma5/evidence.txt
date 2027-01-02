@@ -1,0 +1,143 @@
+ma5 counterfactual - counts only, no seconds, no model, no device
+
+=== 0. probe binding (shipped selection.hpp/grouped.hpp compiled on the host) ===
+  ok   geometry transcription matches shipped header for 86 probed m []
+  ok   expert_rows(65)=16 rows=16
+  ok   expert_order rejects a duplicate route 
+  ok   expert_order rejects an out-of-range id 
+
+=== 1. exact dispatch choices, shipped defaults (grouped_min=65, pipe, R<=4096) ===
+  R  family   launches  template(M,Size,Limit)  tile  routed  shared  MiB/layer  MiB/step
+   8 dedup    1         (1, 16, 8)              -         45       1       280.2     11208.3
+  32 dedup    1         (3, 64, 32)             -        148       1       895.8     35831.7
+  33 dedup    1         (3, 64, 64)             -        151       1       913.7     36548.9
+  48 dedup    1         (3, 64, 64)             -        200       1      1206.6     48262.9
+  56 dedup    1         (3, 64, 64)             -        222       1      1338.1     53522.3
+  63 dedup    1         (3, 64, 64)             -        237       1      1427.7     57108.3
+  64 dedup    1         (3, 64, 64)             -        238       1      1433.7     57347.3
+  65 grouped  1         -                       16       241       2      1462.9     58514.9
+  66 grouped  1         -                       16       243       2      1474.8     58993.1
+  72 grouped  1         -                       16       254       2      1540.6     61622.8
+
+=== 2. the 63/64/65 boundary, matched routes (first 63/64/65 rows of one frozen table) ===
+  R=63 family=dedup    m=63 tile_rows=64  distinct=237 max_expert_jobs=5 routed=237 shared=1
+       bytes/layer=1497058560 B  bytes/step=59882342400 B  (routed 1485250560 B + shared 11808000 B per layer)
+  R=64 family=dedup    m=64 tile_rows=64  distinct=238 max_expert_jobs=5 routed=238 shared=1
+       bytes/layer=1503325440 B  bytes/step=60133017600 B  (routed 1491517440 B + shared 11808000 B per layer)
+  R=65 family=grouped  m=65 tile_rows=16  distinct=241 max_expert_jobs=6 routed=241 shared=2
+       bytes/layer=1533934080 B  bytes/step=61357363200 B  (routed 1510318080 B + shared 23616000 B per layer)
+  delta 64->65: routed +3 streams, shared +1 streams, bytes/step +1224345600 B
+  ok   shared streams are ceil(R/64) at 63,64,65 
+  counterfactual grouped_min=66 at R=65: launches=[('dedup', 64), ('m1', 1)] routed=244 shared=2
+  ok   raising grouped_min does not remove the shared-stream step at R=65 shared=2
+
+=== 3. route sensitivity of the R=65 grouped switch ===
+  uniform  R=64 dedup routed=238 shared=1 | R=65 grouped routed=241 shared=2 | ratio 1.02
+  zipf     R=64 dedup routed=139 shared=1 | R=65 grouped routed=148 shared=2 | ratio 1.08
+  skew     R=64 dedup routed=  6 shared=1 | R=65 grouped routed= 30 shared=2 | ratio 4.28
+  ok   grouped tiles stay inside tile_limit and tile_capacity at R=65 
+
+=== 4. ragged S8: which grant vectors reach 63/64/65 ===
+  default config, S8 (active=8 > spec_max_active=3): learned draft_cap=0, suffix cap=16
+  raised config (spec_max_active>=8, multi_k=8, ema=4.0): learned draft_cap=8
+  R=63 suffix matches (16, 16, 16, 7, 0, 0, 0, 0) -> granted [16, 16, 16, 7, 0, 0, 0, 0] -> R=63 family=dedup
+  ok   R=63 reached by the quota port 
+  R=64 suffix matches (16, 16, 16, 8, 0, 0, 0, 0) -> granted [16, 16, 16, 8, 0, 0, 0, 0] -> R=64 family=dedup
+  ok   R=64 reached by the quota port 
+  R=65 suffix matches (16, 16, 16, 8, 1, 0, 0, 0) -> granted [16, 16, 16, 8, 1, 0, 0, 0] -> R=65 family=grouped
+  ok   R=65 reached by the quota port 
+  ok   budget at S8 is 576-8=568 
+
+=== 5. exposure per mechanism (counts only) ===
+  -- naive depth sweep
+  config               R     C     U     K  routed  shared  phases   family    MiB/step MiB/committed
+  N0 depth 0           8     8     0     0    1800      40       0    dedup     11208.3        1401.0
+  N1 depth 3          32    24     8    24    5920      40       0    dedup     35831.7        1493.0
+  N2 depth 5          48    24    24    40    8000      40       0    dedup     48262.9        2011.0
+  N3 depth 8          72    24    48    64   10160      80       0  grouped     61622.8        2567.6
+  -- designed set
+  config               R     C     U     K  routed  shared  phases   family    MiB/step MiB/committed
+  O1 no drafts         8     8     0     0    1800      40       0    dedup     11208.3        1401.0
+  O2 suffix short     32    14    18    24    5920      40       0    dedup     35831.7        2559.4
+  O3 suffix medium    56    56     0    48    8880      40       0    dedup     53522.3         955.8
+  O4 ragged R=64      64    12    52    56    9520      40       0    dedup     57347.3        4778.9
+  O5 ragged R=65      65    65     0    57    9640      80       0  grouped     58514.9         900.2
+  (routed/shared are bundle streams per step = per layer x 40; phases are 0 for suffix drafts)
+
+  naive set: 4 observations, 7 mechanisms -> null space dimension 3
+  ok   the naive depth sweep does not identify the mechanisms 
+  explanation A (reads dominate), arbitrary units, NOT a measurement:
+   routed=1  shared=4  verify_row=2  draft_row=1  rollback_row=1/2  phase=1/5  const=50
+  ok   explanation B reproduces every naive observation exactly 
+  explanation B (same net, different attribution):
+   routed=303/305  shared=1172/305  verify_row=260/61  draft_row=0  rollback_row=11/122  phase=1/5  const=50
+  shared-stream constant 4 -> 1172/305, rollback constant 1/2 -> 11/122
+   N0 depth 0     net=2026    A=2026    B=2026    shared share A=0.079 B=0.076
+   N1 depth 3     net=6222    A=6222    B=6222    shared share A=0.026 B=0.025
+   N2 depth 5     net=8358    A=8358    B=8358    shared share A=0.019 B=0.018
+   N3 depth 8     net=10762   A=10762   B=10762   shared share A=0.030 B=0.029
+  commits per step b=8 c=24, whole-step time ratio r=5381/1013, speedup c/(b*r)=3039/5381 under both
+  designed set: null space dimension 2; shared constant movable: False; rollback constant movable: False
+  designed set separates A from B on 4 of 5 observations
+  ok   the designed set separates the two explanations 
+
+=== 6. measurements that separate the two explanations ===
+  A measurement separates two explanations exactly when its exposure delta is not
+  orthogonal to the null space of the design it is added to.
+  -- null space of the naive sweep (a timing vector may move along these for free)
+     routed:2/125  shared:48/125  verify_row:-138/25  draft_row:61/25  rollback_row:1
+     phase:1
+     verify_row:-1/8  draft_row:1/8  const:1
+  -- null space of the designed set (a timing vector may move along these for free)
+     phase:1
+     verify_row:-1/8  draft_row:1/8  const:1
+  measurement                                            loads on                           sep/naive sep/design
+  D1 matched path A/B at R=65 (grouped_min 65 vs 66)     routed+120                         yes       no       
+  D2 control R=63 vs R=64, same family, matched routes   routed+40 verify+1 draft_+1        yes       no       
+  D3 same R=65, all-hit vs all-miss                      rollba+57                          yes       no       
+  D4 matched switch, concentrated routes, R=64 vs R=65   routed+960 shared+40 verify+1 draf yes       no       
+  D5 matched switch, dispersed routes, R=64 vs R=65      routed+120 shared+40 verify+1 draf yes       no       
+  D6 same R=65, disjoint vs uniform routes               routed+5720                        yes       no       
+
+  normalized exposure per committed token, matched R=64 vs R=65 (same routes):
+   all accepted           R=64 C=64    896.1 MiB/token | R=65 C=65    900.2 MiB/token |  +0.47%
+                          per offered row: R=64    896.1 MiB | R=65    900.2 MiB |  +0.47%
+   one accepted per slot  R=64 C=12   4778.9 MiB/token | R=65 C=13   4501.1 MiB/token |  -5.81%
+                          per offered row: R=64    896.1 MiB | R=65    900.2 MiB |  +0.47%
+   none accepted          R=64 C= 8   7168.4 MiB/token | R=65 C= 8   7314.4 MiB/token |  +2.04%
+                          per offered row: R=64    896.1 MiB | R=65    900.2 MiB |  +0.47%
+
+=== 6b. byte-exposure break-even against the no-draft step (timing free) ===
+  baseline R=8: 11752704000 bytes/step, 8 commits, 1401.0 MiB per committed token
+      R  family        K     bytes/step  MiB/token@all commits to break even
+     32   dedup       24    37572249600         1119.7            25.58
+     48   dedup       40    50607360000         1005.5            34.45
+     56   dedup       48    56122214400          955.8            38.20
+     63   dedup       55    59882342400          906.5            40.76
+     64   dedup       56    60133017600          896.1            40.93
+     65 grouped       57    61357363200          900.2            41.77
+     72 grouped       64    64616140800          855.9            43.98
+  (commits to break even = commits at which this step costs the same MoE weight bytes per
+   committed token as the no-draft step; a step that commits fewer has worse byte exposure)
+
+=== 7. negative controls ===
+  ok   R=63 and R=64 take the same family and template 
+  ok   R=63 -> R=64 adds no shared stream 
+  ok   R=64 -> R=65 adds exactly one shared stream 
+  ok   all-hit control has no rolled-back rows 
+  ok   all-miss control commits only the anchors 
+  ok   disjoint routes give distinct = 6R at R=64 
+  ok   no draft at S8 under shipped defaults 
+  ok   quota port grants the full limit when demand fits the budget 
+  ok   quota port gives one draft each before sharing by weight 
+
+=== 8. explicit unknowns ===
+  unknown: every timing constant (routed stream, shared stream, verify row, draft row, rollback row, phase, constant)
+  unknown: whether a repeated bundle stream is served from cache
+  unknown: acceptance per depth (modelled only as a cap parameter)
+  unknown: route concentration of real traffic
+  unknown: attention/dense weight traffic (constant in R, folded into the constant term)
+  unknown: draft phases for suffix drafts (zero here; a107 counts apply to learned drafts only)
+  unknown: whether the DSpine2 hybrid 16-row envelope binds at S8 (a107 L2)
+
+FAILURES: 0

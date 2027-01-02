@@ -1,0 +1,136 @@
+mc1 dependency test — first visible output and first visible tool call
+N = 409600 primary; counters are units read from source, not time
+
+arm            variant                          path             tok_tokenized   tok_hashed tok_compared   tok_copied  page_allocs   hash_calls  prefill_tok prefill_steps engine_steps  mutex_holds   idle_waits
+cold           baseline                         first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold           drafter_off_path                 first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold           omit_next_turn_state             first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold           early_visibility_before_armor    first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold           remove_sw_prefix_cache           first_visible          409600        32896            0            0            0          257       409600          100            1            0            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+
+cold_tool      baseline                         first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                first_tool_visible       409600       852096       409600      2048000         3200         6657       409600          100            1            2            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_tool      drafter_off_path                 first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                first_tool_visible       409600       852096       409600      2048000         3200         6657       409600          100            1            2            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_tool      omit_next_turn_state             first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                first_tool_visible       409600        32896            0            0            0          257       409600          100            1            1            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_tool      early_visibility_before_armor    first_visible          409600        32896            0            0            0          257       409600          100            1            1            0
+                                                first_tool_visible       409600       852096       409600      2048000         3200         6657       409600          100            1            2            0
+                                                guard=VIOLATED next_turn=ok parity=ok next_turn_prefill=409600
+cold_tool      remove_sw_prefix_cache           first_visible          409600        32896            0            0            0          257       409600          100            1            0            0
+                                                first_tool_visible       409600        32896            0            0            0          257       409600          100            1            0            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+
+cold_session   baseline                         first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_session   drafter_off_path                 first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_session   omit_next_turn_state             first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_session   early_visibility_before_armor    first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_session   remove_sw_prefix_cache           first_visible          409600       442496            0            0            0          657       409600          100            1            0            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+
+cold_spec_on   baseline                         first_visible          409856        32896            0        65600            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_spec_on   drafter_off_path                 first_visible          409600        32896            0        65600            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_spec_on   omit_next_turn_state             first_visible          409856        32896            0        65600            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_spec_on   early_visibility_before_armor    first_visible          409856        32896            0        65600            0          257       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_spec_on   remove_sw_prefix_cache           first_visible          409856        32896            0        65600            0          257       409600          100            1            0            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+
+warm_cache     baseline                         first_visible          409664        32896      1638400         3200            0          257           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_cache     drafter_off_path                 first_visible          409664        32896      1638400         3200            0          257           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_cache     omit_next_turn_state             first_visible          409664        32896      1638400         3200            0          257           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_cache     early_visibility_before_armor    first_visible          409664        32896      1638400         3200            0          257           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_cache     remove_sw_prefix_cache           first_visible          409664        32896       409600            0            0          257           64            1            1            0            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+
+queued_cold    baseline                         first_visible          409600        32896          128            0            0          257       409600         1600            1            1            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+queued_cold    drafter_off_path                 first_visible          409600        32896          128            0            0          257       409600         1600            1            1            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+queued_cold    omit_next_turn_state             first_visible          409600        32896          128            0            0          257       409600         1600            1            1            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+queued_cold    early_visibility_before_armor    first_visible          409600        32896          128            0            0          257       409600         1600            1            1            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+queued_cold    remove_sw_prefix_cache           first_visible          409600        32896          128            0            0          257       409600         1600            1            0            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+
+tool_result    baseline                         first_visible          409664       442560      1638464         3200            0          658           64            1            1            1            0
+                                                first_tool_visible       409664      1261760      2048128      2051328         3200         7058           64            1            1            2            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+tool_result    drafter_off_path                 first_visible          409664       442560      1638464         3200            0          658           64            1            1            1            0
+                                                first_tool_visible       409664      1261760      2048128      2051328         3200         7058           64            1            1            2            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+tool_result    omit_next_turn_state             first_visible          409664       442560      1638464         3200            0          658           64            1            1            1            0
+                                                first_tool_visible       409664       442560      1638464         3200            0          658           64            1            1            1            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+tool_result    early_visibility_before_armor    first_visible          409664       442560      1638464         3200            0          658           64            1            1            1            0
+                                                first_tool_visible       409664      1261760      2048128      2051328         3200         7058           64            1            1            2            0
+                                                guard=VIOLATED next_turn=ok parity=ok next_turn_prefill=64
+tool_result    remove_sw_prefix_cache           first_visible          409664       442560       409664            0            0          658           64            1            1            0            0
+                                                first_tool_visible       409664       442560       409664            0            0          658           64            1            1            0            1
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+
+cold_nonlive   baseline                         first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_nonlive   drafter_off_path                 first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_nonlive   omit_next_turn_state             first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=VIOLATED parity=ok next_turn_prefill=409600
+cold_nonlive   early_visibility_before_armor    first_visible          409600       442496            0            0            0          657       409600          100            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=409600
+cold_nonlive   remove_sw_prefix_cache           first_visible          409600        32896            0            0            0          257       409600          100            1            0            0
+                                                guard=ok next_turn=VIOLATED parity=ok next_turn_prefill=409600
+
+warm_nonlive   baseline                         first_visible          409664       442560      1228800         3200            0          658           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_nonlive   drafter_off_path                 first_visible          409664       442560      1228800         3200            0          658           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_nonlive   omit_next_turn_state             first_visible          409664       442560      1228800         3200            0          658           64            1            1            1            0
+                                                guard=ok next_turn=VIOLATED parity=ok next_turn_prefill=409664
+warm_nonlive   early_visibility_before_armor    first_visible          409664       442560      1228800         3200            0          658           64            1            1            1            0
+                                                guard=ok next_turn=ok parity=ok next_turn_prefill=64
+warm_nonlive   remove_sw_prefix_cache           first_visible          409664        32896            0            0            0          257           64            1            1            0            0
+                                                guard=ok next_turn=VIOLATED parity=ok next_turn_prefill=409664
+
+=== baseline dependency chains (ancestors of each sink) ===
+cold           first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit submit queue_wait defer_scan attach_prefix_ex cohort_key prefill first_step ring_push sse_first_visible
+cold_tool      first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit submit queue_wait defer_scan attach_prefix_ex cohort_key prefill first_step ring_push sse_first_visible
+               extra to first_tool_visible: park_seq publish_checkpoint ring_finish sse_finalize armor_gate emit_tool_event
+cold_session   first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit submit queue_wait defer_scan attach_prefix_ex session_hash cohort_key prefill first_step ring_push sse_first_visible
+cold_spec_on   first_visible: authenticate read_body+json build_prompt observe_divergence parse_session template_plan acquire_hit submit queue_wait defer_scan attach_prefix_ex spec_commit cohort_key tail_copy prefill first_step ring_push sse_first_visible
+warm_cache     first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit submit queue_wait defer_scan attach_prefix_ex cohort_key prefill first_step ring_push sse_first_visible
+queued_cold    first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit submit queue_wait defer_scan attach_prefix_ex cohort_key prefill first_step ring_push sse_first_visible
+tool_result    first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit submit queue_wait defer_scan parked_matches session_hash cohort_key prefill first_step ring_push sse_first_visible
+               extra to first_tool_visible: park_seq publish_checkpoint ring_finish sse_finalize armor_gate emit_tool_event
+cold_nonlive   first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit prefix_digest submit queue_wait defer_scan cohort_key prefill first_step ring_push sse_first_visible
+warm_nonlive   first_visible: authenticate read_body+json build_prompt observe_divergence parse_session acquire_hit prefix_digest submit queue_wait defer_scan cohort_key prefill first_step ring_push sse_first_visible
+
+=== expected outcomes (self-check) ===
+E1 baseline arms clean: ok
+E2 early visibility trips guard invariant: ok
+E3 omit-next-turn costs re-prefill only when non-live: ok
+E4 live-mode software cache removal is contract-preserving: ok
+E6 non-live removal destroys next-turn reuse (1 arms): ok
+E5 drafter-off-path removes at most 256 tokenized tokens: ok
+
+RESULT: PASS
+exit=0

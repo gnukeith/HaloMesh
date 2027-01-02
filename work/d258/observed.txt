@@ -1,0 +1,15 @@
+D258 state machine: virtual integer us; baseline=flush,expire+idle wait; repair=guard before idle wait so pending orphans loop back to top flush
+idle_expiry baseline: parked_release=1 orphan_pending=1 engine_cancel=0 idle_blocked=None_timeout_after_5s=D251_FAIL
+idle_expiry baseline_wake: cancel_step=2 reuse_seq=2 reuse_prefill_step=3
+idle_expiry repair: cancel_step=2 cancel_t_us=260000 release_calls=1 reuse_seq=2 reuse_prefill_step=3
+active_expiry repair=0: cancel_step=6 active_final_step=8 active_len=6 lease_releases=1 steps=9
+active_expiry repair=1: cancel_step=6 active_final_step=8 active_len=6 lease_releases=1 steps=9
+cancellation repair=0: cancel_step=2 pos=4 emits=1 lease_releases=1 double_cancel=0
+cancellation repair=1: cancel_step=2 pos=4 emits=1 lease_releases=1 double_cancel=0
+multiple_owners baseline: B_cancel=1 B_releases=1 A_pending_orphan=1 A_engine_cancel=0 double_cancel=0
+multiple_owners repair: A_cancel_step=6 B_cancel_step=5 A_releases=1 B_releases=1 reuse_seq=4 double_cancel=0
+parked_resume baseline: resumed_seq=1 resumed_pos=7 A_engine_cancel=0 orphan_pending=1
+parked_resume repair: resumed_seq=1 cancel_step=3 cancel_pos=7 lease_releases=1
+error_cancel baseline: attempt=0 broken=0 lease_releases=1 orphan_pending=1 (D251 idle starvation)
+error_cancel repair: attempt_step=2 ok=false lease_releases=1 broken=1 retry=0 submit=unavailable success=0
+D258 STATE MACHINE OK: baseline reproduces D251 idle starvation; repair sends one correct cancel after exact release before reuse

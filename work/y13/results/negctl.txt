@@ -1,0 +1,19 @@
+random_finite      rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+concentrated       rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+adversarial_ties   rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+sorted_groups      rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+invalids           rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+high_id            rows=1 selection=not-reached reverse=detected sorted=detected mutant_thresh=n/a mutant_interleave=n/a
+overlap_ties       rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+sparse50           rows=1 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+sparse20           rows=1 selection=not-reached reverse=detected sorted=detected mutant_thresh=n/a mutant_interleave=n/a
+random_finite      rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+concentrated       rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+adversarial_ties   rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+sorted_groups      rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+invalids           rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+high_id            rows=8 selection=not-reached reverse=detected sorted=detected mutant_thresh=n/a mutant_interleave=n/a
+overlap_ties       rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+sparse50           rows=8 selection=reached reverse=detected sorted=detected mutant_thresh=detected mutant_interleave=detected
+sparse20           rows=8 selection=not-reached reverse=detected sorted=detected mutant_thresh=n/a mutant_interleave=n/a
+negctl: 18 cases checked, 0 controls failed to detect

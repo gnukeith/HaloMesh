@@ -1,0 +1,70 @@
+=== Committed tok/s relative to no-spec base (same profile/S/mode) ===
+
+-- greedy --
+scenario                               ds2_cur    ds2_adaptive ds2_adaptive_sam        ds2_full        dfly_cur   dfly_adaptive        dfly_fix       dfly_full
+unfamiliar_code/S1                2.295x 3.31c    2.423x 3.46c    2.683x 3.58c    2.751x 3.62c    1.769x 2.53c    1.943x 2.65c    2.280x 3.00c    2.280x 3.00c
+prose_chat/S1                     1.287x 1.74c    1.316x 1.78c    1.446x 1.92c    1.465x 2.01c    0.949x 1.38c    1.099x 1.43c    1.302x 1.68c    1.383x 1.82c
+math_reasoning/S1                 1.795x 2.51c    1.851x 2.60c    1.947x 2.63c    1.996x 2.71c    1.300x 1.88c    1.401x 1.86c    1.670x 2.20c    1.791x 2.36c
+debug_agentic/S1                  1.991x 2.73c    2.138x 2.94c    2.807x 3.54c    2.902x 3.60c    1.435x 2.00c    1.843x 2.40c    2.289x 2.90c    2.509x 3.19c
+repetitive_edit/S1                3.806x 5.03c    4.968x 6.36c    5.514x 6.99c    5.544x 6.99c    3.549x 4.61c    5.133x 6.49c    5.843x 7.34c    5.843x 7.34c
+unfamiliar_code/S8                1.399x 20.82c    1.819x 27.36c    1.879x 27.03c    1.955x 27.41c    1.291x 16.68c    1.448x 18.48c    1.793x 23.16c    1.793x 23.16c
+prose_chat/S8                     0.880x 11.74c    1.068x 12.63c    1.114x 13.98c    1.149x 16.09c    0.856x 9.46c    1.013x 10.93c    1.162x 13.21c    1.168x 13.83c
+math_reasoning/S8                 1.161x 16.67c    1.362x 19.11c    1.436x 19.73c    1.476x 20.04c    1.089x 13.24c    1.265x 15.29c    1.419x 16.91c    1.392x 16.61c
+debug_agentic/S8                  1.159x 17.36c    1.638x 23.92c    1.828x 25.36c    1.902x 26.14c    1.121x 14.44c    1.498x 19.41c    1.794x 23.11c    1.794x 23.13c
+repetitive_edit/S8                1.606x 33.93c    2.376x 48.65c    2.886x 57.08c    2.951x 57.80c    1.749x 35.37c    2.266x 44.97c    2.893x 55.88c    2.893x 55.88c
+
+-- sampled --
+scenario                               ds2_cur    ds2_adaptive ds2_adaptive_sam        ds2_full        dfly_cur   dfly_adaptive        dfly_fix       dfly_full
+unfamiliar_code/S1                2.291x 3.31c    2.423x 3.46c    2.683x 3.58c    2.751x 3.62c    1.595x 2.53c    1.825x 2.58c    2.246x 2.98c    2.246x 2.98c
+prose_chat/S1                     1.284x 1.74c    1.316x 1.78c    1.446x 1.92c    1.465x 2.01c    0.851x 1.38c    1.098x 1.44c    1.292x 1.68c    1.379x 1.83c
+math_reasoning/S1                 1.791x 2.51c    1.851x 2.60c    1.947x 2.63c    1.996x 2.71c    1.167x 1.88c    1.351x 1.84c    1.651x 2.19c    1.762x 2.35c
+debug_agentic/S1                  1.987x 2.73c    2.138x 2.94c    2.807x 3.54c    2.902x 3.60c    1.306x 2.00c    1.776x 2.38c    2.268x 2.89c    2.498x 3.19c
+repetitive_edit/S1                3.804x 5.03c    4.968x 6.36c    5.514x 6.99c    5.544x 6.99c    3.449x 4.61c    5.075x 6.48c    5.831x 7.34c    5.831x 7.34c
+unfamiliar_code/S8                1.398x 20.82c    1.819x 27.36c    1.879x 27.03c    1.955x 27.41c    1.275x 16.68c    1.445x 18.55c    1.754x 22.68c    1.754x 22.68c
+prose_chat/S8                     0.879x 11.74c    1.068x 12.63c    1.114x 13.98c    1.149x 16.09c    0.851x 9.46c    1.006x 10.58c    1.153x 13.02c    1.163x 13.79c
+math_reasoning/S8                 1.160x 16.67c    1.362x 19.11c    1.436x 19.73c    1.476x 20.04c    1.078x 13.24c    1.253x 15.29c    1.388x 16.66c    1.378x 16.55c
+debug_agentic/S8                  1.158x 17.36c    1.638x 23.92c    1.828x 25.36c    1.902x 26.14c    1.112x 14.44c    1.499x 19.52c    1.799x 23.24c    1.802x 23.27c
+repetitive_edit/S8                1.606x 33.93c    2.376x 48.65c    2.886x 57.08c    2.951x 57.80c    1.742x 35.37c    2.319x 46.81c    2.883x 55.78c    2.883x 55.78c
+
+=== Component detail, S=8, greedy vs sampled ===
+scenario                             arm              c/step  rows waste  draft verify  roll  sync  rdma   tok/s
+unfamiliar_code/S8/g                 base               8.00   8.0  0.00    0.0   71.5  0.00   0.0   0.0   111.9
+unfamiliar_code/S8/g                 ds2_cur           20.82  28.6  7.75   44.9   86.9  1.22   4.0   8.4   156.5
+unfamiliar_code/S8/g                 ds2_adaptive_sam  27.03  38.0 11.01   32.8   94.0  1.68   6.0   9.9   210.3
+unfamiliar_code/S8/g                 ds2_full          27.41  38.4 10.96   29.4   94.3  1.68   4.0   5.0   218.7
+unfamiliar_code/S8/g                 dfly_cur          16.68  26.3  9.61   28.5   85.2  1.76   2.6   6.6   144.4
+unfamiliar_code/S8/g                 dfly_fix          23.16  34.2 11.06   22.4   91.2  1.92   0.0   9.8   200.6
+unfamiliar_code/S8/s                 base               8.00   8.0  0.00    0.0   71.5  0.00   0.0   0.0   111.9
+unfamiliar_code/S8/s                 ds2_cur           20.82  28.6  7.75   44.9   86.9  1.22   4.0   8.6   156.4
+unfamiliar_code/S8/s                 ds2_adaptive_sam  27.03  38.0 11.01   32.8   94.0  1.68   6.0   9.9   210.3
+unfamiliar_code/S8/s                 ds2_full          27.41  38.4 10.96   29.4   94.3  1.68   4.0   5.0   218.7
+unfamiliar_code/S8/s                 dfly_cur          16.68  26.3  9.61   30.0   85.2  1.76   3.4   7.4   142.6
+unfamiliar_code/S8/s                 dfly_fix          22.68  33.5 10.87   23.0   90.7  1.90   0.0  10.5   196.3
+prose_chat/S8/g                      base               8.00   8.0  0.00    0.0   71.5  0.00   0.0   0.0   111.9
+prose_chat/S8/g                      ds2_cur           11.74  15.6  3.90   41.0   77.2  1.05   3.7   7.7    98.5
+prose_chat/S8/g                      ds2_adaptive_sam  13.98  21.8  7.86   28.6   81.9  1.73   3.6   5.4   124.6
+prose_chat/S8/g                      ds2_full          16.09  36.5 20.38   28.9   93.2  3.02   4.0   5.0   128.6
+prose_chat/S8/g                      dfly_cur           9.46  12.5  3.00   23.0   74.8  0.88   1.4   3.6    95.8
+prose_chat/S8/g                      dfly_fix          13.21  19.9  6.73   19.4   80.5  1.71   0.0   5.1   130.0
+prose_chat/S8/s                      base               8.00   8.0  0.00    0.0   71.5  0.00   0.0   0.0   111.9
+prose_chat/S8/s                      ds2_cur           11.74  15.6  3.90   41.1   77.2  1.05   3.7   8.1    98.4
+prose_chat/S8/s                      ds2_adaptive_sam  13.98  21.8  7.86   28.6   81.9  1.73   3.6   5.4   124.6
+prose_chat/S8/s                      ds2_full          16.09  36.5 20.38   28.9   93.2  3.02   4.0   5.0   128.6
+prose_chat/S8/s                      dfly_cur           9.46  12.5  3.00   23.7   74.8  0.88   1.9   4.1    95.2
+prose_chat/S8/s                      dfly_fix          13.02  19.2  6.22   19.4   79.9  1.60   0.0   5.1   129.0
+debug_agentic/S8/g                   base               8.00   8.0  0.00    0.0   71.5  0.00   0.0   0.0   111.9
+debug_agentic/S8/g                   ds2_cur           17.36  32.4 15.02   42.2   89.8  1.98   4.0   8.3   129.7
+debug_agentic/S8/g                   ds2_adaptive_sam  25.36  38.1 12.70   28.1   94.0  1.82   5.1   8.3   204.6
+debug_agentic/S8/g                   ds2_full          26.14  39.7 13.56   25.6   95.4  1.89   4.0   5.0   212.8
+debug_agentic/S8/g                   dfly_cur          14.44  26.7 12.30   27.6   85.6  1.91   2.7   6.7   125.5
+debug_agentic/S8/g                   dfly_fix          23.11  36.8 13.63   20.0   93.1  2.07   0.0   8.1   200.7
+debug_agentic/S8/s                   base               8.00   8.0  0.00    0.0   71.5  0.00   0.0   0.0   111.9
+debug_agentic/S8/s                   ds2_cur           17.36  32.4 15.02   42.2   89.8  1.98   4.0   8.7   129.6
+debug_agentic/S8/s                   ds2_adaptive_sam  25.36  38.1 12.70   28.1   94.0  1.82   5.1   8.3   204.6
+debug_agentic/S8/s                   ds2_full          26.14  39.7 13.56   25.6   95.4  1.89   4.0   5.0   212.8
+debug_agentic/S8/s                   dfly_cur          14.44  26.7 12.30   28.6   85.6  1.91   3.2   7.2   124.4
+debug_agentic/S8/s                   dfly_fix          23.24  36.5 13.28   20.5   92.9  2.03   0.0   8.7   201.3
+
+=== DFly2 prose S=8 regression check (MAX_ACTIVE=8, multi_k=2) ===
+greedy   base 111.89 tok/s | cur  95.79 (-14.4%) c/step 9.46 | fix 129.96 (+16.2%)
+sampled  base 111.89 tok/s | cur  95.18 (-14.9%) c/step 9.46 | fix 128.96 (+15.3%)

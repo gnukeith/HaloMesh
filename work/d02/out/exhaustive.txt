@@ -1,0 +1,49 @@
+|case|shape|kind|bits|block|escapes|raw B|container B|bpw|round trip|note|
+|---|---|---|---|---|---|---|---|---|---|---|
+|all words in order|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words shuffled|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words, K=128|512x128|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 1|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 2|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 3|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 4|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 5|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 6|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all words rotated 7|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|each word x128 in one block|65536x128|2|0|0|0|16777216|16777344|16.0001|ok||
+|each word alone in a clean block|65536x128|1|1|128|65280|16777216|9764992|9.3126|ok||
+|each word at block end|65536x128|1|1|128|65280|16777216|9764992|9.3126|ok||
+|all +0|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|all -0|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|alternating +-0|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|all +inf|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|all -inf|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|all quiet NaN|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|all signalling NaN|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|NaN payload sweep|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|all subnormal|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|subnormal sweep|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|one exponent, all mantissas|128x512|1|1|512|0|131072|74624|9.1094|ok||
+|every exponent once|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|exponent ramp|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|max escape density|128x512|1|1|512|48960|131072|123584|15.0859|ok||
+|uniform random|128x512|2|0|0|0|131072|131200|16.0156|ok||
+|single bit set|128x512|1|3|512|8192|131072|99200|12.1094|ok||
+|walking ones in sm|128x512|1|1|512|8192|131072|82816|10.1094|ok||
+|K=32 minimum block|4x32|2|0|0|0|256|384|24.0000|ok||
+|K=48 non power of two|4x48|2|0|0|0|384|512|21.3333|ok||
+|K=96 no 512 block|4x96|2|0|0|0|768|896|18.6667|ok||
+|K=100 raw fallback|4x100|2|0|0|0|800|960|19.2000|ok||
+|single row|1x5632|2|0|0|0|11264|11392|16.1818|ok||
+|wide row K=22528|1x22528|2|0|0|0|45056|45184|16.0455|ok||
+|wide row K=22528 narrow data|1x22528|1|1|704|0|45056|25856|9.1818|ok||
+|+0 vs -0 distinct|1x512|1|1|512|0|1024|1024|16.0000|ok||
+|category signed zeros|1x512|1|1|512|0|1024|1024|16.0000|ok|2 patterns|
+|category infinities|1x512|1|1|512|0|1024|1024|16.0000|ok|2 patterns|
+|category quiet NaN|1x512|1|1|512|0|1024|1024|16.0000|ok|2 patterns|
+|category signalling NaN|1x512|1|1|512|0|1024|1024|16.0000|ok|2 patterns|
+|category NaN payloads|1x512|1|1|512|0|1024|1024|16.0000|ok|254 patterns|
+|category subnormals|1x512|1|1|512|0|1024|1024|16.0000|ok|254 patterns|
+|corruption sweep|8x512|-|-|-|-|65536|8320|-|64 of 64 flips rejected|
+
+all exhaustive and hostile checks passed

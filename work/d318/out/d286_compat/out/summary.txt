@@ -1,0 +1,44 @@
+D286 joined identity harness: 42/42 passed wall=76.973s
+OK   pins_agree                                       []
+OK   e1_replay_improvement                            improvement
+OK   e1_sealed_ok                                     []
+OK   e1_sealed_arm_epoch                              
+OK   e1_pair_order_schedule                           ['AB', 'BA', 'AB', 'BA', 'AB', 'BA', 'AB', 'BA', 'AB', 'BA']
+OK   e1_pair_order_BA_matches_decision                ('BA', {'AB': 5, 'BA': 5})
+OK   e1_profile_recipe_agree                          
+OK   e1_joined_eligible                               []
+OK   e1_legacy_evaluate_receipt_still_eligible        
+OK   e1_receipt_digests_recomputed                    
+OK   m11_legacy_reproduces_red                        []
+OK   m11_joined_refused                               
+OK   m11_first_mismatch_is_arm                        {'eligible': False, 'first_mismatch': 'arm', 'detail': "receipt arm 'c13' != sealed 'y12'", 'mismatc
+OK   m11_reason_names_arm                             ["joined_identity: arm: receipt arm 'c13' != sealed 'y12'", 'joined_identity: d239: local: arm is no
+OK   m11_md4_replay_recipe_binding                    {'rejected': True, 'gates': ['recipe_binding'], 'detail': "recipe_binding: the sealed arm 'y12' is n
+OK   same_arm_diff_attempt_public_fields_equal        
+OK   same_arm_diff_attempt_ids_differ                 
+OK   same_arm_diff_attempt_refused_both_ways          ({'eligible': False, 'first_mismatch': 'controller_id', 'detail': "receipt controller_id 'md7c-cbe54
+OK   c13_replay_ok                                    
+OK   c13_valid_observer_close_eligible                []
+OK   swapped_roles_y12_receipt_for_c13_refused        {'eligible': False, 'first_mismatch': 'arm', 'detail': "receipt arm 'y12' != sealed 'c13'", 'mismatc
+OK   swapped_roles_md4_replay_recipe_binding          {'rejected': True, 'gates': ['recipe_binding']}
+OK   c13_public_identity_same_except_arm_and_digests  
+OK   replayed_close_duplicate_ledger_refused          {'field': 'ledger', 'detail': 'observer ledger record 2 has a non-consecutive sequence'}
+OK   replayed_identity_open_refused                   {'refused': True, 'detail': 'controller identity was reused at record 2; attempt identity was reused
+OK   replayed_close_over_reformatted_receipt_refused  {'field': 'receipt.artifact_digest', 'detail': "close artifact_digest '39f42b91b6727c4026f31eba548e3
+OK   default_profile_sealed_ok                        ([], 'no_change')
+OK   default_profile_valid_receipt_eligible           []
+OK   stale_profile_refused_by_identity_binding        {'eligible': False, 'first_mismatch': 'controller_id', 'detail': "receipt controller_id 'md7c-2f433e
+OK   stale_pair_order_sealed_flags_pair_order         [['pair_order', 'recipe entry 0 is not pair 0'], ['pair_order', 'recipe entry 1 is not pair 1']]
+OK   stale_pair_order_joined_refused                  {'field': 'pair_order', 'detail': 'recipe entry 0 is not pair 0'}
+OK   stale_pair_order_md4_recipe_binding_false        
+OK   stale_pins_refused                               {'field': 'pins', 'detail': 'receipt pins are not the exact original pins'}
+OK   e2_interrupted_denied                            
+OK   e2_joined_refused_missing_evidence               {'field': 'sealed_evidence', 'detail': 'evidence.json is missing'}
+OK   e3_interrupted_denied                            
+OK   e3_joined_refused_no_close                       {'field': 'ledger.close', 'detail': 'expected 1 terminal close, got 0 close/1 terminal'}
+OK   e3_replay_refused                                {'rejected': True, 'gates': ['chain'], 'detail': 'chain: a closed attempt holds an interruption mark
+OK   e4_fresh_recovery_sealed_ok                      []
+OK   e4_fresh_recovery_joined_eligible                []
+OK   stale_epoch_refused                              {'eligible': False, 'first_mismatch': 'epoch', 'detail': 'receipt epoch 1 != sealed 2', 'mismatch_fi
+OK   stale_previous_cut_refused                       {'field': 'ledger.open.previous_cut', 'detail': 'ledger open previous_cut differs from receipt evide
+expectation_failures=none

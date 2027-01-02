@@ -1,0 +1,27 @@
+D271 comparison-limit exercise
+cases=19 expectation_failures=["M11 receipt arm swap accepted: receipt arm c13 for sealed md4 arm 'y12'"]
+total_scoring_s=116.527568 total_observation_s=0.015447 total_bytes_read_scoring=6730644 total_bytes_read_observation=1990316
+peak_rss_kib=81892 observer_only_peak_rss_kib=23372 scratch_bytes=5512669
+D271_E1_default_valid_10pair_2stream_3rank         expect=eligible eligible=True  first=-
+D271_E2_stop_mid_emission                          expect=denied   eligible=False first=interruption: attempt stopped at stage 'candidate' before real completion; no entry exists
+D271_E3_stop_after_sealing                         expect=denied   eligible=False first=interruption: attempt stopped at stage 'sealed' before real completion; no entry exists
+D271_E4_recovery_new_epoch_fresh_histories         expect=eligible eligible=True  first=-
+D271_M1_rank_order                                 expect=denied   eligible=False first=rank_cohort: pair 0 REJECTED INPUT_MISMATCH_BEFORE_DECISION
+D271_M2_missing_receipt                            expect=denied   eligible=False first=observer_receipt: ledger: attempt has no terminal close
+D271_M3_relabelled_histories                       expect=denied   eligible=False first=path_b_run_attempt: matched_work: pair 0 fails its own pair predicates: ['independent_histories']; matched_wor
+D271_M4_cache_restore                              expect=denied   eligible=False first=path_b_run_attempt: matched_work: pair 0 fails its own pair predicates: ['history_counts']; matched_work: pair
+D271_M5_first_visible                              expect=denied   eligible=False first=path_b_run_attempt: event_ordinals: pair 0 candidate: stream 1 ordinals are not exactly 0..5558; matched_work:
+D271_M6_missing_cold_completion                    expect=denied   eligible=False first=path_b_run_attempt: event_order: pair 0 candidate stream 0 does not hold exactly one of each lifecycle event; 
+D271_M7_censored_stall                             expect=denied   eligible=False first=path_b_run_attempt: event_ordinals: pair 0 candidate: stream 0 ordinals are not exactly 0..2782; event_order: 
+D271_M7b_stall_no_masking                          expect=denied   eligible=False first=path_b_run_attempt: matched_work: pair 0 arm status base=ok candidate=invalid; matched_work: pair 1 arm status
+D271_M8_replayed_receipt                           expect=denied   eligible=False first=observer_receipt: observer refused: controller identity was reused at record 9; attempt identity was reused 
+D271_M9_stale_readiness                            expect=denied   eligible=False first=path_b_replay: chain: record 4 carries label 'ready' where 'ready' is expected
+D271_F1_flip_profile_vs_recipe                     expect=denied   eligible=False first=path_b_replay: recipe_binding: recipe entry 0 declares a different candidate profile
+D271_L1_profile_8_streams                          expect=denied   eligible=False first=path_b_run_attempt: matched_work: a candidate may not move the declared matched work (streams, steps or commit
+D271_L2_profile_steps_4096                         expect=denied   eligible=False first=path_b_run_attempt: matched_work: a candidate may not move the declared matched work (streams, steps or commit
+D271_L3_profile_steps_608                          expect=denied   eligible=False first=path_b_run_attempt: matched_work: a candidate may not move the declared matched work (streams, steps or commit
+D271_L4_profile_streams_3                          expect=denied   eligible=False first=path_b_run_attempt: matched_work: a candidate may not move the declared matched work (streams, steps or commit
+limit_8_streams={"denied": true, "detail": "matched_work: a candidate may not move the declared matched work (streams, steps or commit cycle)", "expected_gate_present": true, "first_gate": "path_b_run_attempt", "fx_error": null, "fx_profile_accepts": true, "profile": {"base_period_ns": 18000000, "streams": 8}, "profile_problems": []}
+limit_steps_4096={"denied": true, "detail": "matched_work: a candidate may not move the declared matched work (streams, steps or commit cycle)", "expected_gate_present": true, "first_gate": "path_b_run_attempt", "fx_error": null, "fx_profile_accepts": true, "profile": {"base_period_ns": 18000000, "steps": 4096}, "profile_problems": []}
+limit_generator={"all_time_ns_int": true, "full_8stream_materialized": false, "max_events": 400000, "max_events_8streams_at_max_steps": 303184, "max_steps": 4096, "max_streams": 8, "max_tokens_per_stream_at_max_steps": 9216, "needed_steps_for_primary": 182048, "primary_history_required": 409600, "probe_client_tokens": 144, "probe_events": 672, "probe_expected_events": 672, "probe_profile": {"base_period_ns": 18000000, "steps": 8, "streams": 8}, "reason": "MD4 declared_work rejects streams=8 and steps!=600 before build"}
+M11_receipt_arm_swap={"disposition": "UNHANDLED_RECEIPT_ARM_DISAGREEMENT", "md4_replay_other_arm": {"detail": "recipe_binding: the sealed arm 'y12' is not the requested arm 'c13'", "gates": ["recipe_binding"], "rejected": true}, "receipt_arm": "c13", "receipt_swap_artifact": "out/run/cases/m11_receipt_c13", "receipt_swap_result": {"close_digest": "b534abc7036a80b713e4ef09d99434342d0ecce910f364364d1872ca600585a6", "eligible": true, "reasons": []}, "sealed_md4_arm": "y12"}

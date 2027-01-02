@@ -1,0 +1,5 @@
+wrapper_rc=1
+MF3 SUITE (PINNED PRODUCER) FAILED rc=1
+MF3 SUITE (MF2-PATCHED PRODUCER) FAILED rc=1
+paired_repro_rc=0 mf3_suite_base_rc=1 mf3_suite_patched_rc=1 compact_rc=0 field_inventory_rc=0 no_invented_fields_rc=0 overhead_rc=0 unknown_key_control_rc=0 strict_regression_rc=0 patch_rc=0 wrapper_control_rc=0
+failures=0

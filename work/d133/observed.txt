@@ -1,0 +1,125 @@
+window_enumeration 2975 edge_floor 2
+CASE interrupted_runs balanced=rejected ratio=1.0000 ci=[1.0000,1.0000] n=3 delivery=True reasons=['n_pairs=3<5', 'evidence_mismatch', 'small_effect_needs_10_pairs']
+  naive_engine point=1.1183 tok=1.1401 ci=[1.1291,1.1512] faster_significant
+  naive_first_last point=1.1188 tok=1.1408 ci=[1.1298,1.1519] faster_significant
+  naive_active point=1.1184 tok=1.1403 ci=[1.1293,1.1513] faster_significant
+  rollback point=1.1184 tok=1.1403 ci=[1.1293,1.1513] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=16.0 stall_ms=16.0 censored=True
+CASE rollback_skew balanced=rejected ratio=0.6667 ci=[0.6667,0.6667] n=5 delivery=False reasons=['delivery_gate']
+  naive_engine point=1.1605 tok=1.1871 ci=[1.1782,1.1960] faster_significant
+  naive_first_last point=1.1612 tok=1.1879 ci=[1.1791,1.1969] faster_significant
+  naive_active point=1.1607 tok=1.1873 ci=[1.1784,1.1962] faster_significant
+  rollback point=1.6071 tok=1.8833 ci=[1.8524,1.9147] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=200 rate_ok=False p99_ms=25.0 stall_ms=5000.0 censored=False
+CASE missing_windows balanced=rejected ratio=0.9434 ci=[0.9434,0.9434] n=5 delivery=False reasons=['delivery_gate']
+  naive_engine point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  naive_first_last point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  naive_active point=0.9524 tok=0.9524 ci=[0.9524,0.9524] slower_significant
+  rollback point=0.9524 tok=0.9524 ci=[0.9524,0.9524] slower_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=350 rate_ok=False p99_ms=10.0 stall_ms=6510.0 censored=False
+CASE correlated_tokens balanced=inconclusive ratio=1.0331 ci=[0.9261,1.1525] n=10 delivery=True reasons=None
+  naive_engine point=1.0223 tok=1.0331 ci=[1.0285,1.0378] faster_significant
+  naive_first_last point=1.0223 tok=1.0331 ci=[1.0285,1.0378] faster_significant
+  naive_active point=1.0223 tok=1.0331 ci=[1.0285,1.0378] faster_significant
+  rollback point=1.0223 tok=1.0331 ci=[1.0285,1.0378] faster_significant
+  delivery base floor=None rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=True
+  delivery candidate floor=None rate_ok=True p99_ms=16.667 stall_ms=16.667 censored=True
+CASE truncated_work balanced=rejected ratio=none ci=[nan,nan] n=0 delivery=True reasons=['n_pairs=0<5', 'evidence_mismatch']
+  naive_engine point=1.2500 tok=1.2500 ci=[1.2500,1.2500] faster_significant
+  naive_first_last point=1.2510 tok=1.2510 ci=[1.2510,1.2510] faster_significant
+  naive_active point=1.2500 tok=1.2500 ci=[1.2500,1.2500] faster_significant
+  rollback point=1.2500 tok=1.2500 ci=[1.2500,1.2500] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=True
+CASE spec_step_rate balanced=slower ratio=0.8333 ci=[0.8333,0.8333] n=5 delivery=True reasons=None
+  naive_engine point=0.8333 tok=0.8333 ci=[0.8333,0.8333] slower_significant
+  naive_first_last point=0.8333 tok=0.8333 ci=[0.8333,0.8333] slower_significant
+  naive_active point=0.8333 tok=0.8333 ci=[0.8333,0.8333] slower_significant
+  rollback point=0.8333 tok=0.8333 ci=[0.8333,0.8333] slower_significant
+  delivery base floor=500 rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=False
+  delivery candidate floor=416 rate_ok=True p99_ms=24.0 stall_ms=24.0 censored=False
+CASE different_observation balanced=slower ratio=0.9091 ci=[0.9091,0.9091] n=5 delivery=True reasons=None
+  naive_engine point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  naive_first_last point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  naive_active point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  rollback point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=10.0 stall_ms=10.0 censored=True
+CASE mixed_observation balanced=rejected ratio=none ci=[nan,nan] n=0 delivery=True reasons=['n_pairs=0<5', 'evidence_mismatch']
+  naive_engine point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  naive_first_last point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  naive_active point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  rollback point=2.5000 tok=2.5000 ci=[2.5000,2.5000] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=10.0 stall_ms=10.0 censored=True
+CASE different_paths balanced=rejected ratio=1.0000 ci=[1.0000,1.0000] n=3 delivery=True reasons=['n_pairs=3<5', 'evidence_mismatch', 'small_effect_needs_10_pairs']
+  naive_engine point=1.0800 tok=1.0757 ci=[1.0719,1.0794] faster_significant
+  naive_first_last point=1.0800 tok=1.0757 ci=[1.0719,1.0794] faster_significant
+  naive_active point=1.0800 tok=1.0757 ci=[1.0719,1.0794] faster_significant
+  rollback point=1.0800 tok=1.0757 ci=[1.0719,1.0794] faster_significant
+  delivery base floor=500 rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=False
+  delivery candidate floor=500 rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=False
+CASE positive_3x balanced=faster ratio=3.0000 ci=[3.0000,3.0000] n=5 delivery=True reasons=None
+  naive_engine point=3.0000 tok=3.0000 ci=[3.0000,3.0000] faster_significant
+  naive_first_last point=3.0000 tok=3.0000 ci=[3.0000,3.0000] faster_significant
+  naive_active point=3.0000 tok=3.0000 ci=[3.0000,3.0000] faster_significant
+  rollback point=3.0000 tok=3.0000 ci=[3.0000,3.0000] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=8.333 stall_ms=8.333 censored=True
+CASE positive_small_10 balanced=faster ratio=1.0080 ci=[1.0079,1.0081] n=10 delivery=True reasons=None
+  naive_engine point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  naive_first_last point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  naive_active point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  rollback point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=24.805 stall_ms=24.806 censored=True
+CASE underpowered_small_5 balanced=rejected ratio=1.0080 ci=[1.0078,1.0081] n=5 delivery=True reasons=['small_effect_needs_10_pairs']
+  naive_engine point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  naive_first_last point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  naive_active point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  rollback point=1.0080 tok=1.0080 ci=[1.0080,1.0080] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=None rate_ok=True p99_ms=24.805 stall_ms=24.806 censored=True
+CASE neg_zero balanced=inconclusive ratio=1.0000 ci=[1.0000,1.0000] n=10 delivery=True reasons=None
+  naive_engine point=1.0000 tok=1.0000 ci=[1.0000,1.0000] inconclusive
+  naive_first_last point=1.0000 tok=1.0000 ci=[1.0000,1.0000] inconclusive
+  naive_active point=1.0000 tok=1.0000 ci=[1.0000,1.0000] inconclusive
+  rollback point=1.0000 tok=1.0000 ci=[1.0000,1.0000] inconclusive
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+CASE neg_slow balanced=slower ratio=0.9091 ci=[0.9091,0.9091] n=5 delivery=True reasons=None
+  naive_engine point=0.9091 tok=0.9091 ci=[0.9091,0.9091] slower_significant
+  naive_first_last point=0.9091 tok=0.9091 ci=[0.9091,0.9091] slower_significant
+  naive_active point=0.9091 tok=0.9091 ci=[0.9091,0.9091] slower_significant
+  rollback point=0.9091 tok=0.9091 ci=[0.9091,0.9091] slower_significant
+  delivery base floor=500 rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=False
+  delivery candidate floor=454 rate_ok=True p99_ms=22.0 stall_ms=22.0 censored=False
+invalid_controls unsorted_ticks rejected=1
+CASE md1_paired_small_win balanced=faster ratio=1.0080 ci=[1.0079,1.0081] n=10 delivery=True reasons=None
+  naive_engine point=1.0080 tok=1.0080 ci=[1.0060,1.0100] faster_significant
+  naive_first_last point=1.0080 tok=1.0080 ci=[1.0060,1.0100] faster_significant
+  naive_active point=1.0080 tok=1.0080 ci=[1.0060,1.0100] faster_significant
+  rollback point=1.0080 tok=1.0080 ci=[1.0060,1.0100] faster_significant
+  delivery base floor=None rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=True
+  delivery candidate floor=None rate_ok=True p99_ms=19.841 stall_ms=19.842 censored=True
+  MD1 paired_small_win unpaired inconclusive ci [0.9679, 1.0498]
+CASE md1_false_pooled balanced=inconclusive ratio=1.0331 ci=[0.9261,1.1525] n=10 delivery=True reasons=None
+  naive_engine point=1.0223 tok=1.0331 ci=[1.0298,1.0364] faster_significant
+  naive_first_last point=1.0223 tok=1.0331 ci=[1.0298,1.0364] faster_significant
+  naive_active point=1.0223 tok=1.0331 ci=[1.0298,1.0364] faster_significant
+  rollback point=1.0223 tok=1.0331 ci=[1.0298,1.0364] faster_significant
+  delivery base floor=None rate_ok=True p99_ms=20.0 stall_ms=20.0 censored=True
+  delivery candidate floor=None rate_ok=True p99_ms=16.667 stall_ms=16.667 censored=True
+  MD1 false_pooled unpaired inconclusive ci [0.9679, 1.1027]
+CASE md1_rollback_skew balanced=rejected ratio=0.6667 ci=[0.6667,0.6667] n=5 delivery=False reasons=['delivery_gate']
+  naive_engine point=1.1605 tok=1.1871 ci=[1.1808,1.1934] faster_significant
+  naive_first_last point=1.1612 tok=1.1879 ci=[1.1817,1.1943] faster_significant
+  naive_active point=1.1607 tok=1.1873 ci=[1.1810,1.1935] faster_significant
+  rollback point=1.6071 tok=1.8833 ci=[1.8614,1.9054] faster_significant
+  delivery base floor=400 rate_ok=True p99_ms=25.0 stall_ms=25.0 censored=False
+  delivery candidate floor=200 rate_ok=False p99_ms=25.0 stall_ms=5000.0 censored=False
+fixture_md1.json written campaigns 3
+ALL_CHECKS_OK

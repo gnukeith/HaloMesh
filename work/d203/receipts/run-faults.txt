@@ -1,0 +1,2 @@
+chunks=10 columns_per_success=409600
+RESULT checks=1325542 fails=0 PASS

@@ -1,0 +1,56 @@
+D204 run: core=4 lock=limits/4 read-only cycle=/tmp/hm-delivery-study.CoKUaGGX/review/cycle
+manifests: d185 d182 d187 e224 OK
+compare-v1/d185/d185_bridge.hpp: OK
+compare-v1/d182/w2_planner.hpp: OK
+compare-v1/d187/d187_router.hpp: OK
+compare-v1/e224/d168_mapper.hpp: OK
+compare-v1/e224/w2.hip: OK
+e09/kernels/runtime/src/hm_ml5/hm_ml5_loader.h: OK
+e09/kernels/runtime/src/hm_ml5/hm_ml5_loader.cpp: OK
+e09/kernels/runtime/src/hm_ml5/hm_ml5_json.h: OK
+g++ version: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+INFO payload_bytes=35094528 (limit 67108864) shards=3
+COUNTS boundaries owned=171/171/170 rows=1/2/1 170=r0/l170 171=r1/l0 341=r1/l170 342=r2/l0
+DUP routes=24 U=6 Cmax=4 rows=8/8/8 seals=8/7/7 (<=8 reuse)
+REFUTE naive_arena_swap rows_diff=2 (each record deep-valid) -> launch accepting wrong record refutes join
+STALE gen bump/finalize=reject midflight=block rollback_ABA=accept rollback_away=reject
+WRONG_RANK rankplan/header/cross-rank/partition all rejected; counts 171/171/170 intact
+CANCEL cancel=no_publish healthy_next cancel+err=fault_recover kerr=fault_recover exact_after
+BENCH window S=40 rows=16/16/8 hot_iters=300 hot_ns=117469.3 hot_rec_bytes=51840 full_iters=6 full_ns=181358123.2 scan_bytes=233968640 bytes_ratio=4513.3 ns_ratio=1543.9
+BENCH row S=1 hot_ns=2694.4 hot_bytes=1296 full_scan_ns=4523010.0 scan_bytes=5849216 verify_slot_ns=4608435.8 bytes_ratio=4513.3 ns_ratio=1678.7 verify_ns_ratio=1710.4
+BYTES formula pre=136 post=136 begin=1024 total=1296 scan=5849216 ratio=4513.3 meta~48B/row
+INFO vmhwm_kib=365512 (limit 665600)
+RESULT: PASS checks=10777
+clang++ version: clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+INFO payload_bytes=35094528 (limit 67108864) shards=3
+COUNTS boundaries owned=171/171/170 rows=1/2/1 170=r0/l170 171=r1/l0 341=r1/l170 342=r2/l0
+DUP routes=24 U=6 Cmax=4 rows=8/8/8 seals=8/7/7 (<=8 reuse)
+REFUTE naive_arena_swap rows_diff=2 (each record deep-valid) -> launch accepting wrong record refutes join
+STALE gen bump/finalize=reject midflight=block rollback_ABA=accept rollback_away=reject
+WRONG_RANK rankplan/header/cross-rank/partition all rejected; counts 171/171/170 intact
+CANCEL cancel=no_publish healthy_next cancel+err=fault_recover kerr=fault_recover exact_after
+BENCH window S=40 rows=16/16/8 hot_iters=300 hot_ns=51588.3 hot_rec_bytes=51840 full_iters=6 full_ns=180455906.2 scan_bytes=233968640 bytes_ratio=4513.3 ns_ratio=3498.0
+BENCH row S=1 hot_ns=1070.2 hot_bytes=1296 full_scan_ns=4507128.7 scan_bytes=5849216 verify_slot_ns=4545627.8 bytes_ratio=4513.3 ns_ratio=4211.4 verify_ns_ratio=4247.3
+BYTES formula pre=136 post=136 begin=1024 total=1296 scan=5849216 ratio=4513.3 meta~48B/row
+INFO vmhwm_kib=365452 (limit 665600)
+RESULT: PASS checks=10777
+INFO payload_bytes=35094528 (limit 67108864) shards=3
+COUNTS boundaries owned=171/171/170 rows=1/2/1 170=r0/l170 171=r1/l0 341=r1/l170 342=r2/l0
+DUP routes=24 U=6 Cmax=4 rows=8/8/8 seals=8/7/7 (<=8 reuse)
+REFUTE naive_arena_swap rows_diff=2 (each record deep-valid) -> launch accepting wrong record refutes join
+STALE gen bump/finalize=reject midflight=block rollback_ABA=accept rollback_away=reject
+WRONG_RANK rankplan/header/cross-rank/partition all rejected; counts 171/171/170 intact
+CANCEL cancel=no_publish healthy_next cancel+err=fault_recover kerr=fault_recover exact_after
+BENCH window S=40 rows=16/16/8 hot_iters=300 hot_ns=354002.4 hot_rec_bytes=51840 full_iters=6 full_ns=181227638.0 scan_bytes=233968640 bytes_ratio=4513.3 ns_ratio=511.9
+BENCH row S=1 hot_ns=2978.5 hot_bytes=1296 full_scan_ns=4514094.8 scan_bytes=5849216 verify_slot_ns=4672868.9 bytes_ratio=4513.3 ns_ratio=1515.6 verify_ns_ratio=1568.9
+BYTES formula pre=136 post=136 begin=1024 total=1296 scan=5849216 ratio=4513.3 meta~48B/row
+INFO vmhwm_kib=394896 (limit 665600)
+RESULT: PASS checks=10777
+scratch_kib_after_builds=8176 (limit 65536)
+MUTANT PASS arena_digest_off: FAIL [inversion] arena inversion rejected ArenaMismatch
+MUTANT PASS gen_off: FAIL [stale] stale publication rejected
+MUTANT PASS post_off: FAIL [stale] post-check stale
+MUTANT PASS owner_off: FAIL [wrong_rank] wrong-rank owner (er.rank) rejected
+MUTANT PASS cancel_publishes: FAIL [cancel] cancel gate false
+MUTANT PASS table_digest_off: FAIL [inversion] table inversion rejected DigestMismatch
+ALL D204 HOST CHECKS PASS

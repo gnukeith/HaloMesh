@@ -1,0 +1,85 @@
+D208 reproduce: bash work/d208/run.sh (self-locks limits/8, taskset -c 8)
+Q=/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1
+compiler: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+=== pinned input check ===
+inputs_used: OK; d189-hip.sha256: OK; d187/manifest.sha256: OK
+=== strict build (-std=c++20 -O3 -DNDEBUG -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror) ===
+compile warnings: 0
+=== run full matrix ===
+D208 scheduler matrix (N=1536 K=7168 G=224 top10; E4M3 finite acts)
+scenarios=28 (full replay on)
+E4M3 ACT: finite 254-code table, live_bits=3749100 nonzero=3515405 live_signed_zero=233695 dead=signed_zero
+
+PRICE TABLE (window-local wl vs independent force-row; sectors 32B; KiB=1024B)
+scenario                S win  seed win# run  4/2/1 mrg   ent   uniqSec  indepSec  unionSec  savedKB   netKB fav stageKB listU/listI-B
+rnd_s1371_S1_w4         1   4  1371    1  10  0/0/10  10    10    523416    523416    523416        0       0   N       0   960/  960
+rnd_s1371_S2_w4         2   4  1371    1  18  0/2/16  18    20    999960   1041504    999960     1298    1060   Y     238  1744/ 1920
+rnd_s1371_S4_w4         4   4  1371    1  34  0/6/28  34    40   1968984   2093448   1968984     3889    3176   Y     714  3312/ 3840
+rnd_s1371_S8_w4         8   4  1371    2  72  0/8/64  69    80   3958944   4191840   4021824     5313    4361   Y     952  6976/ 7680
+rnd_s1371_S16_w4       16   4  1371    4 148  0/12/136 129   160   7437480   8373456   8118240     7975    6548   Y    1428 14304/15360
+rnd_s1371_S8_w8         8   8  1371    1  69  0/11/58  69    80   3958944   4191840   3958944     7278    5969   Y    1309  6712/ 7680
+rnd_s1371_S16_w8       16   8  1371    2 138  0/21/118 129   160   7437480   8373456   7929024    13888   11391   Y    2499 13512/15360
+rnd_s37_S1_w4           1   4    37    1  10  0/0/10  10    10    524328    524328    524328        0       0   N       0   960/  960
+rnd_s37_S2_w4           2   4    37    1  20  0/0/20  20    20   1052568   1052568   1052568        0       0   N       0  1920/ 1920
+rnd_s37_S4_w4           4   4    37    1  38  0/2/36  38    40   2056704   2097648   2056704     1279    1041   Y     238  3664/ 3840
+rnd_s37_S8_w4           8   4    37    2  77  0/3/74  70    80   3988440   4201824   4138632     1974    1618   Y     357  7416/ 7680
+rnd_s37_S16_w4         16   4    37    4 152  0/8/144 128   160   7587480   8377752   8209008     5273    4321   Y     952 14656/15360
+rnd_s37_S8_w8           8   8    37    1  70  0/10/60  70    80   3988440   4201824   3988440     6668    5479   Y    1190  6800/ 7680
+rnd_s37_S16_w8         16   8    37    2 143  0/17/126 128   160   7587480   8377752   8017152    11268    9247   Y    2023 13864/15360
+shared_S1               1   4     0    1  10  0/0/10  10    10    521664    521664    521664        0       0   N       0   960/  960
+disjoint_S1             1   4     0    1  10  0/0/10  10    10    526128    526128    526128        0       0   N       0   960/  960
+shared_S2               2   4     0    1  10  0/10/0  10    20    838704   1051056    838704     6636    5446   Y    1190  1040/ 1920
+disjoint_S2             2   4     0    1  20  0/0/20  20    20   1044144   1044144   1044144        0       0   N       0  1920/ 1920
+shared_S4               4   4     0    1  10 10/0/0  10    40   1243704   2094912   1243704    26600   24222   Y    2380  1200/ 3840
+disjoint_S4             4   4     0    1  40  0/0/40  40    40   2089608   2089608   2089608        0       0   N       0  3840/ 3840
+shared_S8               8   8     0    1  10 20/0/0  20    80   1608456   4198680   2497992    53146   48391   Y    4760  2400/ 7680
+disjoint_S8             8   8     0    1  80  0/0/80  80    80   4205592   4205592   4205592        0       0   N       0  7680/ 7680
+shared_S16             16   8     0    2  20 40/0/0  40   160   1756824   8395944   4991184   106398   96889   Y    9520  4800/15360
+disjoint_S16           16   8     0    2 160  0/0/160 160   160   8376888   8376888   8376888        0       0   N       0 15360/15360
+boundary_S4             4   4     0    1  10 10/0/0  10    40   1249368   2091672   1249368    26322   23944   Y    2380  1200/ 3840
+boundary_S16           16   8     0    2  20 40/0/0  40   160   1756944   8388384   4986480   106309   96799   Y    9520  4800/15360
+mixed_S16_w4           16   4     0    4 100  0/12/96  98   120   5271744   6297696   6045984     7866    6439   Y    1428 10464/11520
+mixed_S16_w8           16   8     0    2  94  4/7/90  98   120   5271744   6297696   5811912    15180   13397   Y    1785  9848/11520
+
+MERGED ACROSS WINDOWS (only rows where merged jobs != window-local; "mrg" column above)
+scenario               jobsWL>MG  indepSec    mrgSec  savedKB   netKB fav
+rnd_s1371_S8_w4         72> 69   4191840   3958944     7278    5969   Y
+rnd_s1371_S16_w4       148>129   8373456   7698960    21078   17510   Y
+rnd_s1371_S16_w8       139>129   8373456   7698960    21078   17510   Y
+rnd_s37_S8_w4           77> 70   4201824   3988440     6668    5479   Y
+rnd_s37_S16_w4         152>128   8377752   7676664    21909   18222   Y
+rnd_s37_S16_w8         143>128   8377752   7676664    21909   18222   Y
+mixed_S16_w4           108> 98   6297696   5705880    18494   16592   Y
+mixed_S16_w8           101> 98   6297696   5705880    18494   16592   Y
+
+ASSEMBLY DETAIL mixed_S16_w8 (S=16 win=8 windows=2)
+  jobs union=101 [S4=4 S2=7 S1=90] entries=120 vs rows jobs=120
+  per-job list: hdr=24B + 8B/entry + 64B launch; total desc union=3384B rows=3840B launch union=6464B rows=7680B
+  staging: in/token=30464B (mask 896 + asc 896 + act 28672) copy=2x; y/token=6144B; peak panel S4=146432B (+LDS 8192B); total copy union=1827840B rows=0
+  sectors: union sum=5811912 uniqSeq=5271744 scale=1085952 nib=4725960; rows sum=6297696 scale=1290240 nib=5007456
+  lines: union raw=643.18MiB uniq=177.37MiB (4x nib line overfetch); rows raw=690.01MiB uniq=192.19MiB
+  LDS traffic union=11796480B rows=11796480B; unionOR extra=104M lane-ops; sched_ops union=952 rows=1028
+  read_cols sum(popcount union)=196915 (scale bytes/job=344064 nib bytes/read_col=768)
+
+RECURRING LIST OVERHEAD mixed_S16_w8: windows=2 wl jobs=101 desc+launch=3384+6464B ops=952 | merged jobs=98 desc+launch=3312+6272B ops=2470 | rows jobs=120 list=3840+7680B ops=1028
+  per-entry list wl=82.07B rows=96.00B; per-token stage copy=60928B; per S4 panel saved scale bytes=1032192B + dup nib sectors
+
+RANK BUCKETS boundary_S16 (spans 0..170 r0, 171..341 r1, 342..511 r2)
+  r0 runs=4 entries=32 jobs=8 [S4=8 S2=0 S1=0]
+  r1 runs=8 entries=64 jobs=16 [S4=16 S2=0 S1=0]
+  r2 runs=8 entries=64 jobs=16 [S4=16 S2=0 S1=0]
+
+RANK BUCKETS mixed_S16_w8 (spans 0..170 r0, 171..341 r1, 342..511 r2)
+  r0 runs=3 entries=13 jobs=5 [S4=2 S2=2 S1=1]
+  r1 runs=89 entries=99 jobs=92 [S4=1 S2=4 S1=87]
+  r2 runs=2 entries=8 jobs=4 [S4=1 S2=1 S1=2]
+NEG wrong-record job0: mismatched_rows_bits=6144 first=gslot=0 n=0 a=c796e0d3 b=471c9e02
+NEG swapped-route S4: mismatched_rows_bits=3072 first=gslot=0 n=0 a=c796e0d3 b=471c9e02
+NEG inverse order: slot=3f4a3d71 expert=00000000 rank=00000000
+NEG inverse FMA: y=[9.35209,-1.59378e+07] slot=cb401ef4 fma=cb401ef3
+
+GATE: entries/result mismatches=0 inv_rows=344064 y_rows=3317760
+REGIMES: favorable=19 neutral_or_worse=9 (favorable=net assembled bytes > 0)
+STATUS checks=3845 fails=0 PASS
+TIME wall=54.51 user=54.30 rss_kb=166412
+RUN_EXIT_CODE=0

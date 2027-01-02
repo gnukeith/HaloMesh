@@ -1,0 +1,19 @@
+|tensor|shape|ledger hm|synth hm|ledger csr|synth csr|ledger strips|synth strips|ledger DF11 bpw|synth DF11 bpw|residual bpw|BX16 bound bpw|synth BX16 bpw|
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|layers.0.attention.w_beta.weight|120x5632|17437|17437|139|139|15856|15856|10.7603|11.1936|+0.4333|11.2742|11.2742|
+|layers.0.attention.w_decay.weight|40x5632|8455|8455|97|97|6914|6914|10.8849|11.2560|+0.3710|11.3795|11.3795|
+|layers.12.attention.indexer.weights_proj.weight|8x5632|1255|1255|18|18|1137|1137|10.9474|11.3452|+0.3977|11.3636|11.3636|
+|layers.12.attention.indexer.wk.weight|128x5632|16820|16820|114|114|15475|15475|10.7234|11.1845|+0.4611|11.2536|11.2536|
+|layers.12.gate.weight|512x5632|69063|69063|505|505|63522|63522|10.7123|11.1797|+0.4674|11.2553|11.2553|
+|layers.12.routed_expert_down_proj.weight|1536x5632|212664|212664|1478|1478|195216|195216|10.7291|11.1787|+0.4496|11.2595|11.2595|
+|layers.12.routed_expert_up_proj.weight|5632x1536|190437|190437|1411|1411|176407|176407|10.9633|11.4354|+0.4721|11.2390|11.2390|
+|layers.12.shared_experts.w1.weight|7168x5632|8815872|8815872|6148932|6148932|1733639|1733639|11.8807|12.5327|+0.6520|12.8096|12.8096|
+|layers.12.shared_experts.w2.weight|5632x7168|8838478|8838478|7248760|7248760|4348584|4348584|12.0871|12.5855|+0.4984|12.8141|12.8141|
+|mtp_layers.0.attention.indexer.weights_proj.weight|8x5632|1376|1376|10|10|1240|1240|10.8963|11.3480|+0.4517|11.3864|11.3864|
+|mtp_layers.0.attention.indexer.wk.weight|128x5632|19414|19414|163|163|17697|17697|10.7568|11.1965|+0.4396|11.2827|11.2827|
+
+fully sampled tensors calibrated: 11
+DF11 residual, synth minus ledger: mean +0.4631 bpw, worst 0.6520 bpw
+BX16 b=3 bound minus ledger DF11: mean +0.5433 bpw, worst 0.9289 bpw
+BX16 on the synth tensor minus ledger DF11: mean +0.5433 bpw, worst 0.9289 bpw
+A positive residual means the synthesised histogram is harder than the real one, so the proxy is conservative for BX16 too.

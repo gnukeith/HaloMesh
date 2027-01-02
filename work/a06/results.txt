@@ -1,0 +1,12 @@
+
+cases=296 fails=0 (capacity-rejected cases are checked for state immutability)
+A bytes=3040721664 ring=979608960 journal=979608960 restore=498769920 comp_save=569954304 snap=7249920 comp_restore=5529600 launches=1593 replay_rows=43026
+T bytes=2051236224 retain=979608960 commit=492518400 comp_save=569954304 anchor=3624960 comp_commit=5529600 launches=988 replay_rows=0
+tail-only ring write variant: cases=296 fails=0
+multi-sequence isolation: cases=96 fails=0
+
+-- controls --
+T_no_anchor            caught=76/296 first=k3_accept p0=300 count=4 accept=0
+A_restore_off_by_one   caught=43/296 first=sweep p0=1255 count=255 accept=0
+T_commit_extra_row     caught=225/296 first=k3_accept p0=300 count=4 accept=0
+T_commit_reverse       caught=57/296 first=sweep p0=1129 count=129 accept=128

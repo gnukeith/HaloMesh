@@ -1,0 +1,82 @@
+D252 C20 rolling prefill downstream CPU consumer fixture
+codec win_pairs=65536 finite=64210 lat_rows=65536 signed_zero=ok all_raw_bf16=65536 page_write=ok ok=1 PASS
+case p127_c129_cr0            p0=127     cnt=129  cr=0 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=8454144 vis=16512 PASS
+case p127_c129_cr2            p0=127     cnt=129  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=14778368 vis=28864 PASS
+case p128_c129_cr2            p0=128     cnt=129  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=14811136 vis=28928 PASS
+case p191_c129_cr2            p0=191     cnt=129  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=16891904 vis=32992 PASS
+case p191_c64_cr1             p0=191     cnt=64   cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=- words=11517952 vis=22496 PASS
+case p128_c129_cr0            p0=128     cnt=129  cr=0 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=8454144 vis=16512 PASS
+case p191_c129_cr0            p0=191     cnt=129  cr=0 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=8454144 vis=16512 PASS
+case tail_c1                  p0=2048    cnt=1    cr=2 src=0 route=single   orig=ok c19=ok r191=ok r190=- words=327680 vis=640 PASS
+case tail_c2                  p0=2048    cnt=2    cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=655360 vis=1280 PASS
+case tail_c31                 p0=2048    cnt=31   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=10158080 vis=19840 PASS
+case tail_c32                 p0=2048    cnt=32   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=10485760 vis=20480 PASS
+case tail_c33                 p0=2048    cnt=33   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=10813440 vis=21120 PASS
+case tail_c48                 p0=2048    cnt=48   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=15728640 vis=30720 PASS
+case tail_c63                 p0=2048    cnt=63   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=20643840 vis=40320 PASS
+case tail_c64                 p0=2048    cnt=64   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=20971520 vis=40960 PASS
+case tail_c65                 p0=2048    cnt=65   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=21299200 vis=41600 PASS
+case tail_c97                 p0=2048    cnt=97   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=31784960 vis=62080 PASS
+case tail_c113                p0=2048    cnt=113  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=37027840 vis=72320 PASS
+case tail_c129                p0=2048    cnt=129  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=42270720 vis=82560 PASS
+case tail_c200                p0=2048    cnt=200  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=65536000 vis=128000 PASS
+case selected_cr2             p0=400000  cnt=8    cr=2 src=0 route=selected orig=ok c19=ok r191=ok r190=- words=2621440 vis=5120 PASS
+case selected_cr1             p0=400000  cnt=8    cr=1 src=3 route=selected orig=ok c19=ok r191=ok r190=- words=2621440 vis=5120 PASS
+case split_r2_405504          p0=405504  cnt=1024 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=335544320 vis=655360 PASS
+case roll_r2_405504           p0=405504  cnt=1024 cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=335544320 vis=655360 PASS
+case roll_r2_p409536          p0=409536  cnt=64   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=20971520 vis=40960 PASS
+case roll_r1_p409536          p0=409536  cnt=64   cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=20971520 vis=40960 PASS
+case single_p127              p0=127     cnt=1    cr=2 src=0 route=single   orig=ok c19=ok r191=ok r190=- words=98304 vis=192 PASS
+case single_p128              p0=128     cnt=1    cr=2 src=0 route=single   orig=ok c19=ok r191=ok r190=- words=98304 vis=192 PASS
+case single_p191              p0=191     cnt=1    cr=2 src=0 route=single   orig=ok c19=ok r191=ok r190=- words=114688 vis=224 PASS
+case single_p409599_r2        p0=409599  cnt=1    cr=2 src=0 route=single   orig=ok c19=ok r191=ok r190=- words=327680 vis=640 PASS
+case single_p409599_r1        p0=409599  cnt=1    cr=1 src=3 route=single   orig=ok c19=ok r191=ok r190=- words=327680 vis=640 PASS
+case fault_win_new_s255       p0=2048    cnt=128  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=41943040 vis=81920 PASS
+case fault_win_new_fp8nan     p0=2048    cnt=128  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=41943040 vis=81920 PASS
+case fault_win_halo_s255      p0=2048    cnt=128  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=41943040 vis=81920 PASS
+case fault_latent_batch_s0    p0=191     cnt=64   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=7847936 vis=15328 PASS
+case fault_split_selected     p0=330000  cnt=1024 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=335544320 vis=655360 PASS
+case fault_split_unselected   p0=330000  cnt=1024 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=335544320 vis=655360 PASS
+page_map_boundaries logical=8191/8192 ok=1 PASS
+map_boundaries shared=ok split=ok PASS
+consumer_boundaries good=1 extra=1 badidx=1 corrupt=1 alias=1 missed_flag=1 PASS
+case missing_first_page       p0=127     cnt=129  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=11731968 vis=22914 PASS
+case missing_first_page       p0=127     cnt=129  cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=- words=14778368 vis=28864 PASS
+case split_missing_page0      p0=330000  cnt=1024 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=304942592 vis=595591 PASS
+case seq_selected             p0=400000  cnt=64   cr=2 src=0 route=selected orig=ok c19=ok r191=ok r190=- words=20971520 vis=40960 PASS
+case seq_unselected           p0=400064  cnt=64   cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=20971520 vis=40960 PASS
+case seq_selected             p0=400128  cnt=64   cr=2 src=0 route=selected orig=ok c19=ok r191=ok r190=- words=20971520 vis=40960 PASS
+case seq_split_r2             p0=405504  cnt=1024 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=335544320 vis=655360 PASS
+case seq_ordinary_r1          p0=405504  cnt=1024 cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=335544320 vis=655360 PASS
+shared_routes arm=original split_ordinary=1 selected_unselected=1 PASS
+shared_routes arm=C19      split_ordinary=1 selected_unselected=1 PASS
+shared_routes arm=roll191  split_ordinary=1 selected_unselected=1 PASS
+case split_r2_tile1           p0=401408  cnt=4096 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=1342177280 vis=2621440 PASS
+case split_r2_tile2           p0=405504  cnt=4096 cr=2 src=0 route=split    orig=ok c19=ok r191=ok r190=- words=1342177280 vis=2621440 PASS
+tile_pair split_r2 cr=2 src=0 dist=0 tile_last_p=409599 ok=1 state_hash=b6edaa575171d264
+decode split_r2 cr=2 src=0 steps=1 p=409600  ring=1 pair=1 groups=204800 page_rows=4096 state_hash=e26c7ffbc68bd17f PASS
+decode split_r2 cr=2 src=0 steps=2 p=409601  ring=1 pair=1 groups=204801 page_rows=4097 state_hash=460f7257c9d1d434 PASS
+decode split_r2 cr=2 src=0 steps=8 p=409607  ring=1 pair=1 groups=204804 page_rows=4100 state_hash=604a3f21baa816d8 PASS
+case roll_r1_tile1            p0=401408  cnt=4096 cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=1342177280 vis=2621440 PASS
+case roll_r1_tile2            p0=405504  cnt=4096 cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=1342177280 vis=2621440 PASS
+tile_pair roll_r1 cr=1 src=3 dist=0 tile_last_p=409599 ok=1 state_hash=fa399a6680fada88
+decode roll_r1 cr=1 src=3 steps=1 p=409600  ring=1 pair=1 groups=409601 page_rows=8193 state_hash=3ffef9aafb0674bb PASS
+decode roll_r1 cr=1 src=3 steps=2 p=409601  ring=1 pair=1 groups=409602 page_rows=8194 state_hash=5d08e0dcec31e3f2 PASS
+decode roll_r1 cr=1 src=3 steps=8 p=409607  ring=1 pair=1 groups=409608 page_rows=8200 state_hash=1965ac98ed38a926 PASS
+case roll_r2_dist_tile1       p0=401408  cnt=4096 cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=1342177280 vis=2621440 PASS
+case roll_r2_dist_tile2       p0=405504  cnt=4096 cr=2 src=0 route=roll     orig=ok c19=ok r191=ok r190=REJECTED words=1342177280 vis=2621440 PASS
+tile_pair roll_r2_dist cr=2 src=0 dist=1 tile_last_p=409599 ok=1 state_hash=b6edaa575171d264
+decode roll_r2_dist cr=2 src=0 steps=1 p=409600  ring=1 pair=1 groups=204800 page_rows=4096 state_hash=e26c7ffbc68bd17f PASS
+decode roll_r2_dist cr=2 src=0 steps=2 p=409601  ring=1 pair=1 groups=204801 page_rows=4097 state_hash=460f7257c9d1d434 PASS
+decode roll_r2_dist cr=2 src=0 steps=8 p=409607  ring=1 pair=1 groups=204804 page_rows=4100 state_hash=604a3f21baa816d8 PASS
+case batch_decode_sel         p0=409600  cnt=2    cr=1 src=3 route=selected orig=ok c19=ok r191=ok r190=- words=655360 vis=1280 PASS
+case batch_decode_unsel       p0=409600  cnt=2    cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=- words=655360 vis=1280 PASS
+case batch_decode_sel         p0=409600  cnt=8    cr=1 src=3 route=selected orig=ok c19=ok r191=ok r190=- words=2621440 vis=5120 PASS
+case batch_decode_unsel       p0=409600  cnt=8    cr=1 src=3 route=roll     orig=ok c19=ok r191=ok r190=- words=2621440 vis=5120 PASS
+traffic arm=original kernel_calls=1864 win_build=85 ring=85 pack=406 producer=644 remap=0 consumer=644 win_rows=118392 pick_rows=18340672 kv_write_bytes=18902081536 map_writes=23060288 map_write_bytes=92241152 page_groups=23467 page_rows=23467 page_write_bytes=8354252 rows=36920 visible_keys=22985225 words_compared=11768435200
+traffic arm=C19 kernel_calls=1872 win_build=85 ring=85 pack=406 producer=428 remap=224 consumer=644 win_rows=90960 pick_rows=12514520 kv_write_bytes=12908011520 map_writes=24589520 map_write_bytes=98358080 page_groups=23467 page_rows=23467 page_write_bytes=8354252 rows=36920 visible_keys=22985223 words_compared=11768434176
+traffic arm=roll191 kernel_calls=1872 win_build=85 ring=85 pack=406 producer=428 remap=224 consumer=644 win_rows=47588 pick_rows=12514520 kv_write_bytes=12863598592 map_writes=24589520 map_write_bytes=98358080 page_groups=23467 page_rows=23467 page_write_bytes=8354252 rows=36920 visible_keys=22985223 words_compared=11768434176
+traffic arm=roll190 kernel_calls=298 win_build=18 ring=18 pack=226 producer=18 remap=0 consumer=18 win_rows=3438 pick_rows=491520 kv_write_bytes=506836992 map_writes=638976 map_write_bytes=2555904 page_groups=14284 page_rows=14284 page_write_bytes=5085104 rows=18 visible_keys=18 words_compared=9216
+roll190_first_reject=window_slot_alias row=189 col=0 detail=0 word_mismatch=1 rows=1
+device_time=unknown_host_only_no_device_claim
+RESULT checks=134 fails=0 PASS

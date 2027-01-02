@@ -1,0 +1,277 @@
+== anchors (a149/d163 exact law reproduction) ==
+bfs2_queue=4.639308
+skew p0=0.278175 p1=0.684200 top2=0.962375 overlap=0.287338 U2=4.506584 raw=1.403190 rank2=3.166544 bfs2=4.647719
+plateau8 exactq=24.688050 star8=1.982569 star31=1.982964 P(top8)=0.982569
+peaked exactq=18.667400
+overconf exactq=2.863060
+flat_oracle exactq=32.000000 star31=1.030273
+== routing / V-shape anchors (d179 source formulas) ==
+  m= 32 spread trav=193 lds=633 pad=0 launches=8 memset=0 grouped=0 OK
+  m= 63 spread trav=379 lds=1243 pad=0 launches=8 memset=0 grouped=0 OK
+  m= 64 spread trav=385 lds=1261 pad=0 launches=8 memset=0 grouped=0 OK
+  m= 65 spread trav=386 lds=545101 pad=5754 launches=9 memset=1 grouped=1 OK
+  m=126 spread trav=386 lds=545101 pad=5388 launches=9 memset=1 grouped=1 OK
+  m= 32 hot6   trav=7 lds=375 pad=0 launches=8 memset=0 grouped=0 OK
+  m= 64 hot6   trav=7 lds=739 pad=0 launches=8 memset=0 grouped=0 OK
+  m= 65 hot6   trav=32 lds=49501 pad=90 launches=9 memset=1 grouped=1 OK
+  m=126 hot6   trav=50 lds=74701 pad=12 launches=9 memset=1 grouped=1 OK
+  V caps: kSpecMaxRows=513, kSpecBatchRows=576, kSpecMaxDrafts=512, grouped_min=65, attention tree gate p.m<=16, learned drafter<=9 rows (S=1)/7 (S>1 full).
+  branch/tree: hypothetical at S=1 m<=16 (kernel gate), source-unattainable m>16 (no tree plan wiring, forward.cpp pa.tree=nullptr).
+  first unattainable requested shapes: S=1 R32 branch; S=1 R32 learned (<=9 rows); S=4 R32 suffix under default spec_max_active=3 (17 rows); S=8 R73 (>576 rows).
+
+== core skew_flat8: raw expected commits and reference cost-matched ==
+reference weights scaled by 1/20; lambda=1 objective = E - C_ref (arbitrary units, NOT timing)
+R= 8 raw(qrank): chain E=3.901870 single E=3.901870 forkC=None l=(0,0) tok=None | lam1: chain E=3.901870 single E=3.901870 forkC=None
+R=12 raw(qrank): chain E=4.285770 single E=4.345609 forkC=0 l=(4,7) tok=(0, 1) | lam1: chain E=4.285770 single E=4.345609 forkC=0
+R=16 raw(qrank): chain E=4.426545 single E=4.737226 forkC=0 l=(6,9) tok=(0, 1) | lam1: chain E=4.426545 single E=4.737226 forkC=0
+R=32 raw(qrank): chain E=4.506584 single E=5.257598 forkC=0 l=(14,17) tok=(0, 1) | lam1: chain E=4.506584 single E=5.253533 forkC=0
+R=63 raw(qrank): chain E=4.508058 single E=5.336788 forkC=0 l=(29,33) tok=(0, 1) | lam1: chain E=4.508058 single E=5.336620 forkC=0
+pure target-only single-fork raw E (no U2): R16=3.885864 R32=4.039661
+
+== key schedule cost breakdowns (reference weights, S=1, filtered, spread) ==
+U2 chain R16: E=4.426545 C=3.484511 E-C=0.942034 feat=(16, 0, 16, 16, 15, 0) | age=0.0330 proposal=0.0750 preparation=1.5786 communication=0.0500 verification=1.5420 correction=0.1338 delivery=0.0271 cleanup=0.0450
+   shape=d0:u2((0, 1))->d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:u2((0, 1))->d7:u2((0, 1))->d8:u2((0, 1))->d9:u2((0, 1))->d10:u2((0, 1))->d11:u2((0, 1))
+U2 chain R32: E=4.506584 C=5.383176 E-C=-0.876592 feat=(32, 0, 32, 32, 31, 0) | age=0.0410 proposal=0.1550 preparation=1.8805 communication=0.0600 verification=2.9218 correction=0.2123 delivery=0.0275 cleanup=0.0850
+   shape=d0:u2((0, 1))->d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:u2((0, 1))->d7:u2((0, 1))->d8:u2((0, 1))->d9:u2((0, 1))->d10:u2((0, 1))->d11:u2((0, 1))
+single-fork+U2 R16: E=4.737226 C=3.342895 E-C=1.394331 feat=(16, 1, 10, 9, 13, 0) | age=0.0550 proposal=0.1000 preparation=1.4456 communication=0.0550 verification=1.5420 correction=0.0716 delivery=0.0287 cleanup=0.0450
+   shape=d0:fork[0:d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:leaf,1:d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:u2((0, 
+single-fork+U2 R32: E=5.257598 C=5.011379 E-C=0.246220 feat=(32, 1, 18, 17, 29, 0) | age=0.0590 proposal=0.1800 preparation=1.5545 communication=0.0650 verification=2.9218 correction=0.1148 delivery=0.0313 cleanup=0.0850
+   shape=d0:fork[0:d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:u2((0, 1))->d7:u2((0, 1))->d8:u2((0, 1))->d9:u2((0, 1))->d10:u2((0, 1))->d11:u2((0, 1))->d12
+single-fork+U2 truncated R11: E=4.165746 C=2.727788 E-C=1.437958 feat=(11, 1, 10, 1, 8, 0) | age=0.0550 proposal=0.0750 preparation=1.3370 communication=0.0550 verification=1.1120 correction=0.0355 delivery=0.0258 cleanup=0.0325
+   shape=d0:u2((0, 1))->d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:u2((0, 1))->d7:u2((0, 1))->d8:fork[0:d9:leaf,1:d9:leaf]
+D163 best2 tree R16: E=3.816084 C=3.894077 E-C=-0.077993 feat=(16, 7, 5, 4, 0, 0) | age=0.2025 proposal=0.2500 preparation=1.6739 communication=0.0850 verification=1.5420 correction=0.0716 delivery=0.0241 cleanup=0.0450
+   shape=d0:fork[0:d1:fork[0:d2:fork[0:d3:leaf,1:d3:leaf],1:d2:fork[0:d3:leaf,1:d3:leaf]],1:d1:fork[0:d2:fork[0:d3:leaf,1:d3:det(0)->d4:leaf],1:d2:fork[0:d3:leaf,1:d3:leaf]]]
+D163 best2 tree R32: E=4.647719 C=6.334969 E-C=-1.687250 feat=(32, 15, 6, 5, 0, 0) | age=0.4030 proposal=0.5300 preparation=2.1099 communication=0.1350 verification=2.9218 correction=0.1220 delivery=0.0282 cleanup=0.0850
+   shape=d0:fork[0:d1:fork[0:d2:fork[0:d3:fork[0:d4:leaf,1:d4:leaf],1:d3:fork[0:d4:leaf,1:d4:leaf]],1:d2:fork[0:d3:fork[0:d4:leaf,1:d4:det(0)->d5:leaf],1:d3:fork[0:d4:leaf,1:d4:leaf]]],1:d1
+V max chain R=513 (kSpecMaxRows): raw E=4.508058 C=49.8877; lam1 E=4.508058 C=49.8877
+
+== truncation sweep under reference lambda=1 ==
+best chain trunc: R*=9 E=4.036337 C=2.656712 E-C=1.379626
+best single trunc: R*=11 E=4.165746 C=2.727788 E-C=1.437958 forkC=8 l=(1,1)
+  R= 4 chain E=2.854960 C=2.057370 E/C=1.3877 | single E=2.854960 C=2.057370 E/C=1.3877 forkC=None
+  R= 8 chain E=3.901870 C=2.537752 E/C=1.5375 | single E=3.901870 C=2.537752 E/C=1.5375 forkC=None
+  R=11 chain E=4.222405 C=2.893892 E/C=1.4591 | single E=4.165746 C=2.727788 E/C=1.5272 forkC=8
+  R=16 chain E=4.426545 C=3.484511 E/C=1.2703 | single E=4.737226 C=3.342895 E/C=1.4171 forkC=0
+  R=32 chain E=4.506584 C=5.383176 E/C=0.8372 | single E=5.253533 C=4.993354 E/C=1.0521 forkC=0
+
+== fork position sweep R=32 and R=16 (qrank, lambda=0 and lambda=1) ==
+R=16 lam=0 best fork depths: C=0 E=4.73723 Cst=3.34290 obj=4.73723 l=(6,9); C=1 E=4.62462 Cst=3.34269 obj=4.62462 l=(5,9); C=2 E=4.54305 Cst=3.32471 obj=4.54305 l=(5,8)
+R=16 lam=1 best fork depths: C=0 E=4.73723 Cst=3.34290 obj=1.39433 l=(6,9); C=1 E=4.61480 Cst=3.32462 obj=1.29018 l=(6,8); C=2 E=4.54305 Cst=3.32471 obj=1.21834 l=(5,8)
+R=32 lam=0 best fork depths: C=0 E=5.25760 Cst=5.01138 obj=5.25760 l=(14,17); C=1 E=5.08303 Cst=5.01062 obj=5.08303 l=(13,17); C=2 E=4.94799 Cst=4.99217 obj=4.94799 l=(13,16)
+R=32 lam=1 best fork depths: C=0 E=5.25353 Cst=4.99335 obj=0.26018 l=(15,16); C=1 E=5.07580 Cst=4.97458 obj=0.10121 l=(15,15); C=2 E=4.94483 Cst=4.97415 obj=-0.02932 l=(14,15)
+
+== cost-matched DP: max E under cost budget B (reference weights) ==
+  B=2.0: best chain_R3 E=2.383731 C=1.935405
+  B=2.5: best chain_R7 E=3.729071 C=2.418450
+  B=3.0: best single_R12_C0 E=4.345609 C=2.926890
+  B=3.5: best single_R17_C0 E=4.798996 C=3.439140
+  B=4.0: best single_R22_C0 E=5.040886 C=3.959100
+  B=5.0: best single_R32_C0 E=5.253533 C=4.993354
+  B=6.0: best single_R32_raw E=5.257598 C=5.011379
+
+== executable crossover thresholds (reference weights, lambda=1) ==
+
+-- cost-matched comparison: single-fork+U2 R32 vs U2 chain R32 --
+dE=0.751014 dC_ref=-0.371798 rate_ratio_E_per_C=1.2532
+dimension delta cost (A-B): age=+0.0180 proposal=+0.0250 preparation=-0.3260 communication=+0.0050 verification=+0.0000 correction=-0.0975 delivery=+0.0038 cleanup=+0.0000
+  tie w[prep_page_bytes]=3.369963e-05 (ref=5e-07, A wins below)
+  tie w[prep_trie_bytes]=0.0018114863 (ref=5e-07, A wins below)
+  tie w[prep_launches]=1.1278115 (ref=0.005, A wins below)
+  tie w[comm_branch]=1.1278115 (ref=0.005, A wins below)
+  tie w[age_branch]=1.1478115 (ref=0.025, A wins below)
+  tie w[prop_branch]=1.1478115 (ref=0.025, A wins below)
+  tie w[deliv_tokens]=1.5000607 (ref=0.005, A wins below)
+  tie w[corr_draws]=1.6279637 (ref=0.0025, A wins below)
+  fixed-overhead crossover F*=-7.614209 (E_A/(F+C_A) > E_B/(F+C_B) iff F > F*)
+
+-- cost-matched comparison: single-fork+U2 R16 vs U2 chain R16 --
+dE=0.310680 dC_ref=-0.141616 rate_ratio_E_per_C=1.1155
+dimension delta cost (A-B): age=+0.0220 proposal=+0.0250 preparation=-0.1330 communication=+0.0050 verification=+0.0000 correction=-0.0622 delivery=+0.0016 cleanup=+0.0000
+  tie w[prep_page_bytes]=2.3599924e-05 (ref=5e-07, A wins below)
+  tie w[prep_trie_bytes]=0.001508155 (ref=5e-07, A wins below)
+  tie w[prep_launches]=0.45729651 (ref=0.005, A wins below)
+  tie w[comm_branch]=0.45729651 (ref=0.005, A wins below)
+  tie w[age_branch]=0.47729651 (ref=0.025, A wins below)
+  tie w[prop_branch]=0.47729651 (ref=0.025, A wins below)
+  tie w[deliv_tokens]=1.4608257 (ref=0.005, A wins below)
+  tie w[corr_draws]=3.623489 (ref=0.0025, A wins below)
+  fixed-overhead crossover F*=-5.502244 (E_A/(F+C_A) > E_B/(F+C_B) iff F > F*)
+
+-- cost-matched comparison: single-fork+U2 R16 vs D163 best2 R32 --
+dE=0.089507 dC_ref=-2.992074 rate_ratio_E_per_C=1.9316
+dimension delta cost (A-B): age=-0.3480 proposal=-0.4300 preparation=-0.6643 communication=-0.0800 verification=-1.3798 correction=-0.0504 delivery=+0.0004 cleanup=-0.0400
+  tie w[prep_journal_bytes]=3.6977049e-05 (ref=5e-07, A wins below)
+  tie w[prep_q_bytes]=0.029631087 (ref=5e-07, A wins below)
+  tie w[age_depth]=0.77089527 (ref=0.0005, A wins below)
+  tie w[corr_draws]=3.5023073 (ref=0.0025, A wins below)
+  tie w[corr_residual_draws]=3.8983368 (ref=0.0025, A wins below)
+  tie w[deliv_tokens]=34.433439 (ref=0.005, A wins below)
+  fixed-overhead crossover F*=-161.700960 (E_A/(F+C_A) > E_B/(F+C_B) iff F > F*)
+
+-- cost-matched comparison: single-fork+U2 R32 vs D163 best2 R32 --
+dE=0.609879 dC_ref=-1.323591 rate_ratio_E_per_C=1.4300
+dimension delta cost (A-B): age=-0.3440 proposal=-0.3500 preparation=-0.5555 communication=-0.0700 verification=+0.0000 correction=-0.0072 delivery=+0.0030 cleanup=+0.0000
+  tie w[prep_journal_bytes]=8.1289063e-06 (ref=5e-07, A wins below)
+  tie w[prep_q_bytes]=0.0083344225 (ref=5e-07, A wins below)
+  tie w[age_depth]=0.1616225 (ref=0.0005, A wins below)
+  tie w[corr_draws]=1.2505369 (ref=0.0025, A wins below)
+  tie w[corr_residual_draws]=2.0608508 (ref=0.0025, A wins below)
+  tie w[deliv_tokens]=3.1752499 (ref=0.005, A wins below)
+  fixed-overhead crossover F*=-16.421681 (E_A/(F+C_A) > E_B/(F+C_B) iff F > F*)
+
+-- cost-matched comparison: single-fork+U2 truncated R11 vs U2 chain R32 --
+dE=-0.340838 dC_ref=-2.655389 rate_ratio_E_per_C=1.8242
+dimension delta cost (A-B): age=+0.0140 proposal=-0.0800 preparation=-0.5435 communication=-0.0050 verification=-1.8098 correction=-0.1769 delivery=-0.0017 cleanup=-0.0525
+  tie w[prep_trie_bytes]=0.011573251 (ref=5e-07, A wins below)
+  tie w[prep_launches]=2.3195502 (ref=0.005, A wins below)
+  tie w[comm_branch]=2.3195502 (ref=0.005, A wins below)
+  tie w[age_branch]=2.3395502 (ref=0.025, A wins below)
+  tie w[prop_branch]=2.3395502 (ref=0.025, A wins below)
+  fixed-overhead crossover F*=29.726512 (A wins rate iff F < F*)
+
+== threshold sweep verification (solver re-run around crossover) ==
+  metric=prop_branch analytic_pair_tie=0.477297 solver_flip=0.477297 PASS
+  metric=prep_trie_bytes analytic_pair_tie=0.001508 solver_flip=0.001508 PASS
+  fixed-pair check w[prop_branch]=0.47729551 obj_single-chain=+1e-06
+  fixed-pair check w[prop_branch]=0.47729751 obj_single-chain=-1e-06
+
+== multi-slot V shapes / dispatch cliff (S=1,2,4,8; spread) ==
+  S=1 R=16 m= 16 rows<=576 | spread grouped=0 trav=97 lds=None pad=0
+  S=1 R=32 m= 32 rows<=576 branch-unattainable | spread grouped=0 trav=193 lds=633 pad=0
+  S=1 R=63 m= 63 rows<=576 branch-unattainable | spread grouped=0 trav=379 lds=1243 pad=0
+  S=2 R=16 m= 32 rows<=576 | spread grouped=0 trav=193 lds=633 pad=0
+  S=2 R=32 m= 64 rows<=576 default-suffix-cap17(active>3) branch-unattainable | spread grouped=0 trav=385 lds=1261 pad=0
+  S=2 R=63 m=126 rows<=576 default-suffix-cap17(active>3) branch-unattainable | spread grouped=1 trav=386 lds=545101 pad=5388
+  S=4 R=16 m= 64 rows<=576 | spread grouped=0 trav=385 lds=1261 pad=0
+  S=4 R=32 m=128 rows<=576 default-suffix-cap17(active>3) branch-unattainable | spread grouped=1 trav=386 lds=545101 pad=5376
+  S=4 R=63 m=252 rows<=576 default-suffix-cap17(active>3) branch-unattainable | spread grouped=1 trav=388 lds=552597 pad=4632
+  S=8 R=16 m=128 rows<=576 | spread grouped=1 trav=386 lds=545101 pad=5376
+  S=8 R=32 m=256 rows<=576 default-suffix-cap17(active>3) branch-unattainable | spread grouped=1 trav=388 lds=552597 pad=4608
+  S=8 R=63 m=504 rows<=576 default-suffix-cap17(active>3) branch-unattainable | spread grouped=1 trav=392 lds=567589 pad=3120
+  S=1 R=16 chain E_step=4.4265 C_step=3.4845 | single E_step=4.7372 C_step=3.3429
+  S=1 R=32 chain E_step=4.5066 C_step=5.3832 | single E_step=5.2535 C_step=4.9934
+  S=1 R=63 chain E_step=4.5081 C_step=9.0574 | single E_step=5.3366 C_step=8.2051
+  S=2 R=16 chain E_step=8.8531 C_step=5.4521 | single E_step=9.4140 C_step=5.1358
+  S=2 R=32 chain E_step=9.0132 C_step=9.2376
+  S=2 R=63 chain E_step=9.0161 C_step=18.0035
+
+== adversarial prefix-dependent distributions ==
+-- miss_prone_root --
+  R= 8 qrank  chain E=2.86013 C=2.5352 obj=0.3249 | single E=3.50694 C=2.5139 obj=0.9930 forkC=1 l=(1,5)
+  R= 8 oracle chain E=5.43448 C=2.5503 obj=2.8841 | single E=5.43448 C=2.5503 obj=2.8841 forkC=None l=(0,0)
+  R=16 qrank  chain E=2.88865 C=3.4776 obj=-0.5889 | single E=3.61713 C=3.3042 obj=0.3129 forkC=1 l=(7,7)
+  R=16 oracle chain E=7.74993 C=3.5097 obj=4.2402 | single E=7.56748 C=3.2280 obj=4.3395 forkC=13 l=(1,1)
+  R=32 qrank  chain E=2.88889 C=5.3755 obj=-2.4867 | single E=3.64422 C=4.9684 obj=-1.3242 forkC=1 l=(15,15)
+  R=32 oracle chain E=9.17571 C=5.4183 obj=3.7574 | single E=9.14190 C=4.7676 obj=4.3743 forkC=29 l=(1,1)
+-- adv_plateau_Qtop2 --
+  R= 8 qrank  chain E=1.33331 C=2.5194 obj=-1.1860 | single E=1.33325 C=2.4239 obj=-1.0907 forkC=5 l=(1,1)
+  R= 8 oracle chain E=1.33331 C=2.5194 obj=-1.1860 | single E=1.33325 C=2.4239 obj=-1.0907 forkC=5 l=(1,1)
+  R=16 qrank  chain E=1.33333 C=3.4614 obj=-2.1281 | single E=1.33333 C=3.1810 obj=-1.8477 forkC=13 l=(1,1)
+  R=16 oracle chain E=1.33333 C=3.4614 obj=-2.1281 | single E=1.33333 C=3.1810 obj=-1.8477 forkC=13 l=(1,1)
+  R=32 qrank  chain E=1.33333 C=5.3594 obj=-4.0260 | single E=1.33333 C=4.7089 obj=-3.3756 forkC=29 l=(1,1)
+  R=32 oracle chain E=1.33333 C=5.3594 obj=-4.0260 | single E=1.33333 C=4.7089 obj=-3.3756 forkC=29 l=(1,1)
+-- late_pivot_D2 --
+  R= 8 qrank  chain E=3.75001 C=2.5368 obj=1.2132 | single E=4.48348 C=2.4987 obj=1.9847 forkC=2 l=(1,4)
+  R= 8 oracle chain E=6.73159 C=2.5548 obj=4.1768 | single E=6.73159 C=2.5548 obj=4.1768 forkC=None l=(0,0)
+  R=16 qrank  chain E=3.78102 C=3.4793 obj=0.3017 | single E=4.58995 C=3.3071 obj=1.2829 forkC=2 l=(6,7)
+  R=16 oracle chain E=11.19747 C=3.5303 obj=7.6671 | single E=11.19747 C=3.5303 obj=7.6671 forkC=None l=(0,0)
+  R=32 qrank  chain E=3.78116 C=5.3772 obj=-1.5961 | single E=4.60511 C=4.9711 obj=-0.3660 forkC=2 l=(14,15)
+  R=32 oracle chain E=16.12577 C=5.4652 obj=10.6606 | single E=15.92348 C=4.8132 obj=11.1102 forkC=29 l=(1,1)
+-- late_pivot_D8 --
+  R= 8 qrank  chain E=6.73159 C=2.5548 obj=4.1768 | single E=6.73159 C=2.5548 obj=4.1768 forkC=None l=(0,0)
+  R= 8 oracle chain E=6.73159 C=2.5548 obj=4.1768 | single E=6.73159 C=2.5548 obj=4.1768 forkC=None l=(0,0)
+  R=16 qrank  chain E=8.07177 C=3.5102 obj=4.5616 | single E=8.65676 C=3.3214 obj=5.3354 forkC=8 l=(1,6)
+  R=16 oracle chain E=11.19747 C=3.5303 obj=7.6671 | single E=11.19747 C=3.5303 obj=7.6671 forkC=None l=(0,0)
+  R=32 qrank  chain E=8.07766 C=5.4082 obj=2.6694 | single E=8.68302 C=4.9496 obj=3.7335 forkC=8 l=(11,12)
+  R=32 oracle chain E=16.12577 C=5.4652 obj=10.6606 | single E=15.92348 C=4.8132 obj=11.1102 forkC=29 l=(1,1)
+-- late_pivot_D16 --
+  R= 8 qrank  chain E=6.73159 C=2.5548 obj=4.1768 | single E=6.73159 C=2.5548 obj=4.1768 forkC=None l=(0,0)
+  R= 8 oracle chain E=6.73159 C=2.5548 obj=4.1768 | single E=6.73159 C=2.5548 obj=4.1768 forkC=None l=(0,0)
+  R=16 qrank  chain E=11.19747 C=3.5303 obj=7.6671 | single E=11.19747 C=3.5303 obj=7.6671 forkC=None l=(0,0)
+  R=16 oracle chain E=11.19747 C=3.5303 obj=7.6671 | single E=11.19747 C=3.5303 obj=7.6671 forkC=None l=(0,0)
+  R=32 qrank  chain E=12.09046 C=5.4372 obj=6.6533 | single E=12.48856 C=4.9090 obj=7.5795 forkC=16 l=(7,8)
+  R=32 oracle chain E=16.12577 C=5.4652 obj=10.6606 | single E=15.92348 C=4.8132 obj=11.1102 forkC=29 l=(1,1)
+-- late pivot fork position tracking (qrank, R=32, lam=1) --
+  D= 1 best forkC=1 l=(15,15) E=3.79486 C=4.9648 obj=-1.1699
+  D= 2 best forkC=2 l=(14,15) E=4.60511 C=4.9711 obj=-0.3660
+  D= 4 best forkC=4 l=(13,14) E=6.10606 C=4.9650 obj=1.1411
+  D= 8 best forkC=8 l=(11,12) E=8.68302 C=4.9496 obj=3.7335
+  D=16 best forkC=16 l=(7,8) E=12.48856 C=4.9090 obj=7.5795
+  D=31 best forkC=29 l=(1,1) E=15.92348 C=4.8132 obj=11.1102
+-- minimax single-fork R=32 over late_pivot D={1,2,4,8,16,31} (qrank) --
+  minimax schedule (from D=1): worst_obj=-1.16992 per_D_E=3.795,3.795,3.795,3.795,3.795,3.795 per_D_obj=-1.170,-1.170,-1.170,-1.170,-1.170,-1.170
+
+== hypothetical <=16-row tree DP (attention gate m<=16, V has no tree plan wiring) ==
+  adv_plateau_Qtop2 tree R9 lam=0 E=2.00000 C=2.5149 obj=2.0000 feat=(9, 1, 2, 1, 0, 0) shape=d0:fork[0:d1:leaf,1:d1:leaf,2:d1:leaf,3:d1:leaf,4:d1:leaf,5:d1:leaf,6:d1:leaf,7:d1:leaf]
+  adv_plateau_Qtop2 tree R9 lam=1 E=2.00000 C=2.5149 obj=-0.5149 feat=(9, 1, 2, 1, 0, 0) shape=d0:fork[0:d1:leaf,1:d1:leaf,2:d1:leaf,3:d1:leaf,4:d1:leaf,5:d1:leaf,6:d1:leaf,7:d1:leaf]
+  skew tree R9 lam=0 E=4.03634 C=2.6567 obj=4.0363 feat=(9, 0, 9, 9, 8, 0)
+  skew tree R9 lam=1 E=3.94277 C=2.5364 obj=1.4064 feat=(9, 1, 8, 1, 6, 0)
+  skew tree R12 lam=0 E=4.34561 C=2.9269 obj=4.3456 feat=(12, 1, 8, 7, 9, 0)
+  skew tree R12 lam=1 E=4.34561 C=2.9269 obj=1.4187 feat=(12, 1, 8, 7, 9, 0)
+  skew tree R16 lam=1 E=4.73723 C=3.3429 obj=1.3943 feat=(16, 1, 10, 9, 13, 0)
+-- miss_prone_root truncation sweep (qrank, lam=1) --
+  R= 1 chain E=1.00000 C=1.6875 obj=-0.6875 | single E=1.00000 C=1.6875 obj=-0.6875 forkC=None
+  R= 2 chain E=1.85000 C=1.8169 obj=0.0331 | single E=1.85000 C=1.8169 obj=0.0331 forkC=None
+  R= 4 chain E=2.57463 C=2.0608 obj=0.5138 | single E=2.65750 C=2.0556 obj=0.6019 forkC=1
+  R= 8 chain E=2.86013 C=2.5352 obj=0.3249 | single E=3.50694 C=2.5139 obj=0.9930 forkC=1
+  R=12 chain E=2.88626 C=3.0065 obj=-0.1203 | single E=3.58875 C=2.9094 obj=0.6794 forkC=1
+  R=16 chain E=2.88865 C=3.4776 obj=-0.5889 | single E=3.61713 C=3.3042 obj=0.3129 forkC=1
+
+== EOS cases (skew and miss-prone root) ==
+  skew eos=0.10 R=16 chain E=3.96527 C=3.4811 | single E=4.08731 C=3.3198 forkC=0
+  skew eos=0.10 R=32 chain E=4.00532 C=5.3794 | single E=4.43110 C=4.9868 forkC=0
+  skew eos=0.30 R=16 chain E=3.05880 C=3.4744 | single E=3.05613 C=3.1939 forkC=13
+  skew eos=0.30 R=32 chain E=3.06430 C=5.3724 | single E=3.06430 C=4.7219 forkC=29
+  miss_prone_root eos=0.10 R=16 chain E=2.84595 C=3.4773 | single E=3.39592 C=3.3022 forkC=1
+  miss_prone_root eos=0.10 R=32 chain E=2.84615 C=5.3752 | single E=3.41829 C=4.9663 forkC=1
+  miss_prone_root eos=0.30 R=16 chain E=2.50525 C=3.4747 | single E=2.68852 C=3.2964 forkC=1
+  miss_prone_root eos=0.30 R=32 chain E=2.50538 C=5.3727 | single E=2.50538 C=4.7222 forkC=29
+  skew eos=0.1 R16: no-EOS schedule under EOS E=4.10451 C=3.33792 obj=0.76659 | EOS-aware E=4.08731 C=3.31977 obj=0.76754 obj_gain=0.00095
+
+== censored output lengths L (skew, qrank, lam=1) ==
+  L= 1 rows<=L: chain E=1.00000 C=1.6875 | single E=1.00000 C=1.6875 forkC=None
+  L= 2 rows<=L: chain E=1.77818 C=1.8122 | single E=1.77818 C=1.8122 forkC=None
+  L= 4 rows<=L: chain E=2.85496 C=2.0574 | single E=2.85496 C=2.0574 forkC=None
+  L= 8 rows<=L: chain E=3.90187 C=2.5378 | single E=3.90187 C=2.5378 forkC=None
+  L=16 rows<=L: chain E=4.42655 C=3.4845 | single E=4.73723 C=3.3429 forkC=0
+  L=32 rows<=L: chain E=4.50658 C=5.3832 | single E=5.25353 C=4.9934 forkC=0
+  L=8: optimal R8 chain C=2.5378 E=3.90187; uncensored R32 chain C=5.3832 (wasted rows cost delta=2.8454)
+
+== ordinary greedy target cases (zero RNG draws, deterministic) ==
+  greedy token1-path R=8 qrank: chain E=1.9922 C=2.5143 draws=0.00 | single E=2.9688 C=2.5112 forkC=0
+  greedy token1-path R=8 oracle: chain E=8.0000 C=2.5443 draws=0.00 | single E=8.0000 C=2.5443 forkC=None
+  greedy token1-path R=16 qrank: chain E=2.0000 C=3.4564 draws=0.00 | single E=2.9922 C=3.3004 forkC=0
+  greedy token1-path R=16 oracle: chain E=16.0000 C=3.5264 draws=0.00 | single E=16.0000 C=3.5264 forkC=None
+  greedy pivot D=4 R16 qrank: chain E=5.9995 single E=6.9688 forkC=4
+  greedy pivot D=4 R16 oracle: chain E=16.0000 single E=16.0000 forkC=None
+  sampled skew R16 raw: chain E=4.42655 single E=4.73723 (not a greedy path claim)
+
+== greedy selector loser (retained case) ==
+  retained case: dist=skew mode=qrank family=single R=10 lam=1.0
+  greedy: E=4.061002 C=2.650206 obj=1.410795 rows=10 forks=1 shape=d0:u2((0, 1))->d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:fork[0:d7:leaf,1:d7:u2((0, 1))->d8:leaf]
+  DP    : E=4.068167 C=2.632849 obj=1.435318 forks=1 shape=d0:u2((0, 1))->d1:u2((0, 1))->d2:u2((0, 1))->d3:u2((0, 1))->d4:u2((0, 1))->d5:u2((0, 1))->d6:u2((0, 1))->d7:fork[0:d8:leaf,1:d8:leaf]
+  DP dominates greedy: dE=+0.007166 dC=-0.017357 dobj=+0.024523
+
+== exhaustive small enumeration validation ==
+
+== exhaustive small enumeration validation ==
+  skew qrank chain R=5 lam=0.000 shapes=81 ex_obj=3.221659 dp_obj=3.221659 PASS
+  skew qrank single R=5 lam=0.000 shapes=189 ex_obj=3.221659 dp_obj=3.221659 PASS
+  skew qrank tree R=4 lam=0.000 shapes=46 ex_obj=2.854960 dp_obj=2.854960 PASS
+  skew qrank chain R=5 lam=0.100 shapes=81 ex_obj=3.003818 dp_obj=3.003818 PASS
+  skew qrank single R=5 lam=0.100 shapes=189 ex_obj=3.003818 dp_obj=3.003818 PASS
+  skew qrank tree R=4 lam=0.100 shapes=46 ex_obj=2.649223 dp_obj=2.649223 PASS
+  skew qrank chain R=5 lam=1.000 shapes=81 ex_obj=1.043256 dp_obj=1.043256 PASS
+  skew qrank single R=5 lam=1.000 shapes=189 ex_obj=1.043256 dp_obj=1.043256 PASS
+  skew qrank tree R=4 lam=1.000 shapes=46 ex_obj=0.797590 dp_obj=0.797590 PASS
+  skew oracle single R=6 lam=0.000 shapes=2304 ex_obj=3.507014 dp_obj=3.507014 PASS
+  skew oracle tree R=5 lam=0.000 shapes=461 ex_obj=3.221659 dp_obj=3.221659 PASS
+  miss oracle single R=5 lam=0.000 shapes=448 ex_obj=3.923150 dp_obj=3.923150 PASS
+  pivot2 oracle tree R=5 lam=0.000 shapes=461 ex_obj=4.524381 dp_obj=4.524381 PASS
+  skew oracle single R=6 lam=1.000 shapes=2304 ex_obj=1.208305 dp_obj=1.208305 PASS
+  skew oracle tree R=5 lam=1.000 shapes=461 ex_obj=1.043256 dp_obj=1.043256 PASS
+  miss oracle single R=5 lam=1.000 shapes=448 ex_obj=1.737415 dp_obj=1.737415 PASS
+  pivot2 oracle tree R=5 lam=1.000 shapes=461 ex_obj=2.339392 dp_obj=2.339392 PASS
+EXHAUSTIVE checks=17 failures=0
+
+ALL CHECKS PASSED (L1 math + L2 deterministic cost-model DP; no timing claim)

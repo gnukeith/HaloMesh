@@ -1,0 +1,42 @@
+mc8 Engram gather prep cost -- DEV CPU, NOT the target
+rank=1 cols=2,5,9,12,15,16,19,22
+reps=200 chunk_rows=256 rows_per_block=15
+no NVMe, no target, no model payload; host-side cost only
+
+rows=8192 layer=0 chunks=32 blocks=65296
+  source      per_step_ns: hash=    401823 build=   105745 sort_req=   2750972 group=    974788 sort_blk=  3427762
+  source      first_submittable_ns mean=   7661260 min=   7128363  total_ns=   7661279
+  incremental per_step_ns: hash=    403121 build=    28684 sort_req=   1891020 group=   2955117 sort_blk=   260041
+  incremental first_submittable_ns mean=    144320 min=    130136  total_ns=   5541903
+  first_submittable_ratio source/incremental = 53.09
+  total_work_ratio      source/incremental = 1.382
+  submitted_block_order_identical = yes (asserted every rep)
+
+rows=8192 layer=1 chunks=32 blocks=65277
+  source      per_step_ns: hash=    399144 build=   105417 sort_req=   2686870 group=    905410 sort_blk=  3324526
+  source      first_submittable_ns mean=   7421543 min=   6931200  total_ns=   7421563
+  incremental per_step_ns: hash=    400759 build=    28260 sort_req=   1883688 group=   2682623 sort_blk=   255964
+  incremental first_submittable_ns mean=    142785 min=    130377  total_ns=   5255087
+  first_submittable_ratio source/incremental = 51.98
+  total_work_ratio      source/incremental = 1.412
+  submitted_block_order_identical = yes (asserted every rep)
+
+rows=512 layer=0 chunks=2 blocks=4096
+  source      per_step_ns: hash=     25018 build=     3445 sort_req=    117658 group=     38938 sort_blk=   105258
+  source      first_submittable_ns mean=    290427 min=    271494  total_ns=    290445
+  incremental per_step_ns: hash=     25079 build=     1710 sort_req=    109958 group=    102842 sort_blk=    14699
+  incremental first_submittable_ns mean=    128695 min=    119656  total_ns=    254554
+  first_submittable_ratio source/incremental = 2.26
+  total_work_ratio      source/incremental = 1.141
+  submitted_block_order_identical = yes (asserted every rep)
+
+rows=512 layer=1 chunks=2 blocks=4096
+  source      per_step_ns: hash=     24845 build=     3412 sort_req=    118081 group=     39048 sort_blk=   114828
+  source      first_submittable_ns mean=    300345 min=    285830  total_ns=    300363
+  incremental per_step_ns: hash=     24848 build=     1721 sort_req=    110862 group=    102919 sort_blk=    14991
+  incremental first_submittable_ns mean=    127803 min=    120569  total_ns=    255622
+  first_submittable_ratio source/incremental = 2.35
+  total_work_ratio      source/incremental = 1.175
+  submitted_block_order_identical = yes (asserted every rep)
+
+DONE

@@ -1,0 +1,45 @@
+X08 two-leaf verify differential (host, patched production sources)  [MUTANT: sibling left visible]
+[1] opt-in gate word
+    gate word for depth 3 = 0x0000013a
+[2] planner preconditions and the fail-closed device gate
+[3] production rows untouched by the patch
+[4] ancestry, sibling exclusion and the production tree mask
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+  FAIL  alt row must resolve its own window KV
+  FAIL  alt row must not see the sibling's window KV
+  FAIL  sibling exclusion must change the alt row's key set
+[5] fork step versus production step, per outcome
+    cases=1152 primary=51 alt=21 fork_miss=648 early=432 context_comparisons=5781
+[6] cross-session collision controls
+[7] row and pass accounting (analytic; no hardware claim)
+    extra row: allreduce 409600 B + head 517120 B = 926720 B
+    row-scaled bytes are charged in full on every step, taken or not.
+    active weight bytes per pass are NOT derivable from these sources (needs the model manifest), so no speedup ratio is claimed here.
+    V=2   fork pass:  3 rows.  production pass:  2 rows.  alt branch saves the next pass.
+    V=4   fork pass:  5 rows.  production pass:  4 rows.  alt branch saves the next pass.
+    V=8   fork pass:  9 rows.  production pass:  8 rows.  alt branch saves the next pass.
+    V=15  fork pass: 16 rows.  production pass: 15 rows.  alt branch saves the next pass.
+    falsifiable condition: P(alt) * (cost of one decode pass) > (cost of one extra row).
+
+checks=14437 failures=48
+RESULT: FAIL

@@ -1,0 +1,16 @@
+Traceback (most recent call last):
+  File "/workspace/HaloMesh/work/d236/consumer/validate_frames_v5.py", line 2237, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/workspace/HaloMesh/work/d236/consumer/validate_frames_v5.py", line 2177, in main
+    runs.append(check_run(run, run_frames, rep, snapshot))
+                ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/HaloMesh/work/d236/consumer/validate_frames_v5.py", line 1318, in check_run
+    cross_check_run(run, terminal, groups, step_frames, record_slots, record_gens,
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                    rep, state)
+                    ^^^^^^^^^^^
+  File "/workspace/HaloMesh/work/d236/consumer/validate_frames_v5.py", line 1568, in cross_check_run
+    for lineno, raw, obj in frames:
+                            ^^^^^^
+NameError: name 'frames' is not defined

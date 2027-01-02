@@ -1,0 +1,21 @@
+
+=== cold arrival: 8 sessions at 409,600 tokens plus one 409,600-token prefill ===
+Cost model: time = max(prefill compute floor, bytes/BW). BW calibrated so an
+8-session decode step reproduces the archived 8.64 tok/s slowest stream.
+These are model outputs, not measurements.
+
+prefill chunk 4096 rows, 100 chunks, floor 2.85 s/chunk, BW 99.4 GB/s
+v8 ordered (serialised)    wall   296.8 s  slowest  0.337 tok/s  aggregate   2.695 tok/s  ITL p50  2.968 p99  2.968 s  worst 10s window     4 tok
+two lanes (overlapped)     wall   285.0 s  slowest  0.351 tok/s  aggregate   2.807 tok/s  ITL p50  2.850 p99  2.850 s  worst 10s window     4 tok
+co-resident (merged)       wall   285.0 s  slowest  0.351 tok/s  aggregate   2.807 tok/s  ITL p50  2.850 p99  2.850 s  worst 10s window     4 tok
+slowest-stream ratio overlapped/ordered: 1.041x
+cold request first event: v8 296.8 s, two lanes 285.0 s, co-resident 285.0 s (the prefill floor dominates)
+All tokens of one step become visible together in this model, so ITL p50 is 0\nby construction under drafting; p99 is the meaningful tail.\n\nSensitivity of the slowest stream to the prefill floor and to BW.\n   floor s    BW GB/s       v8 tok/s   2-lane tok/s      ratio\n      1.73       66.0          0.524          0.363     0.692x\n      1.73       99.4          0.541          0.547     1.010x\n      1.73      150.0          0.553          0.578     1.045x\n      1.73      200.0          0.559          0.578     1.034x\n      2.85       66.0          0.330          0.351     1.062x\n      2.85       99.4          0.337          0.351     1.041x\n      2.85      150.0          0.341          0.351     1.027x\n      2.85      200.0          0.344          0.351     1.021x\n      4.00       66.0          0.239          0.250     1.045x\n      4.00       99.4          0.243          0.250     1.030x\n      4.00      150.0          0.245          0.250     1.020x\n      4.00      200.0          0.246          0.250     1.015x\n\nThe floor is the archived 409,647-token cold first event (283.822 s over 100\nchunks). Its concurrency is not stated in my inputs; if it was solo, the\nconcurrent floor is higher and every rate here is lower.\n
+With speculative decoding at 9 rows per session and 3 accepted:
+v8 ordered (serialised)    wall   349.5 s  slowest  1.144 tok/s  aggregate   9.156 tok/s  ITL p50  0.000 p99  3.495 s  worst 10s window     9 tok
+two lanes (overlapped)     wall   285.0 s  slowest  1.404 tok/s  aggregate  11.228 tok/s  ITL p50  0.000 p99  2.850 s  worst 10s window    13 tok
+co-resident (merged)       wall   285.0 s  slowest  1.404 tok/s  aggregate  11.228 tok/s  ITL p50  0.000 p99  2.850 s  worst 10s window    13 tok
+
+Admission: kMaxRows=8192 and HM_STEP_MAX_SLOTS=256 bound a step. A 4096-row
+prefill chunk plus 72 decode rows fits, so a queued request is not starved by
+the row budget; it is starved by the prefill floor.

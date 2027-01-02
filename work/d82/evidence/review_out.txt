@@ -1,0 +1,108 @@
+T1 validator differential: 186176 checks
+T2 scratch/chunk invariants: 190663 checks
+T3 late_dead oracle: 193 active plans, 110606 checks
+T4 dead multi-chunk 5110 rows: rounds 5->2 wire 52346840->10485728 syncs 30->19 blk 76650->5110
+T4 call emulation/live/dead/scratch: 938279 checks
+T5 failure/status parity: 940784 checks
+N=409600 c=2048 pp=1 emit=final calls=400 eligible=369 dead=367 dead_rows=375808/377856
+  rounds 738 -> 371 (50.3% kept)  wire 3870759816 -> 792137744 (20.5% kept)
+  h2d 7730933760 -> 1581211648 (20.5%)  d2h 3869245440 -> 3869245440  syncs 3690 -> 2222 (60.2%)
+  block-validated rows 1133568 -> 381952 (33.7%)  token-validated 1133568 -> 1133568
+N=409600 c=2048 pp=0 emit=final calls=200 eligible=185 dead=184 dead_rows=376832/378880
+  rounds 555 -> 187 (33.7% kept)  wire 3881247460 -> 794238980 (20.5% kept)
+  h2d 7755673600 -> 1585426432 (20.4%)  d2h 3879731200 -> 3879731200  syncs 3145 -> 1673 (53.2%)
+  block-validated rows 1136640 -> 382976 (33.7%)  token-validated 1136640 -> 1136640
+N=409600 c=4096 pp=1 emit=final calls=200 eligible=185 dead=184 dead_rows=376832/378880
+  rounds 555 -> 187 (33.7% kept)  wire 3881247460 -> 794238980 (20.5% kept)
+  h2d 7755673600 -> 1585426432 (20.4%)  d2h 3879731200 -> 3879731200  syncs 3145 -> 1673 (53.2%)
+  block-validated rows 1136640 -> 382976 (33.7%)  token-validated 1136640 -> 1136640
+N=409600 c=4096 pp=0 emit=final calls=100 eligible=93 dead=92 dead_rows=376832/380928
+  rounds 465 -> 97 (20.9% kept)  wire 3902226432 -> 815218688 (20.9% kept)
+  h2d 7801405440 -> 1627389952 (20.9%)  d2h 3900702720 -> 3900702720  syncs 2790 -> 1410 (50.5%)
+  block-validated rows 1142784 -> 389120 (34.1%)  token-validated 1142784 -> 1142784
+N=409600 c=8192 pp=1 emit=final calls=100 eligible=93 dead=92 dead_rows=376832/380928
+  rounds 465 -> 97 (20.9% kept)  wire 3902226432 -> 815218688 (20.9% kept)
+  h2d 7801405440 -> 1627389952 (20.9%)  d2h 3900702720 -> 3900702720  syncs 2790 -> 1410 (50.5%)
+  block-validated rows 1142784 -> 389120 (34.1%)  token-validated 1142784 -> 1142784
+N=409600 c=8192 pp=1 emit=all calls=100 eligible=93 dead=46 dead_rows=188416/380928
+  rounds 465 -> 281 (60.4% kept)  wire 3902226432 -> 2358722560 (60.4% kept)
+  h2d 7801405440 -> 4714397696 (60.4%)  d2h 3900702720 -> 3900702720  syncs 2790 -> 2100 (75.3%)
+  block-validated rows 1142784 -> 765952 (67.0%)  token-validated 1142784 -> 1142784
+N=409600 c=8192 pp=0 emit=final calls=100 eligible=93 dead=92 dead_rows=376832/380928
+  rounds 465 -> 97 (20.9% kept)  wire 3902226432 -> 815218688 (20.9% kept)
+  h2d 7801405440 -> 1627389952 (20.9%)  d2h 3900702720 -> 3900702720  syncs 2790 -> 1410 (50.5%)
+  block-validated rows 1142784 -> 389120 (34.1%)  token-validated 1142784 -> 1142784
+N=409600 c=8192 pp=0 emit=all calls=100 eligible=93 dead=46 dead_rows=188416/380928
+  rounds 465 -> 281 (60.4% kept)  wire 3902226432 -> 2358722560 (60.4% kept)
+  h2d 7801405440 -> 4714397696 (60.4%)  d2h 3900702720 -> 3900702720  syncs 2790 -> 2100 (75.3%)
+  block-validated rows 1142784 -> 765952 (67.0%)  token-validated 1142784 -> 1142784
+N=409647 c=2048 pp=1 emit=final calls=401 eligible=370 dead=367 dead_rows=375808/377903
+  rounds 739 -> 372 (50.3% kept)  wire 3871241284 -> 792619212 (20.5% kept)
+  h2d 7731896320 -> 1582174208 (20.5%)  d2h 3869726720 -> 3869726720  syncs 3696 -> 2228 (60.3%)
+  block-validated rows 1133709 -> 382093 (33.7%)  token-validated 1133709 -> 1133709
+N=409647 c=2048 pp=0 emit=final calls=201 eligible=186 dead=184 dead_rows=376832/378927
+  rounds 556 -> 188 (33.8% kept)  wire 3881728928 -> 794720448 (20.5% kept)
+  h2d 7756636160 -> 1586388992 (20.5%)  d2h 3880212480 -> 3880212480  syncs 3151 -> 1679 (53.3%)
+  block-validated rows 1136781 -> 383117 (33.7%)  token-validated 1136781 -> 1136781
+N=409647 c=4096 pp=1 emit=final calls=201 eligible=186 dead=184 dead_rows=376832/378927
+  rounds 556 -> 188 (33.8% kept)  wire 3881728928 -> 794720448 (20.5% kept)
+  h2d 7756636160 -> 1586388992 (20.5%)  d2h 3880212480 -> 3880212480  syncs 3151 -> 1679 (53.3%)
+  block-validated rows 1136781 -> 383117 (33.7%)  token-validated 1136781 -> 1136781
+N=409647 c=4096 pp=0 emit=final calls=101 eligible=94 dead=92 dead_rows=376832/380975
+  rounds 466 -> 98 (21.0% kept)  wire 3902707900 -> 815700156 (20.9% kept)
+  h2d 7802368000 -> 1628352512 (20.9%)  d2h 3901184000 -> 3901184000  syncs 2796 -> 1416 (50.6%)
+  block-validated rows 1142925 -> 389261 (34.1%)  token-validated 1142925 -> 1142925
+N=409647 c=8192 pp=1 emit=final calls=101 eligible=94 dead=92 dead_rows=376832/380975
+  rounds 466 -> 98 (21.0% kept)  wire 3902707900 -> 815700156 (20.9% kept)
+  h2d 7802368000 -> 1628352512 (20.9%)  d2h 3901184000 -> 3901184000  syncs 2796 -> 1416 (50.6%)
+  block-validated rows 1142925 -> 389261 (34.1%)  token-validated 1142925 -> 1142925
+N=409647 c=8192 pp=1 emit=all calls=101 eligible=94 dead=46 dead_rows=188416/380975
+  rounds 466 -> 282 (60.5% kept)  wire 3902707900 -> 2359204028 (60.5% kept)
+  h2d 7802368000 -> 4715360256 (60.4%)  d2h 3901184000 -> 3901184000  syncs 2796 -> 2106 (75.3%)
+  block-validated rows 1142925 -> 766093 (67.0%)  token-validated 1142925 -> 1142925
+N=409647 c=8192 pp=0 emit=final calls=101 eligible=94 dead=92 dead_rows=376832/380975
+  rounds 466 -> 98 (21.0% kept)  wire 3902707900 -> 815700156 (20.9% kept)
+  h2d 7802368000 -> 1628352512 (20.9%)  d2h 3901184000 -> 3901184000  syncs 2796 -> 1416 (50.6%)
+  block-validated rows 1142925 -> 389261 (34.1%)  token-validated 1142925 -> 1142925
+N=409647 c=8192 pp=0 emit=all calls=101 eligible=94 dead=46 dead_rows=188416/380975
+  rounds 466 -> 282 (60.5% kept)  wire 3902707900 -> 2359204028 (60.5% kept)
+  h2d 7802368000 -> 4715360256 (60.4%)  d2h 3901184000 -> 3901184000  syncs 2796 -> 2106 (75.3%)
+  block-validated rows 1142925 -> 766093 (67.0%)  token-validated 1142925 -> 1142925
+per-call rows=128 base(rounds=1 wire=1311232 h2d=2621440 syncs=6 blk=384) dead(rounds=1 wire=262656 h2d=524288 syncs=6 blk=128)
+per-call rows=4096 base(rounds=5 wire=41959424 h2d=83886080 syncs=30 blk=12288) dead(rounds=1 wire=8404992 h2d=16777216 syncs=15 blk=4096)
+per-call rows=8192 base(rounds=9 wire=83918848 h2d=167772160 syncs=54 blk=24576) dead(rounds=2 wire=16809984 h2d=33554432 syncs=27 blk=8192)
+N=409600 c=3000 pp=1 emit=final calls=274 eligible=254 dead=251 dead_rows=375504/379600
+  rounds 502 -> 256 (51.0% kept)  wire 3888622408 -> 812493632 (20.9% kept)
+  h2d 7774187520 -> 1621950464 (20.9%)  d2h 3887104000 -> 3887104000  syncs 3010 -> 2129 (70.7%)
+  block-validated rows 1138800 -> 387792 (34.1%)  token-validated 1138800 -> 1138800
+N=409600 c=5000 pp=1 emit=final calls=181 eligible=168 dead=167 dead_rows=375504/379600
+  rounds 463 -> 172 (37.1% kept)  wire 3888622400 -> 812493632 (20.9% kept)
+  h2d 7774208000 -> 1621950464 (20.9%)  d2h 3887104000 -> 3887104000  syncs 2778 -> 1689 (60.8%)
+  block-validated rows 1138800 -> 387792 (34.1%)  token-validated 1138800 -> 1138800
+N=409600 c=6000 pp=1 emit=final calls=169 eligible=157 dead=154 dead_rows=375504/379600
+  rounds 464 -> 159 (34.3% kept)  wire 3888622408 -> 812493632 (20.9% kept)
+  h2d 7774187520 -> 1621950464 (20.9%)  d2h 3887104000 -> 3887104000  syncs 2782 -> 1640 (59.0%)
+  block-validated rows 1138800 -> 387792 (34.1%)  token-validated 1138800 -> 1138800
+N=409600 c=8191 pp=1 emit=final calls=150 eligible=139 dead=137 dead_rows=372740/376836
+  rounds 461 -> 142 (30.8% kept)  wire 3860307984 -> 806821904 (20.9% kept)
+  h2d 7717601280 -> 1610629120 (20.9%)  d2h 3858800640 -> 3858800640  syncs 2766 -> 1671 (60.4%)
+  block-validated rows 1130508 -> 385028 (34.1%)  token-validated 1130508 -> 1130508
+N=409647 c=3000 pp=1 emit=final calls=274 eligible=254 dead=251 dead_rows=375504/379647
+  rounds 503 -> 257 (51.1% kept)  wire 3889103876 -> 812975100 (20.9% kept)
+  h2d 7775150080 -> 1622913024 (20.9%)  d2h 3887585280 -> 3887585280  syncs 3016 -> 2135 (70.8%)
+  block-validated rows 1138941 -> 387933 (34.1%)  token-validated 1138941 -> 1138941
+N=409647 c=5000 pp=1 emit=final calls=182 eligible=169 dead=167 dead_rows=375504/379647
+  rounds 464 -> 173 (37.3% kept)  wire 3889103868 -> 812975100 (20.9% kept)
+  h2d 7775170560 -> 1622913024 (20.9%)  d2h 3887585280 -> 3887585280  syncs 2784 -> 1695 (60.9%)
+  block-validated rows 1138941 -> 387933 (34.1%)  token-validated 1138941 -> 1138941
+N=409647 c=6000 pp=1 emit=final calls=169 eligible=157 dead=154 dead_rows=375504/379647
+  rounds 465 -> 160 (34.4% kept)  wire 3889103876 -> 812975100 (20.9% kept)
+  h2d 7775150080 -> 1622913024 (20.9%)  d2h 3887585280 -> 3887585280  syncs 2788 -> 1646 (59.0%)
+  block-validated rows 1138941 -> 387933 (34.1%)  token-validated 1138941 -> 1138941
+N=409647 c=8191 pp=1 emit=final calls=151 eligible=140 dead=137 dead_rows=372740/376883
+  rounds 462 -> 143 (31.0% kept)  wire 3860789452 -> 807303372 (20.9% kept)
+  h2d 7718563840 -> 1611591680 (20.9%)  d2h 3859281920 -> 3859281920  syncs 2772 -> 1677 (60.5%)
+  block-validated rows 1130649 -> 385169 (34.1%)  token-validated 1130649 -> 1130649
+T6 reachability and measured-work model: 983799 checks
+T7 counterexample/mutation power: 983803 checks
+ALL PASS checks=983803 failures=0

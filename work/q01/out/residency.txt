@@ -1,0 +1,30 @@
+
+=== cross-step rendezvous: bytes a staged tile must survive ===
+decode cohorts of 1 rows, residency      1 MiB: routed    480 joined     0 worst gap       0.0 MiB
+decode cohorts of 1 rows, residency      8 MiB: routed    480 joined     0 worst gap       0.0 MiB
+decode cohorts of 1 rows, residency     32 MiB: routed    480 joined     0 worst gap       0.0 MiB
+decode cohorts of 1 rows, residency    256 MiB: routed    480 joined     0 worst gap       0.0 MiB
+decode cohorts of 1 rows, residency   1024 MiB: routed    480 joined     0 worst gap       0.0 MiB
+decode cohorts of 1 rows, residency   4096 MiB: routed    480 joined     0 worst gap       0.0 MiB
+decode cohorts of 1 rows, residency  65536 MiB: routed    480 joined     0 worst gap       0.0 MiB
+  same rows, residency 1 MiB (no join possible): routed 480
+
+decode cohorts of 8 rows, residency      1 MiB: routed   3760 joined     0 worst gap   11913.5 MiB
+decode cohorts of 8 rows, residency      8 MiB: routed   3760 joined     0 worst gap   11913.5 MiB
+decode cohorts of 8 rows, residency     32 MiB: routed   3760 joined     0 worst gap   11913.5 MiB
+decode cohorts of 8 rows, residency    256 MiB: routed   3760 joined     0 worst gap   11913.5 MiB
+decode cohorts of 8 rows, residency   1024 MiB: routed   3760 joined     0 worst gap   11913.5 MiB
+decode cohorts of 8 rows, residency   4096 MiB: routed   3760 joined     0 worst gap   11913.5 MiB
+decode cohorts of 8 rows, residency  65536 MiB: routed   3480 joined   280 worst gap       0.0 MiB
+  same rows, residency 1 MiB (no join possible): routed 3760
+
+\nSame-step rendezvous: the decode cohort joins the prefill cohort's tiles from\nthe same layer. The gap is one prefill dispatch, not one step.\n  residency     64 MiB: routed  24160 joined     0 GiB/rank   169.60
+  residency    256 MiB: routed  24160 joined     0 GiB/rank   169.60
+  residency   1024 MiB: routed  24160 joined     0 GiB/rank   169.60
+  residency   4096 MiB: routed  22320 joined  1840 GiB/rank   158.86
+  residency   8192 MiB: routed  22320 joined  1840 GiB/rank   158.86
+  residency  65536 MiB: routed  22320 joined  1840 GiB/rank   158.86
+
+A join needs residency above the bytes streamed since staging.
+One 8-session decode step streams 10.95 GiB/rank, so any residency below that
+saves zero reads.

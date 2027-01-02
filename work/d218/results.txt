@@ -1,0 +1,55 @@
+codec pairs=65536 finite=64210 raw_bf16_words=65536 signed_zero=OK ok=1
+case first_tile191          ok=1 range=1 foreign=1 rows 191->191 blocks 192->192 remap=8192 wrap=24576 dest=191 bad190=FAILS PASS
+case wrap_2tiles            ok=1 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+case wrap_5tiles            ok=1 range=1 foreign=1 rows 955->447 blocks 960->448 remap=40960 wrap=122880 dest=447 bad190=FAILS PASS
+case p127_c129              ok=1 range=1 foreign=1 rows 510->256 blocks 512->257 remap=16512 wrap=49536 dest=256 bad190=FAILS PASS
+case p128_c129              ok=1 range=1 foreign=1 rows 510->256 blocks 512->257 remap=16512 wrap=49536 dest=256 bad190=FAILS PASS
+case p129_c129              ok=1 range=1 foreign=1 rows 510->256 blocks 512->257 remap=16512 wrap=49536 dest=256 bad190=FAILS PASS
+case growth_p900_c200       ok=1 range=1 foreign=1 rows 962->327 blocks 968->328 remap=25600 wrap=76800 dest=327 bad190=FAILS PASS
+case partial_c97            ok=1 range=1 foreign=1 rows 478->224 blocks 480->225 remap=12416 wrap=37248 dest=224 bad190=FAILS PASS
+case partial_c113           ok=1 range=1 foreign=1 rows 367->240 blocks 388->241 remap=14464 wrap=43392 dest=240 bad190=FAILS PASS
+case partial_c49            ok=1 range=1 foreign=1 rows 176->176 blocks 196->196 remap=6272 wrap=18816 dest=176 bad190=same PASS
+case cr0_c200               ok=1 range=1 foreign=1 rows 708->327 blocks 712->328 remap=25600 wrap=76800 dest=327 bad190=FAILS PASS
+case cr1_c200               ok=1 range=1 foreign=1 rows 708->327 blocks 712->328 remap=25600 wrap=76800 dest=327 bad190=FAILS PASS
+case page_boundary          ok=1 range=1 foreign=1 rows 764->383 blocks 768->384 remap=32768 wrap=98304 dest=383 bad190=FAILS PASS
+case signed_zero            ok=1 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+case all_bf16               ok=1 range=1 foreign=1 rows 954->319 blocks 960->320 remap=24576 wrap=73728 dest=319 bad190=same PASS
+case tail_c1                ok=1 range=1 foreign=1 rows 128->128 blocks 128->128 remap=128 wrap=384 dest=128 bad190=same PASS
+case tail_c2                ok=1 range=1 foreign=1 rows 129->129 blocks 130->130 remap=256 wrap=768 dest=129 bad190=same PASS
+case tail_c31               ok=1 range=1 foreign=1 rows 158->158 blocks 186->186 remap=3968 wrap=11904 dest=158 bad190=same PASS
+case tail_c32               ok=1 range=1 foreign=1 rows 159->159 blocks 160->160 remap=4096 wrap=12288 dest=159 bad190=same PASS
+case tail_c33               ok=1 range=1 foreign=1 rows 287->160 blocks 288->161 remap=4224 wrap=12672 dest=160 bad190=same PASS
+case tail_c48               ok=1 range=1 foreign=1 rows 302->175 blocks 304->176 remap=6144 wrap=18432 dest=175 bad190=same PASS
+case tail_c63               ok=1 range=1 foreign=1 rows 190->190 blocks 252->252 remap=8064 wrap=24192 dest=190 bad190=same PASS
+case tail_c64               ok=1 range=1 foreign=1 rows 191->191 blocks 192->192 remap=8192 wrap=24576 dest=191 bad190=FAILS PASS
+case tail_c65               ok=1 range=1 foreign=1 rows 319->192 blocks 320->193 remap=8320 wrap=24960 dest=192 bad190=FAILS PASS
+case fault_halo_s255        ok=0 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+case fault_new_s255         ok=0 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+case fault_new_fp8          ok=0 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+case fault_latent_s0        ok=0 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+case fault_latent_fp8       ok=0 range=1 foreign=1 rows 382->255 blocks 384->256 remap=16384 wrap=49152 dest=255 bad190=FAILS PASS
+dispatch selected p0=400000 cnt=200 shared=0 selected=1 split=0
+case selected_route         ok=1 range=1 foreign=1 rows 708->708 blocks 712->712 remap=25600 wrap=0 dest=0 bad190=same PASS
+case late_unsel_cr2         ok=1 range=1 foreign=1 rows 955->447 blocks 960->448 remap=40960 wrap=122880 dest=447 bad190=FAILS PASS
+case late_unsel_cr1         ok=1 range=1 foreign=1 rows 955->447 blocks 960->448 remap=40960 wrap=122880 dest=447 bad190=FAILS PASS
+split_case p0=330000 cnt=1024 win_span=1151 n_run=165512 dense=162849 over=2663 split_rows=166663 batch_rows=527344 split_vs_orig_roll=OK
+dispatch split_base         p0=330000 cnt=1024 cr=2 split=1 rows=166663/527344 PASS
+dispatch split_no_prefill   p0=330000 cnt=1024 cr=2 split=0 rows=0/0 PASS
+dispatch split_selected     p0=400000 cnt=200 cr=2 split=0 rows=0/0 PASS
+dispatch split_dist         p0=330000 cnt=1024 cr=2 split=0 rows=0/0 PASS
+dispatch split_unaligned    p0=330000 cnt=1024 cr=2 split=0 rows=0/0 PASS
+dispatch split_cr1          p0=400000 cnt=300 cr=1 split=0 rows=0/0 PASS
+dispatch split_tiny_gain    p0=400000 cnt=2 cr=2 split=0 rows=200130/1153 PASS
+ARM block=4096 dual=1 lane=2048 routes/shared=3323 split=756 sel=23 unsel_runs=139 unsel_chunks=4240
+ARM_C19 win_rows=9688529 lat_rows=376954880 win_blocks=9693978 NEW win_rows=9167702 win_blocks=9169050 saved_rows=520827 saved_bytes=808323504 remap_entries=34734080 new_ops=104202240 extra_ops=69757173 dest_mods=289013 launches_unsel=4240
+ARM_EXPOSURE saved layer2-19=0 layer20=476377 layer21-39=44450 nonzero_layers=20:476377 21:4572 22:3937 23:3937 24:3937 25:3683 26:3429 27:3175 28:2921 29:2667 30:2413 31:2159 32:1905 33:1651 34:1397 35:1143 36:889 37:635
+ARM_KEEP split_win=1644300/1644300 lat=138958848/138958848 shared_win=7224858 lat=237996032 sel_win=9531 unsel_win_old=809840 unsel_win_new=289013 unsel_blocks 814080->289152
+ARM block=8192 dual=1 lane=4096 routes/shared=1643 split=396 sel=21 unsel_runs=78 unsel_chunks=4278
+ARM_C19 win_rows=9433513 lat_rows=189358080 win_blocks=9438994 NEW win_rows=8900113 win_blocks=8901394 saved_rows=533400 saved_bytes=827836800 remap_entries=35045376 new_ops=105136128 extra_ops=70374450 dest_mods=283698 launches_unsel=4278
+ARM_EXPOSURE saved layer2-19=0 layer20=488061 layer21-39=45339 nonzero_layers=20:488061 21:4699 22:4445 23:4191 24:3937 25:3683 26:3429 27:3175 28:2921 29:2667 30:2413 31:2159 32:1905 33:1651 34:1397 35:1143 36:889 37:635
+ARM_KEEP split_win=1672308/1672308 lat=72585216/72585216 shared_win=6935722 lat=116772864 sel_win=8385 unsel_win_old=817098 unsel_win_new=283698 unsel_blocks 821376->283776
+ARM block=4096 dual=0 lane=4096 routes/shared=1643 split=396 sel=21 unsel_runs=78 unsel_chunks=4278
+ARM_C19 win_rows=9433513 lat_rows=189358080 win_blocks=9438994 NEW win_rows=8900113 win_blocks=8901394 saved_rows=533400 saved_bytes=827836800 remap_entries=35045376 new_ops=105136128 extra_ops=70374450 dest_mods=283698 launches_unsel=4278
+ARM_EXPOSURE saved layer2-19=0 layer20=488061 layer21-39=45339 nonzero_layers=20:488061 21:4699 22:4445 23:4191 24:3937 25:3683 26:3429 27:3175 28:2921 29:2667 30:2413 31:2159 32:1905 33:1651 34:1397 35:1143 36:889 37:635
+ARM_KEEP split_win=1672308/1672308 lat=72585216/72585216 shared_win=6935722 lat=116772864 sel_win=8385 unsel_win_old=817098 unsel_win_new=283698 unsel_blocks 821376->283776
+RESULT PASS

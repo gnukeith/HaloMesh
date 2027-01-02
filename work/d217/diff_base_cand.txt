@@ -1,0 +1,160 @@
+call                                       differences
+ok/cold512/first                           info first_submit_ns:330886->114777, wall_ns:842905->746031
+ok/dup512/first                            info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:203916->87395, wall_ns:280090->235225
+ok/cold512/rowsink/first                   info first_submit_ns:304627->85823, wall_ns:801517->648237
+ok/dup512/tier1/first                      info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:205058->87666, wall_ns:317631->284128
+ok/cold512/partial_complete/first          info first_submit_ns:377084->20999, wall_ns:1698203->1478316
+badlayout/cold512/pos0/first               info wall_ns:421->1833
+badlayout/cold512/pos2048/first            info subs:0->64, comps:0->64, submit_calls:0->1, distinct:0->64, offhash:e3b0c44298fc1c14->70edf2fc86618f4e, offfirst:e3b0c44298fc1c14->70edf2fc86618f4e, scattered:0->64, blocks:0->2048, ring_sq:0/0->64/64, ring_cq:0/0->64/64, first_submit_ns:0->83017, wall_ns:4319->90511, sink:f1295e11a9e904f62008f50df5da2a0c3a89d90ffb9c445ae11789704413d396->a62afb4ad40fc7c1c4a2562651b13e600c11fac0a5b94c3c22bee9f721a266a8
+badlayout/cold512/pos4096/first            info first_submit_ns:290589->80753, wall_ns:775898->673915
+badlayout/cold512/pos4095/first            info subs:0->64, comps:0->64, submit_calls:0->1, distinct:0->64, offhash:e3b0c44298fc1c14->70edf2fc86618f4e, offfirst:e3b0c44298fc1c14->70edf2fc86618f4e, scattered:0->64, blocks:0->2048, ring_sq:0/0->64/64, ring_cq:0/0->64/64, first_submit_ns:0->81634, wall_ns:7725->92184, sink:f1295e11a9e904f62008f50df5da2a0c3a89d90ffb9c445ae11789704413d396->a62afb4ad40fc7c1c4a2562651b13e600c11fac0a5b94c3c22bee9f721a266a8
+badlayout/cold8192/pos_mid/first           info subs:0->1024, comps:0->1024, submit_calls:0->16, distinct:0->1024, offhash:e3b0c44298fc1c14->56e0b59bc3fa62c8, offfirst:e3b0c44298fc1c14->56e0b59bc3fa62c8, scattered:0->1025, blocks:0->32712, ring_sq:0/0->1024/1024, ring_cq:0/0->1024/1024, first_submit_ns:0->211390, wall_ns:57309->2146070, sink:22427fd5e24f1989afefbda75c8daf74aa02a1d4b2ba47dae755b275d35da5cf->345ad13cbac3c2686f8289e6cabac27cf807c80837f0c565696eee8a8885265b
+badlayout/cold8192/pos_last/first          info subs:0->1984, comps:0->1984, submit_calls:0->31, distinct:0->1984, offhash:e3b0c44298fc1c14->c90c2d35c08aaeb6, offfirst:e3b0c44298fc1c14->c90c2d35c08aaeb6, scattered:0->1992, blocks:0->63243, ring_sq:0/0->1984/1984, ring_cq:0/0->1984/1984, first_submit_ns:0->270471, wall_ns:288075->3826108, sink:22427fd5e24f1989afefbda75c8daf74aa02a1d4b2ba47dae755b275d35da5cf->43259df7bad44983a075e71ee39a85716230688bb2983319b910a8ec8627497f
+badlayout/fine_chunks/last/first           STRICT ready:0->7, pub_n:0->7, pub_seq:->1,2,3,4,5,6,7, cb_rows:0->56, cb_depth:0->1 | info subs:0->56, comps:0->56, submit_calls:0->7, distinct:0->56, offhash:e3b0c44298fc1c14->ca8dcc4125a43465, offfirst:e3b0c44298fc1c14->ca8dcc4125a43465, scattered:0->56, blocks:0->56, ring_sq:0/0->56/56, ring_cq:0/0->56/56, first_submit_ns:0->3427, wall_ns:842->15730, sink:3f1f6f76c52276c865bae097486a0ce164cd509c98c6410b677f516084ad7c3c->dc468b518d068d3db1ec025e2a02695b1ae38992dfea42b2bbd6405b1981905c
+badlayout/timeout_drain/next_reuse/first   STRICT pending:0->64, slot_active:0->64 | info subs:0->64, submit_calls:0->1, distinct:0->64, offhash:e3b0c44298fc1c14->70edf2fc86618f4e, offfirst:e3b0c44298fc1c14->70edf2fc86618f4e, blocks:0->2048, ring_sq:0/0->64/64, first_submit_ns:0->87255, wall_ns:5410->3090888
+badlayout/timeout_drain/next_reuse/next    STRICT status:0->20, reader_failed:0->1, cqback:0->63 | info comps:3->67, ring_sq:3/3->67/67, ring_cq:3/3->4/67, first_submit_ns:4058->5771, wall_ns:6673->19968
+badlayout/timeout_drain/next_reuse_dup/first STRICT pending:0->35, slot_active:0->35 | info subs:0->35, submit_calls:0->1, distinct:0->35, offhash:e3b0c44298fc1c14->7ccbc84a85dc3fa4, offfirst:e3b0c44298fc1c14->7ccbc84a85dc3fa4, blocks:0->35, ring_sq:0/0->35/35, first_submit_ns:0->90662, wall_ns:6562->3091549
+badlayout/timeout_drain/next_reuse_dup/next STRICT status:0->20, reader_failed:0->1, cqback:0->34 | info comps:3->38, ring_sq:3/3->38/38, ring_cq:3/3->4/38, first_submit_ns:2615->1543, wall_ns:5170->7123
+badlayout/tiny_timeout/next_reuse/first    STRICT pending:0->1, slot_active:0->1 | info subs:0->1, submit_calls:0->1, distinct:0->1, offhash:e3b0c44298fc1c14->4f3a9a7d2a0f0f60, offfirst:e3b0c44298fc1c14->4f3a9a7d2a0f0f60, blocks:0->8, ring_sq:0/0->1/1, first_submit_ns:0->1342, wall_ns:301->3001879
+badlayout/tiny_timeout/next_reuse/next     STRICT status:0->20, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->1, comps:3->2, submit_calls:3->1, distinct:3->1, offhash:9b09c1b0a2e92a99->34cbaafc28b6e61a, offfirst:9b09c1b0a2e92a99->34cbaafc28b6e61a, scattered:32->15, ring_sq:3/3->2/2, ring_cq:3/3->2/2, first_submit_ns:1143->1853, wall_ns:2545->2715, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->5837551ad5a2953531ce27dbb5b9000fe3d6829de9f277b1fb01148d5a09b596
+badlayout/reuse_after_ok_drain/first       info subs:0->64, comps:0->64, submit_calls:0->1, distinct:0->64, offhash:e3b0c44298fc1c14->70edf2fc86618f4e, offfirst:e3b0c44298fc1c14->70edf2fc86618f4e, scattered:0->64, blocks:0->2048, ring_sq:0/0->64/64, ring_cq:0/0->64/64, first_submit_ns:0->86374, wall_ns:4668->93577, sink:f1295e11a9e904f62008f50df5da2a0c3a89d90ffb9c445ae11789704413d396->a62afb4ad40fc7c1c4a2562651b13e600c11fac0a5b94c3c22bee9f721a266a8
+badlayout/reuse_after_ok_drain/next        info ring_sq:3/3->67/67, ring_cq:3/3->67/67, first_submit_ns:2225->1332, wall_ns:3838->3015
+fault/short/0/first                        info reqs:65536->2048, blocks:65266->2048, first_submit_ns:7123867->144022, wall_ns:7137743->150454
+fault/short/0/next                         info blocks:65266->0, wall_ns:841->1743
+fault/short/35/first                       info reqs:65536->2048, blocks:65266->2048, first_submit_ns:6626636->146727, wall_ns:6636354->156566
+fault/short/35/next                        info blocks:65266->0, wall_ns:801->1613
+fault/short/500/first                      info scattered:502->500, reqs:65536->16384, blocks:65266->16372, first_submit_ns:6654430->127452, wall_ns:6722218->778994, sink:4172596fecdd14213f92980b5fb6f0a3b9d780b8b3e1b7c65864a06e41128495->89d5a1d6c7767a7ab3062bd022f16085fb295d1a749a498c5e56e67accf1d22c
+fault/short/500/next                       info blocks:65266->0, wall_ns:591->3747
+fault/short/1500/first                     info scattered:1507->1502, reqs:65536->49152, blocks:65266->49017, first_submit_ns:6707870->133152, wall_ns:6891347->2320120, sink:fe791304ee299b7a4ded2bfc1760ffb4db4809b0740cd239fdf02f0b4b9d26f9->76265737eb88a23c03333e0402e64cd5e052909ce549891ab85bab7c9be1de4d
+fault/short/1500/next                      info blocks:65266->0, wall_ns:642->2084
+fault/err/0/first                          info reqs:65536->2048, blocks:65266->2048, first_submit_ns:6600236->180742, wall_ns:6608642->191152
+fault/err/0/next                           info blocks:65266->0, wall_ns:882->2405
+fault/err/35/first                         info reqs:65536->2048, blocks:65266->2048, first_submit_ns:6950259->165093, wall_ns:6961270->189148
+fault/err/35/next                          info blocks:65266->0, wall_ns:752->2434
+fault/err/500/first                        info scattered:502->500, reqs:65536->16384, blocks:65266->16372, first_submit_ns:7053294->152809, wall_ns:7117515->1010732, sink:4172596fecdd14213f92980b5fb6f0a3b9d780b8b3e1b7c65864a06e41128495->89d5a1d6c7767a7ab3062bd022f16085fb295d1a749a498c5e56e67accf1d22c
+fault/err/500/next                         info blocks:65266->0, wall_ns:651->1954
+fault/err/1500/first                       info scattered:1507->1502, reqs:65536->49152, blocks:65266->49017, first_submit_ns:6631987->131629, wall_ns:6848336->2356107, sink:fe791304ee299b7a4ded2bfc1760ffb4db4809b0740cd239fdf02f0b4b9d26f9->76265737eb88a23c03333e0402e64cd5e052909ce549891ab85bab7c9be1de4d
+fault/err/1500/next                        info blocks:65266->0, wall_ns:711->1874
+fault/badpad/0/first                       info reqs:65536->2048, blocks:65266->2048, first_submit_ns:7214760->122612, wall_ns:7223697->130116
+fault/badpad/0/next                        info blocks:65266->0, wall_ns:942->2474
+fault/badpad/35/first                      info reqs:65536->2048, blocks:65266->2048, first_submit_ns:7172069->152308, wall_ns:7182388->161265
+fault/badpad/35/next                       info blocks:65266->0, wall_ns:1042->1833
+fault/badpad/500/first                     info scattered:502->500, reqs:65536->16384, blocks:65266->16372, first_submit_ns:6595859->122081, wall_ns:6662194->753746, sink:4172596fecdd14213f92980b5fb6f0a3b9d780b8b3e1b7c65864a06e41128495->89d5a1d6c7767a7ab3062bd022f16085fb295d1a749a498c5e56e67accf1d22c
+fault/badpad/500/next                      info blocks:65266->0, wall_ns:1042->1894
+fault/badpad/1500/first                    info scattered:1507->1502, reqs:65536->49152, blocks:65266->49017, first_submit_ns:6953635->159492, wall_ns:7145759->2650955, sink:fe791304ee299b7a4ded2bfc1760ffb4db4809b0740cd239fdf02f0b4b9d26f9->76265737eb88a23c03333e0402e64cd5e052909ce549891ab85bab7c9be1de4d
+fault/badpad/1500/next                     info blocks:65266->0, wall_ns:561->1783
+fault/badslot/0/first                      info reqs:65536->2048, blocks:65266->2048, first_submit_ns:6596750->188266, wall_ns:6604725->203635
+fault/badslot/0/next                       info blocks:65266->0, wall_ns:912->2355
+fault/badslot/35/first                     info reqs:65536->2048, blocks:65266->2048, first_submit_ns:6664017->363377, wall_ns:6675058->403273
+fault/badslot/35/next                      info blocks:65266->0, wall_ns:892->1794
+fault/badslot/500/first                    info scattered:502->500, reqs:65536->16384, blocks:65266->16372, first_submit_ns:6797039->163740, wall_ns:6860840->1015010, sink:4172596fecdd14213f92980b5fb6f0a3b9d780b8b3e1b7c65864a06e41128495->89d5a1d6c7767a7ab3062bd022f16085fb295d1a749a498c5e56e67accf1d22c
+fault/badslot/500/next                     info blocks:65266->0, wall_ns:742->2144
+fault/badslot/1500/first                   info scattered:1507->1502, reqs:65536->49152, blocks:65266->49017, first_submit_ns:6876880->130477, wall_ns:7122414->2362359, sink:fe791304ee299b7a4ded2bfc1760ffb4db4809b0740cd239fdf02f0b4b9d26f9->76265737eb88a23c03333e0402e64cd5e052909ce549891ab85bab7c9be1de4d
+fault/badslot/1500/next                    info blocks:65266->0, wall_ns:881->1793
+topupfault/tiny_same/err/1/first           STRICT status:0->20, ready:2->1, pub_n:2->1, pub_seq:1,2->1, cb_rows:16->8, reader_failed:0->1, fault:0->1 | info subs:1->2, comps:1->2, submit_calls:1->2, offhash:29e4b9c07bdf09c0->a53785008273cafa, scattered:16->8, blocks:1->2, ring_sq:1/1->2/2, ring_cq:1/1->2/2, first_submit_ns:2975->2225, wall_ns:5129->4078, sink:ef7ccc1093cde800b35a12f6313e769d9dd56cc041b8745d6c53be47e02b7c0b->9424b3260a50d37279bcae63a028a4e8cd85054cb2d4600f8221c886b9d36e81
+topupfault/tiny_same/err/1/next            STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:4/4->2/2, ring_cq:4/4->2/2, first_submit_ns:1773->0, wall_ns:2926->651, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/tiny_same/badslot/1/first       STRICT status:0->22, ready:2->1, pub_n:2->1, pub_seq:1,2->1, cb_rows:16->8, reader_failed:0->1, fault:0->1 | info subs:1->2, comps:1->2, submit_calls:1->2, offhash:29e4b9c07bdf09c0->a53785008273cafa, scattered:16->8, blocks:1->2, ring_sq:1/1->2/2, ring_cq:1/1->2/2, first_submit_ns:912->451, wall_ns:1543->1403, sink:ef7ccc1093cde800b35a12f6313e769d9dd56cc041b8745d6c53be47e02b7c0b->9424b3260a50d37279bcae63a028a4e8cd85054cb2d4600f8221c886b9d36e81
+topupfault/tiny_same/badslot/1/next        STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:4/4->2/2, ring_cq:4/4->2/2, first_submit_ns:992->0, wall_ns:1984->210, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/tiny_same/ok/first              info subs:1->2, comps:1->2, submit_calls:1->2, offhash:29e4b9c07bdf09c0->a53785008273cafa, blocks:1->2, ring_sq:1/1->2/2, ring_cq:1/1->2/2, first_submit_ns:541->230, wall_ns:1182->1843
+topupfault/dup512/err/34/first             info scattered:4003->1998, reqs:4096->2048, first_submit_ns:206280->85532, wall_ns:241627->100811, sink:97629330e598a80c6d131c527fe79f4f70833cb7d3c189752f5f1dc9c652ab3f->af396c55ba26cd16f05a28c565517db61f71c7807d88a65f4c6af505df602b6e
+topupfault/dup512/err/34/next              info blocks:35->0, wall_ns:672->972
+topupfault/dup512/badslot/34/first         info scattered:4003->1998, reqs:4096->2048, first_submit_ns:198635->109267, wall_ns:226899->132220, sink:97629330e598a80c6d131c527fe79f4f70833cb7d3c189752f5f1dc9c652ab3f->af396c55ba26cd16f05a28c565517db61f71c7807d88a65f4c6af505df602b6e
+topupfault/dup512/badslot/34/next          info blocks:35->0, wall_ns:321->601
+topupfault/dup512/err/35/first             STRICT status:0->20, ready:512->256, pub_n:2->1, pub_seq:256,512->256, cb_rows:4096->2048, reader_failed:0->1, fault:0->1 | info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, scattered:4096->2048, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:197494->80403, wall_ns:264260->196011, sink:ce95137ff0d88052a786e4fb074288b0f60acadf73e7d31c6696f73f1c033485->a5bd8c1d1fc5d355b277080c8cda0ef53d3fc8cdae9db9a850947030ff4d4354
+topupfault/dup512/err/35/next              STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:38/38->70/70, ring_cq:38/38->70/70, first_submit_ns:1974->0, wall_ns:4078->561, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/dup512/badslot/35/first         STRICT status:0->22, ready:512->256, pub_n:2->1, pub_seq:256,512->256, cb_rows:4096->2048, reader_failed:0->1, fault:0->1 | info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, scattered:4096->2048, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:216490->79761, wall_ns:299337->196662, sink:ce95137ff0d88052a786e4fb074288b0f60acadf73e7d31c6696f73f1c033485->a5bd8c1d1fc5d355b277080c8cda0ef53d3fc8cdae9db9a850947030ff4d4354
+topupfault/dup512/badslot/35/next          STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:38/38->70/70, ring_cq:38/38->70/70, first_submit_ns:1423->0, wall_ns:2715->531, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/dup512/err/36/first             STRICT status:0->20, ready:512->256, pub_n:2->1, pub_seq:256,512->256, cb_rows:4096->2048, reader_failed:0->1, fault:0->1 | info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, scattered:4096->2065, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:198535->90220, wall_ns:270702->205689, sink:ce95137ff0d88052a786e4fb074288b0f60acadf73e7d31c6696f73f1c033485->db73685fd530f94720b1a7fce36d5bbe67232a3ecc3395aff418ac5e61af34e5
+topupfault/dup512/err/36/next              STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:38/38->70/70, ring_cq:38/38->70/70, first_submit_ns:1463->0, wall_ns:2926->642, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/dup512/badslot/36/first         STRICT status:0->22, ready:512->256, pub_n:2->1, pub_seq:256,512->256, cb_rows:4096->2048, reader_failed:0->1, fault:0->1 | info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, scattered:4096->2065, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:212001->93647, wall_ns:283326->232560, sink:ce95137ff0d88052a786e4fb074288b0f60acadf73e7d31c6696f73f1c033485->db73685fd530f94720b1a7fce36d5bbe67232a3ecc3395aff418ac5e61af34e5
+topupfault/dup512/badslot/36/next          STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:38/38->70/70, ring_cq:38/38->70/70, first_submit_ns:1493->0, wall_ns:3006->541, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/dup512/err/69/first             STRICT status:0->20, ready:512->256, pub_n:2->1, pub_seq:256,512->256, cb_rows:4096->2048, reader_failed:0->1, fault:0->1 | info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, scattered:4096->4053, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:198165->79831, wall_ns:271194->204056, sink:ce95137ff0d88052a786e4fb074288b0f60acadf73e7d31c6696f73f1c033485->841a12f742a6bdfe5538d202a8fbc4278a72140070c98c472541f983d33b60af
+topupfault/dup512/err/69/next              STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:38/38->70/70, ring_cq:38/38->70/70, first_submit_ns:1593->0, wall_ns:3487->450, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+topupfault/dup512/badslot/69/first         STRICT status:0->22, ready:512->256, pub_n:2->1, pub_seq:256,512->256, cb_rows:4096->2048, reader_failed:0->1, fault:0->1 | info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, scattered:4096->4053, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:198806->83227, wall_ns:265673->207572, sink:ce95137ff0d88052a786e4fb074288b0f60acadf73e7d31c6696f73f1c033485->841a12f742a6bdfe5538d202a8fbc4278a72140070c98c472541f983d33b60af
+topupfault/dup512/badslot/69/next          STRICT status:0->26, ready:4->0, pub_n:1->0, pub_seq:4->, cb_rows:32->0, cb_depth:1->0, reader_failed:0->1 | info subs:3->0, comps:3->0, submit_calls:1->0, distinct:3->0, offhash:9b09c1b0a2e92a99->e3b0c44298fc1c14, offfirst:9b09c1b0a2e92a99->e3b0c44298fc1c14, scattered:32->0, blocks:3->0, ring_sq:38/38->70/70, ring_cq:38/38->70/70, first_submit_ns:1503->0, wall_ns:3046->621, sink:ca684e8df887911cd2acbf794bc9f8d26c25d64a26e1b5e02d0abc051b8cf25e->e8b31e302d11fbf7da124b537ba2d44f88e165da03c6557e2b0f6dc486e025bb
+late/dup512/ok/first                       info subs:35->70, comps:35->70, submit_calls:1->2, offhash:7ccbc84a85dc3fa4->87c28afb9cbedc04, blocks:35->70, ring_sq:35/35->70/70, ring_cq:35/35->70/70, first_submit_ns:201892->77607, wall_ns:268919->220517
+late/dup8192/ok/first                      info subs:547->2531, comps:547->2531, submit_calls:9->40, offhash:325150895febc64c->8d1c457dc005527b, blocks:547->2531, ring_sq:547/547->2531/2531, ring_cq:547/547->2531/2531, first_submit_ns:4588430->117763, wall_ns:7049968->4227017
+submit/partial/call1/first                 info reqs:4096->2048, blocks:4095->2048, first_submit_ns:299236->92965, wall_ns:3300765->3094765
+submit/partial/call1/next                  STRICT slot_active:57->0 | info blocks:4095->0, wall_ns:551->651
+submit/partial/call2/first                 info first_submit_ns:290480->97334, wall_ns:3300113->3216896
+submit/partial/call2/next                  STRICT slot_active:57->0 | info blocks:4095->0, wall_ns:300->561
+submit/eintr/call1/first                   info reqs:4096->2048, blocks:4095->2048, wall_ns:3296837->3081289
+submit/eintr/call1/next                    STRICT slot_active:64->0 | info blocks:4095->0, wall_ns:280->611
+submit/eintr/call2/first                   info first_submit_ns:297523->88166, wall_ns:3309231->3186608
+submit/eintr/call2/next                    STRICT slot_active:64->0 | info blocks:4095->0, wall_ns:271->581
+submit/eio/call1/first                     info reqs:4096->2048, blocks:4095->2048, wall_ns:3288041->3084325
+submit/eio/call1/next                      STRICT slot_active:64->0 | info blocks:4095->0, wall_ns:221->361
+submit/eio/call2/first                     info first_submit_ns:279619->77467, wall_ns:3289293->3172933
+submit/eio/call2/next                      STRICT slot_active:64->0 | info blocks:4095->0, wall_ns:261->481
+cb_abort/cold512/c0/first                  info first_submit_ns:332098->24035, wall_ns:517469->418582
+cb_abort/cold512/c0/next                   info first_submit_ns:1864->962, wall_ns:3617->2335
+cb_abort_flag/cold512/c0/first             info first_submit_ns:334353->19297, wall_ns:509975->320497
+cb_abort_flag/cold512/c0/next              info first_submit_ns:1442->972, wall_ns:3176->2215
+cb_cancel_flag/cold512/c0/first            info first_submit_ns:359039->18164, wall_ns:536886->318983
+cb_cancel_flag/cold512/c0/next             info first_submit_ns:1322->991, wall_ns:2735->2574
+cb_abort/cold512/c1/first                  info first_submit_ns:333140->26981, wall_ns:744959->664357
+cb_abort/cold512/c1/next                   info first_submit_ns:1443->742, wall_ns:2605->1924
+cb_abort_flag/cold512/c1/first             info first_submit_ns:332589->18164, wall_ns:672332->481832
+cb_abort_flag/cold512/c1/next              info first_submit_ns:1683->892, wall_ns:3065->2024
+cb_cancel_flag/cold512/c1/first            info first_submit_ns:334562->17644, wall_ns:681479->479958
+cb_cancel_flag/cold512/c1/next             info first_submit_ns:1543->1312, wall_ns:3186->3006
+cb_abort/cold512/c2/first                  info first_submit_ns:366223->26690, wall_ns:870548->852412
+cb_abort/cold512/c2/next                   info first_submit_ns:1703->1032, wall_ns:3306->2214
+cb_abort_flag/cold512/c2/first             info first_submit_ns:337328->19267, wall_ns:845630->660490
+cb_abort_flag/cold512/c2/next              info first_submit_ns:1633->771, wall_ns:3116->1893
+cb_cancel_flag/cold512/c2/first            info first_submit_ns:357236->17854, wall_ns:910983->648366
+cb_cancel_flag/cold512/c2/next             info first_submit_ns:1644->1052, wall_ns:2906->2364
+cb_abort/cold512/c3/first                  info first_submit_ns:334433->22022, wall_ns:1034467->908368
+cb_abort/cold512/c3/next                   info first_submit_ns:1503->1022, wall_ns:2785->2254
+cb_abort_flag/cold512/c3/first             info first_submit_ns:333661->18205, wall_ns:999100->811996
+cb_abort_flag/cold512/c3/next              info first_submit_ns:1423->921, wall_ns:2766->2604
+cb_cancel_flag/cold512/c3/first            info first_submit_ns:343661->23885, wall_ns:1041962->882981
+cb_cancel_flag/cold512/c3/next             info first_submit_ns:1563->1202, wall_ns:2915->2655
+cb_abort/cold512/c4/first                  info first_submit_ns:333902->19276, wall_ns:1168140->978812
+cb_abort/cold512/c4/next                   info first_submit_ns:1392->731, wall_ns:2665->1833
+cb_abort_flag/cold512/c4/first             info first_submit_ns:340243->18956, wall_ns:1178299->974784
+cb_abort_flag/cold512/c4/next              info first_submit_ns:1272->1293, wall_ns:2505->3026
+cb_cancel_flag/cold512/c4/first            info first_submit_ns:331828->23495, wall_ns:1216100->1004000
+cb_cancel_flag/cold512/c4/next             info first_submit_ns:1543->771, wall_ns:2875->1873
+cb_abort/cold512/c5/first                  info first_submit_ns:338200->18044, wall_ns:1351277->1142200
+cb_abort/cold512/c5/next                   info first_submit_ns:1453->1072, wall_ns:2976->2364
+cb_abort_flag/cold512/c5/first             info first_submit_ns:371342->20058, wall_ns:1371835->1535626
+cb_abort_flag/cold512/c5/next              info first_submit_ns:1813->1282, wall_ns:3667->2735
+cb_cancel_flag/cold512/c5/first            info first_submit_ns:399857->19436, wall_ns:1713161->1244003
+cb_cancel_flag/cold512/c5/next             info first_submit_ns:1824->1493, wall_ns:3697->3537
+cb_abort/cold512/c6/first                  info first_submit_ns:405487->23585, wall_ns:1957443->1338222
+cb_abort/cold512/c6/next                   info first_submit_ns:2044->952, wall_ns:3877->2154
+cb_abort_flag/cold512/c6/first             info first_submit_ns:410617->19287, wall_ns:1939490->1303206
+cb_abort_flag/cold512/c6/next              info first_submit_ns:1623->1142, wall_ns:3116->2495
+cb_cancel_flag/cold512/c6/first            info first_submit_ns:339111->19507, wall_ns:1503604->1310269
+cb_cancel_flag/cold512/c6/next             info first_submit_ns:1323->1152, wall_ns:2615->2494
+cb_abort/cold512/c7/first                  info first_submit_ns:333571->19577, wall_ns:1642017->1664028
+cb_abort/cold512/c7/next                   info first_submit_ns:982->1513, wall_ns:2064->3316
+cb_abort_flag/cold512/c7/first             info first_submit_ns:332839->19867, wall_ns:1657335->1596520
+cb_abort_flag/cold512/c7/next              info first_submit_ns:811->1463, wall_ns:1843->3466
+cb_cancel_flag/cold512/c7/first            info first_submit_ns:333130->21791, wall_ns:1662395->1491662
+cb_cancel_flag/cold512/c7/next             info first_submit_ns:1573->1373, wall_ns:2735->2906
+cancel/before/first                        info reqs:4096->2048, blocks:4095->2048, wall_ns:288797->88507
+cb_abort/allcached/c0/first                info wall_ns:1934->2444
+cb_abort/allcached/last/first              info wall_ns:2505->2685
+timeout/cold512/tiny/first                 info reqs:4096->2048, blocks:4095->2048, wall_ns:285750->82786
+timeout/held/next_reuse/first              info first_submit_ns:281032->78688, wall_ns:3281709->3169876
+timeout/held/next_reuse/next               STRICT slot_active:64->0 | info blocks:4095->0, wall_ns:261->581
+malformed/slotmode1/at1/first              info reqs:4096->2048, blocks:4095->2048, first_submit_ns:280481->79922, wall_ns:287213->86544
+malformed/slotmode1/at1/next               info blocks:4095->0, wall_ns:260->611
+malformed/slotmode1/at32/first             info reqs:4096->2048, blocks:4095->2048, first_submit_ns:278006->83267, wall_ns:285119->90341
+malformed/slotmode1/at32/next              info blocks:4095->0, wall_ns:160->511
+malformed/slotmode1/at64/first             info reqs:4096->2048, blocks:4095->2048, first_submit_ns:276443->75042, wall_ns:283536->83868
+malformed/slotmode1/at64/next              info blocks:4095->0, wall_ns:250->601
+malformed/slotmode2/at1/first              info reqs:4096->2048, blocks:4095->2048, first_submit_ns:280030->74350, wall_ns:286532->80893
+malformed/slotmode2/at1/next               info blocks:4095->0, wall_ns:261->391
+malformed/slotmode2/at32/first             info reqs:4096->2048, blocks:4095->2048, first_submit_ns:280922->66897, wall_ns:289828->73689
+malformed/slotmode2/at32/next              info blocks:4095->0, wall_ns:210->601
+malformed/slotmode2/at64/first             info reqs:4096->2048, blocks:4095->2048, first_submit_ns:280951->69031, wall_ns:288135->76184
+malformed/slotmode2/at64/next              info blocks:4095->0, wall_ns:250->591
+poison/chunk0cold/first                    info reqs:4096->2048, wall_ns:7594->4388
+poison/allcached/first                     info wall_ns:1964->2465
+poison/chunk0cached_latercold/first        info reqs:3584->512, wall_ns:21501->12173, tier1:9625efd088d6605cdf61d0340519abfc4378e3c5a56b3b454ab85a4c3590852a->fdccd6400b929b0a685a8b6d9f1272673b7ff721fb929a32ca4f23017dd4f1ec
+malformed/slotpad/row/first                info first_submit_ns:5029->4508, wall_ns:11581->10990
+
+calls=157 strict_diff_calls=30 info_diff_calls=157

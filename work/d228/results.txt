@@ -1,0 +1,79 @@
+d228 native C++ fork journal -- synthetic CPU host model at V spec_snap offsets
+constants: layers=40 window=128 window_bytes=528 spec_batch_rows=576 slots=256
+supported: one fork/two children, legal hybrid R=1+C+2S<=16; S=127/S=287 unsupported
+== A. V constants, offsets and compression-state equivalence ==
+  [PASS] A0 V geometry constants                                        layers=40 window=128 bytes=528 rows=576 drafts=512 maxrows=513 slots=256 kvdim=512 comprows=576 hybrid=16
+  [PASS] A1 ring size kSpecSnapWinBytes                                 40*128*528=2703360
+  [PASS] A2 journal bytes kJournalBytes                                 40*576*528=12165120
+  [PASS] A3 comp snapshot bytes                                         3*4*512*4=24576
+  [PASS] A4 kSpecSnapCompSaveOff                                        align256(12165120 + 256*24576)=18456576
+  [PASS] A5 kSpecSnapBytes                                              25534464 <= 26214400
+  [PASS] A6 page layout asserts                                         320*288=92160; 92160+320*68=113920; record=356
+  [PASS] A7 ring global offset slot 3                                   offset=8246304
+  [PASS] A8 journal offset layer 39 row 575 ends at kJournalBytes       end=12165120
+  [PASS] A9 comp snapshot offset slot_index 5                           offset=12288000 end=12312576
+  [PASS] A10 spec_comp_save gate(2) ends at kSpecSnapBytes              end=25534464
+  [PASS] A11 fork scratch fits reclaimed comp-save region and COW pages rec_off=18456576 child_off=18980864 rec_cap=524288
+  [PASS] A12 state update == last row of each parity (rows 0..8 starts 0/1/125/127) literal k_compress_step vs state_slices_from_rows
+  [PASS] A13 V restore clamp and valid_rows floor                       clamp=128; spec_valid_rows(8,0)=1
+
+== B. V shape caps: 1+2*1/2/3, legal hybrid rows <=16, unsupported larger ==
+  [PASS] B1a every legal hybrid shape (S>=1, 1+C+2S<=16) accepted       legal_shapes=56 expected=56 bad=0
+  [PASS] B1b first cap shapes 1+2*1/2/3 -> R=3/5/7 accepted             R=3,5,7
+  [PASS] B1c larger D197 cases are unsupported with distinct cap reasons S=8:unsupported_hybrid_cap S=127:unsupported_hybrid_cap S=287:unsupported_single_seq_cap S=288:unsupported_batch_cap
+  [PASS] B2a 1+2*1/2/3 matrix new path exact (full miss/partial/bonus/EOS/cancel) states=36 new_bad=0 prefix_bad=0
+  [PASS] B2b whole-page copy rival exact on 1+2*1/2/3 matrix            states=36 cow_bad=0 copy_count_bad=0
+  [PASS] B2c unsafe row-order / abs-pos V controls mismatch on cap matrix Vrow=36/36 Vabs=36/36
+  [PASS] B3a all legal hybrid shapes <=16 full accept exact (both winners) states=112 expected=112 new_bad=0 cow_bad=0
+  [PASS] B3b unsafe V controls mismatch on legal hybrid sweep           Vrow=112/112 Vabs=112/112
+  [PASS] B3c legal hybrid boundary R=16 shapes (trunk-heavy/balanced/suffix-heavy) states=12 new_bad=0 cow_bad=0 Vrow=12 Vabs=12
+
+== C. page seams 126/127/128, ring wraps, outcomes ==
+    VROW_MATCH seam_full_miss p0=126 C=1 S=4 kept=2 w=A
+    VROW_MATCH seam_full_miss p0=126 C=1 S=4 kept=2 w=B
+    VROW_MATCH seam_cancel p0=128 C=1 S=4 kept=0 w=A
+    VROW_MATCH seam_cancel p0=128 C=1 S=4 kept=0 w=B
+  [PASS] C1 page seams 126/127/128 and ring wraps exact for new path    states=40 expected=40 new_bad=0 prefix_bad=0
+  [PASS] C2 COW rival exact on seam/wrap cases                          cow_bad=0 copy_bad=0
+  [PASS] C3 unsafe row-order / abs-pos V controls mismatch on seam/wrap cases Vrow=36/40 Vabs=40/40
+  [PASS] C4 base outcome matrix exact new/COW and V controls unsafe     states=16 new_bad=0 cow_bad=0 Vrow=16 Vabs=16
+
+== D. counted cost: new fork path vs whole-page copy rival vs V ==
+  base p0=200 C=1 S=4 R=10, winner A (new path / COW rival / V row mode)
+  first_reject       kept= 2 | new j=84480 ring=295680 comp=73728 pgRec=16020 pages=0/0 cp/l=0/1 moved=645992 | COW copies=2 copyB=227840 moved=1087432 | Vrow moved=1226184 exact=n
+  last_reject        kept= 5 | new j=84480 ring=295680 comp=73728 pgRec=16020 pages=0/0 cp/l=0/1 moved=580496 | COW copies=2 copyB=227840 moved=1028344 | Vrow moved=1160904 exact=n
+  full_accept        kept= 6 | new j=84480 ring=295680 comp=73728 pgRec=16020 pages=0/0 cp/l=0/1 moved=557952 | COW copies=2 copyB=227840 moved=1010072 | Vrow moved=1155528 exact=n
+  eos_trunk          kept= 2 | new j=84480 ring=295680 comp=73728 pgRec=16020 pages=0/0 cp/l=0/1 moved=645992 | COW copies=2 copyB=227840 moved=1087432 | Vrow moved=1226184 exact=n
+  eos_first_suffix   kept= 3 | new j=84480 ring=295680 comp=73728 pgRec=16020 pages=0/0 cp/l=0/1 moved=624516 | COW copies=2 copyB=227840 moved=1067024 | Vrow moved=1196232 exact=n
+  trunk_mid_reject   kept= 1 | new j=84480 ring=274560 comp=61440 pgRec=14596 pages=0/0 cp/l=0/1 moved=611160 | COW copies=2 copyB=227840 moved=1052600 | Vrow moved=1219272 exact=n
+  cancellation       kept= 0 | new j=84480 ring=253440 comp=49152 pgRec=14240 pages=0/0 cp/l=0/1 moved=577396 | COW copies=2 copyB=227840 moved=1018836 | Vrow moved=1236936 exact=n
+  all_lost           kept= 0 | new j=84480 ring=253440 comp=49152 pgRec=14240 pages=0/0 cp/l=0/1 moved=577396 | COW copies=2 copyB=227840 moved=1018836 | Vrow moved=1236936 exact=n
+  [PASS] D1 base-shape new-path byte/launch counts match D197 literals  8 cases: journal/ring/comp/pageRec/launches/moved
+  [PASS] D1b unsafe V row-control counts match D197 literals            8 cases: launches/moved
+  [PASS] D2 new-path cost independent of winner A/B on base matrix      8 cases write_bytes and launches equal
+  [PASS] D3 COW copy count equals 2 children x span pages; exact        copy_bytes=2*span_pages*113920; full_accept cow_exact
+  [PASS] D4 base-case whole-page rival moves more logical bytes than new path all 8 base cases
+  R=16 C=7 S=4 full_accept: new_moved=690012 cow_copy=227840 cow_moved=1142132 Vrow_moved=1762212 new_launches=1 Vrow_launches=4
+  [PASS] D5 legal R=16 boundary cost/exactness summary                  new/cow exact, Vrow mismatch; new_moved=690012 cow_copy=227840 cow_moved=1142132 Vrow_moved=1762212 new_launches=1 Vrow_launches=4
+
+== E. modified-byte witnesses and negative controls ==
+  [PASS] E1 V row-indexed journal saves sibling A into B row, not pre-step journal[row=3,layer0] == A:yes !=pre:yes
+  [PASS] E2 new first-touch journal equals pre-step, not sibling; exact slot=74 jrow=0 pre=yes
+  [PASS] E3 actual spec_snap journal, child parity scratch, record journal offsets exact journal_slices=160 child_slices=12 rec_entries=10
+  [PASS] E4 winner A promotion scatters only A; zero sibling B leakage  all 4 suffix slots x 40 layers
+  [PASS] E5 common-prefix ring slot and page record bytes never overwritten slot=71 page=1 rec=263
+  [PASS] E6 uncommitted suffix restored to pre-step ring/page records, not siblings kept=T=2 ring_ok=yes rec_ok=yes
+  [PASS] E7 private parity slices: touched parity exact/modified, untouched parity unchanged kept=1 touched_parity=0 untouched_parity=1 comp_promote=12288
+  [PASS] E8 modified-byte witness: committed page record equals serial winner, not parent/loser logical=1 rec=266 latent_off=76608
+  [PASS] E9 page seam alloc/release witness: p0=128 page1 kept; p0=126 page1 released p128_page1=1 p126_page1=invalid alloc/release=1/1 launches=3
+  [PASS] NC1 stale per-step journal maps are detected; clean reset exact stale=ring_slices=160,page_payload_bytes=3560/10recs
+  [PASS] NC2 restore offset ignoring C corrupts committed trunk/prefix (detected) bug=ring_slices=240
+  [PASS] NC3 V spec_valid_rows(rows,0)=1 advances processed with zero emitted (detected) valid_rows=1 ring_slices=40,comp_bytes=12288,page_payload_bytes=5340/15recs,eng_hist=diff,pos_tokens=201->200@200,processed=201->200
+  [PASS] NC4 V row-span page snapshot over-counts and reads past table (R=16) over=8192/1048576 oob=15 valid_span_oob=1
+  [PASS] NC5 dirty workspace reuse across 3 consecutive fork steps exact steps=3
+
+== F. summary ==
+  evidence: L1 math + L2 simulation + L3 CPU host prototype; synthetic words only
+  no GPU/device execution, no native arithmetic parity, no inference speed claim
+
+CHECKS total=47 failures=0

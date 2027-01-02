@@ -1,0 +1,257 @@
+A2/MA2 exact depth-conditioned survival denominators
+no upstream code executed; rules transcribed from pinned sources
+pinned constants: kMaxK=16 kMaxSlots=256 kMaxSlotGens=256 kSpecMaxDrafts=512 kSpecMaxRows=513 kSpecBatchRows=576
+  kMtpBlock=5 kDspine2Block=8 kDspine2HybridMaxRows=16 kMaxDraftBlock=8 kSuffixLimit=128 spec_max_active=3 spec_multi_k=2 min_cum_prob=0.30
+
+== A. row ledger -> exact denominators -> identities ==
+  totals: proposed=64 reached=38 accepted=35 committed=42 verify_rows=72 wasted=30
+  row classes: accepted=35 correction=3 early_stop=26 ineligible=5 suppressed=3 bonus=4 discarded=4
+  per stream (outcome, source, K, M, reached, accepted, committed):
+    slot 0 all_accepted dspine2  K=8  M=9  reached=8  accepted=8  committed=9 
+    slot 1 rejected     dspine2  K=5  M=6  reached=3  accepted=2  committed=3 
+    slot 2 all_accepted suffix   K=16 M=17 reached=16 accepted=16 committed=17
+    slot 3 rejected     suffix   K=16 M=17 reached=5  accepted=4  committed=5 
+    slot 4 all_accepted dspine2  K=3  M=4  reached=3  accepted=3  committed=4 
+    slot 5 truncated    dspine2  K=8  M=9  reached=2  accepted=2  committed=2 
+    slot 6 plain        none     K=0  M=1  reached=0  accepted=0  committed=1 
+    slot 7 rejected     dspine2  K=8  M=9  reached=1  accepted=0  committed=1 
+  depth-conditioned survival s_d = accepted_by_pos[d] / reached_by_pos[d]
+    s_d                                       6 /        7 = 0.857143
+    s_d                                       6 /        6 = 1.000000
+    s_d                                       4 /        5 = 0.800000
+    s_d                                       3 /        3 = 1.000000
+    s_d                                       2 /        3 = 0.666667
+    s_d                                       2 /        2 = 1.000000
+    s_d                                       2 /        2 = 1.000000
+    s_d                                       2 /        2 = 1.000000
+  planned->verified o_d = reached_by_pos[d] / proposed_by_pos[d]
+    o_d                                       7 /        7 = 1.000000
+    o_d                                       6 /        7 = 0.857143
+    o_d                                       5 /        7 = 0.714286
+    o_d                                       3 /        6 = 0.500000
+    o_d                                       3 /        6 = 0.500000
+    o_d                                       2 /        5 = 0.400000
+    o_d                                       2 /        5 = 0.400000
+    o_d                                       2 /        5 = 0.400000
+  offer denominators invisible to the aggregate:
+    d=0 granted=7 produced=7 planned=7 verified=7
+    d=1 granted=7 produced=7 planned=7 verified=6
+    d=2 granted=7 produced=7 planned=7 verified=5
+    d=3 granted=7 produced=7 planned=6 verified=3
+    d=4 granted=7 produced=7 planned=6 verified=3
+    d=5 granted=7 produced=6 planned=5 verified=2
+    d=6 granted=7 produced=6 planned=5 verified=2
+    d=7 granted=7 produced=6 planned=5 verified=2
+  per-source depth-conditioned survival (section A run):
+    source    d     verified  accepted        s_d
+    suffix    0            2         2   1.000000
+    suffix    1            2         2   1.000000
+    suffix    2            2         2   1.000000
+    suffix    3            2         2   1.000000
+    suffix    4            2         1   0.500000
+    suffix    5            1         1   1.000000
+    suffix    6            1         1   1.000000
+    suffix    7            1         1   1.000000
+    suffix    8            1         1   1.000000
+    suffix    9            1         1   1.000000
+    suffix    10           1         1   1.000000
+    suffix    11           1         1   1.000000
+    suffix    12           1         1   1.000000
+    suffix    13           1         1   1.000000
+    suffix    14           1         1   1.000000
+    suffix    15           1         1   1.000000
+    dspine2   0            5         4   0.800000
+    dspine2   1            4         4   1.000000
+    dspine2   2            3         2   0.666667
+    dspine2   3            1         1   1.000000
+    dspine2   4            1         1   1.000000
+    dspine2   5            1         1   1.000000
+    dspine2   6            1         1   1.000000
+    dspine2   7            1         1   1.000000
+
+== B. cross-checks against the pinned candidate's own expected values ==
+  B1 pinned expectation C/.../test_spec_telemetry.cpp:1848-1875 (K=512, rejected at depth 500)
+    reproduced totals  : proposed=512 reached=501 accepted=500 committed=501 verify_rows=513 wasted=12
+    expected totals    : proposed=512 reached=501 accepted=500 committed=501
+    reproduced overflow: proposed=496 reached=485 accepted=484 rejection_depth_overflow=1
+    expected overflow  : proposed=496 reached=485 accepted=484 rejection_depth_overflow=1
+    by_pos[0..15] holds proposed=16 reached=16 accepted=16 of 512/501/500: depth >= 16 is countable, never depth-conditioned
+  B2 pinned expectation C/.../test_spec_telemetry.cpp:1879-1930 (S=8, K = 576/8 - 1 = 71)
+    reproduced: decode_streams=8 spec_streams=8 plain_streams=0 proposed=568 reached=370 accepted=368 committed=372 verify_rows=576 wasted=204
+    expected  : decode_streams=8 verify_rows=576 by_S[8].decode_streams=8
+    by_S[8]   : decode_streams=8 proposed=568 committed=372; bucket[3] (5..8 streams) decode_streams=8
+
+== C. counterexamples with identical aggregate telemetry ==
+  cause-blind: identical aggregate, distinct remediation
+    early stop -> 32 suppressed rows (raise min_cum_prob / drafter)
+    quota cap  ->  0 suppressed rows (raise spec_multi_k / budget)
+    plan cap   -> 32 ineligible rows (raise max_tokens / context)
+  no-offer blindness: proposed=0 is byte-identical for a policy cap and a drafter backoff
+    policy cap -> granted=0 per stream, suppressed rows=0
+    backoff    -> granted=8 per stream, suppressed rows=64 (invisible to every emitted field)
+  slot 3 complete-window minimum tokens: steady=900 bursty=100 (floor 400)
+  complete start positions=156; worst bursty window starts at step 0; initial silence=0, final partial=17 (censored)
+  slot 3 mean rate 90.0 tok/s in both runs (>= 40), yet one violates the window floor
+  pooled accepted/proposed = 0.666667 in both runs
+  pooled accepted/reached  = 0.800000 in both runs
+  depth-conditioned profile X: 0.7500 1.0000 0.6667
+  depth-conditioned profile Y: 1.0000 0.5000 1.0000
+  projected commits for a depth-1 policy: X=1.7500 Y=2.0000
+  depth 3 is unidentified in both runs: no projection beyond the deepest reached row
+  the aggregate carries no greedy/sampled split; the two acceptance semantics are pooled
+  unconditional mean acceptance (all streams, depth 0) = 0.6450
+  observed depth-conditioned survival, survivors only:
+    d=0 reached=64 accepted=41 s_d=0.6406
+    d=1 reached=31 accepted=26 s_d=0.8387
+    d=2 reached=22 accepted=17 s_d=0.7727
+    d=3 reached=14 accepted=12 s_d=0.8571
+    d=4 reached=10 accepted=9 s_d=0.9000
+  suppressed rows in this run: 293 (early stop), ineligible: 0
+  conclusion: deep survival is estimated on the survivors that the same quality signal selected
+  source-stratum blindness: byte-identical aggregate, opposite per-source truth
+    both runs: proposed=16 reached=10 accepted=8 committed=12, identical by_pos
+  per-source depth-conditioned survival (C6 run X):
+    source    d     verified  accepted        s_d
+    suffix    0            2         0   0.000000
+    dspine2   0            2         2   1.000000
+    dspine2   1            2         2   1.000000
+    dspine2   2            2         2   1.000000
+    dspine2   3            2         2   1.000000
+  per-source depth-conditioned survival (C6 run Y):
+    source    d     verified  accepted        s_d
+    suffix    0            2         2   1.000000
+    suffix    1            2         2   1.000000
+    suffix    2            2         2   1.000000
+    suffix    3            2         2   1.000000
+    dspine2   0            2         0   0.000000
+    remediation differs: deepen dspine2 (X) vs fix suffix depth-0 acceptance (Y)
+
+== D. 3x and 5x: required commits, affordable verification time, minimum survival ==
+  speedup X = c/(b*r): c candidate commits/step, b baseline commits/step,
+  r = candidate step time / baseline step time. No phase fraction assumed.
+  max affordable whole-step time ratio:   r_max(c) = c/(X*b)
+  max affordable total verification time: T_v,max = T_b*r_max(c) - T_other
+  (T_b = baseline whole-step time, T_other = candidate time outside verification; T_v,max < 0 is infeasible at any survival)
+
+  X    b     r     c_req     K    s_min     r_max@c_req r_max@c=K+1
+  3    1.0   1.0   3.000     2    1.00000   1.000       1.000      
+  3    1.0   1.0   3.000     4    0.74127   1.000       1.667      
+  3    1.0   1.0   3.000     8    0.67657   1.000       3.000      
+  3    1.0   0.8   2.400     2    0.78452   0.800       1.000      
+  3    1.0   0.8   2.400     4    0.62218   0.800       1.667      
+  3    1.0   0.8   2.400     8    0.58677   0.800       3.000      
+  3    2.0   1.0   6.000     2    infeas    1.000       0.500      
+  3    2.0   1.0   6.000     4    infeas    1.000       0.833      
+  3    2.0   1.0   6.000     8    0.89434   1.000       1.500      
+  3    2.0   0.8   4.800     2    infeas    0.800       0.500      
+  3    2.0   0.8   4.800     4    0.97959   0.800       0.833      
+  3    2.0   0.8   4.800     8    0.83106   0.800       1.500      
+  3    3.0   1.0   9.000     2    infeas    1.000       0.333      
+  3    3.0   1.0   9.000     4    infeas    1.000       0.556      
+  3    3.0   1.0   9.000     8    1.00000   1.000       1.000      
+  3    3.0   0.8   7.200     2    infeas    0.800       0.333      
+  3    3.0   0.8   7.200     4    infeas    0.800       0.556      
+  3    3.0   0.8   7.200     8    0.94304   0.800       1.000      
+  3    5.0   1.0   15.000    2    infeas    1.000       0.200      
+  3    5.0   1.0   15.000    4    infeas    1.000       0.333      
+  3    5.0   1.0   15.000    8    infeas    1.000       0.600      
+  3    5.0   0.8   12.000    2    infeas    0.800       0.200      
+  3    5.0   0.8   12.000    4    infeas    0.800       0.333      
+  3    5.0   0.8   12.000    8    infeas    0.800       0.600      
+  3    9.0   1.0   27.000    2    infeas    1.000       0.111      
+  3    9.0   1.0   27.000    4    infeas    1.000       0.185      
+  3    9.0   1.0   27.000    8    infeas    1.000       0.333      
+  3    9.0   0.8   21.600    2    infeas    0.800       0.111      
+  3    9.0   0.8   21.600    4    infeas    0.800       0.185      
+  3    9.0   0.8   21.600    8    infeas    0.800       0.333      
+  3    17.0  1.0   51.000    2    infeas    1.000       0.059      
+  3    17.0  1.0   51.000    4    infeas    1.000       0.098      
+  3    17.0  1.0   51.000    8    infeas    1.000       0.176      
+  3    17.0  0.8   40.800    2    infeas    0.800       0.059      
+  3    17.0  0.8   40.800    4    infeas    0.800       0.098      
+  3    17.0  0.8   40.800    8    infeas    0.800       0.176      
+  5    1.0   1.0   5.000     2    infeas    1.000       0.600      
+  5    1.0   1.0   5.000     4    1.00000   1.000       1.000      
+  5    1.0   1.0   5.000     8    0.84300   1.000       1.800      
+  5    1.0   0.8   4.000     2    infeas    0.800       0.600      
+  5    1.0   0.8   4.000     4    0.88818   0.800       1.000      
+  5    1.0   0.8   4.000     8    0.77530   0.800       1.800      
+  5    2.0   1.0   10.000    2    infeas    1.000       0.300      
+  5    2.0   1.0   10.000    4    infeas    1.000       0.500      
+  5    2.0   1.0   10.000    8    infeas    1.000       0.900      
+  5    2.0   0.8   8.000     2    infeas    0.800       0.300      
+  5    2.0   0.8   8.000     4    infeas    0.800       0.500      
+  5    2.0   0.8   8.000     8    0.97025   0.800       0.900      
+  5    3.0   1.0   15.000    2    infeas    1.000       0.200      
+  5    3.0   1.0   15.000    4    infeas    1.000       0.333      
+  5    3.0   1.0   15.000    8    infeas    1.000       0.600      
+  5    3.0   0.8   12.000    2    infeas    0.800       0.200      
+  5    3.0   0.8   12.000    4    infeas    0.800       0.333      
+  5    3.0   0.8   12.000    8    infeas    0.800       0.600      
+  5    5.0   1.0   25.000    2    infeas    1.000       0.120      
+  5    5.0   1.0   25.000    4    infeas    1.000       0.200      
+  5    5.0   1.0   25.000    8    infeas    1.000       0.360      
+  5    5.0   0.8   20.000    2    infeas    0.800       0.120      
+  5    5.0   0.8   20.000    4    infeas    0.800       0.200      
+  5    5.0   0.8   20.000    8    infeas    0.800       0.360      
+  5    9.0   1.0   45.000    2    infeas    1.000       0.067      
+  5    9.0   1.0   45.000    4    infeas    1.000       0.111      
+  5    9.0   1.0   45.000    8    infeas    1.000       0.200      
+  5    9.0   0.8   36.000    2    infeas    0.800       0.067      
+  5    9.0   0.8   36.000    4    infeas    0.800       0.111      
+  5    9.0   0.8   36.000    8    infeas    0.800       0.200      
+  5    17.0  1.0   85.000    2    infeas    1.000       0.035      
+  5    17.0  1.0   85.000    4    infeas    1.000       0.059      
+  5    17.0  1.0   85.000    8    infeas    1.000       0.106      
+  5    17.0  0.8   68.000    2    infeas    0.800       0.035      
+  5    17.0  0.8   68.000    4    infeas    0.800       0.059      
+  5    17.0  0.8   68.000    8    infeas    0.800       0.106      
+
+  per-stratum baseline commitments b (from the baseline's own configuration):
+    stratum                    S          K_b cap      b range         
+    dspine2 learned            1          8            1..9            
+    dspark learned             1          5            1..6            
+    learned                    2..3       2            1..3            
+    learned                    >=4        0            1..1            
+    suffix                     1..3       min(n,128)   1..129          
+    suffix                     >=4        16           1..17           
+    backed off                 any        0 or 1 probe 1 or 2          
+  citations: draft_cap V/.../runtime_internal.hpp:657-673; defaults :1515-1520; plan V/.../spec.cpp:202-217
+
+  required speedup for the per-session floor, from archived unqualified client rates
+  (parent brief grounding; not a reproducible win, not measured here)
+    solo prose (short)       rate= 39.37 target=100.0  required X=2.540  3x suffices
+    solo repetitive edit     rate= 90.43 target=100.0  required X=1.106  3x suffices
+    S=2 slowest prose        rate= 22.16 target= 40.0  required X=1.805  3x suffices
+    S=2 slowest edit         rate= 16.33 target= 40.0  required X=2.449  3x suffices
+    S=4 slowest prose        rate= 13.89 target= 40.0  required X=2.880  3x suffices
+    S=4 slowest edit         rate= 10.11 target= 40.0  required X=3.956  3x is NOT enough
+    S=8 slowest prose        rate=  8.64 target= 40.0  required X=4.630  3x is NOT enough
+    S=8 slowest edit         rate=  6.53 target= 40.0  required X=6.126  5x is NOT enough
+  at S=8 a non-suffix stream has b=1, so the floor needs c >= 4.630 (prose) and 6.126 (edit) commits per step at r=1
+
+  per-stream floor (events.md): every eligible session needs >=40 committed tok/s
+  and >=400 tokens in every complete rolling 10 s
+    step time 0.100 s -> 100 steps per window; the floor needs c_i >= 4.00 (rate) and >= 4.00 (window)
+    eight sessions c={5,5,5,5,5,5,5,1}: mean c=4.500 clears the aggregate target,
+    minimum c=1 violates the per-session floor
+    the binding stratum at S=8 (non-suffix, b=1, r=1):
+      X=3 K=2  c_req=3.0 feasible
+      X=3 K=4  c_req=3.0 feasible
+      X=3 K=8  c_req=3.0 feasible
+      X=3 K=16 c_req=3.0 feasible
+      X=5 K=2  c_req=5.0 INFEASIBLE (c_req > K+1)
+      X=5 K=4  c_req=5.0 feasible
+      X=5 K=8  c_req=5.0 feasible
+      X=5 K=16 c_req=5.0 feasible
+    for X=3 the candidate must accept >=2 drafts per step for every stream at S=8,
+    which the baseline's own cap forbids (draft_cap returns 0 when active > 3)
+
+== E. negative control ==
+  sum over depth of survival: exact=2.5000  proposed-denominator=1.5000
+  projected commits, depth-4 policy: exact=5.0000  bonus-counted=6.0000
+  a K=128 suffix stream leaves 112 planned, 85 verified and 84 accepted positions outside every by_pos array
+  offer chain beyond d=15: granted=112 produced=112 planned=112 verified=85 accepted=84 (unidentified per depth)
+
+== F. summary ==
+  checks run: 152, failed: 0

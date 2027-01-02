@@ -1,0 +1,39 @@
+== source checksums ==
+bc191b175778effb6f7ea7da7d9ec8fd614b796390a66ad066c5ed0767fc593d  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/d01/d01_drop_consumer_fence.patch
+65600679d8325c0593698dfbbc9f4efaf10a81daced1c7e4fa544ba7e84a6149  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/d03/d03_sim.cpp
+5e839041a86944cc30011368a590f8445afc2f8ddbf4becbe2c0672fbdf72e89  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/d03/extract.sh
+a7d509fe03d48db2767e17b9cf76a1ffc1d76b8b2b8028bf5295625f61210c42  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/DeepInfer/REVISION
+21064af96b986f23a810dd056f2919e9e036130e8fbf13645560944deebba3d9  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/DeepInfer/csrc/graph_timer/graph_timer_cuda.cpp
+5cab67b5c70a2c38b9d46c94acebf6c236621ed46f56d45346d6f5c641eb576a  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/DeepInfer/deepinfer/worker/cuda_graph_runner.py
+afe76aa158040563742c3bd5500707fbad3708e06ae6c572294c364a8254acd5  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/FreeToken/REVISION
+377c23e63fc3f2ead468c90b3c9935918d7043728d1efaf989560b4f6d4af70c  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/FreeToken/python/freetoken/engine/graph.py
+b1c15d19e1a238593686f203fc57eff6981ff79b046cc31e8c7fe841d88eb41a  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/FreeToken/python/freetoken/kernel/csrc/cpu_moe/cpu_moe_ext.cpp
+4194884d0944040c115452530d0232d610b1b2f24d5f9bda50432e809328b749  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/FreeToken/python/freetoken/kernel/csrc/cpu_moe/gpu_sync.h
+a6481a21c52d7d2297abdf01b4aaec1d0b79b5c94569b5954bf947fd3fb49a7f  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/FreeToken/python/freetoken/kernel/csrc/cpu_moe/gpu_sync_hip.cpp
+e13c4f6433d51946ebf11e45978b26bf6bb0e702ef0ee17c4b0b78525d1ec0a8  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/Strata/REVISION
+2dfb4794fb65ce29431b4d95f07dbac293fe023e2b409df148ec6d30ab322e86  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/Strata/engine/src/split/src/prefill.cu
+e350da10025d809c9ac795ddf2b5bc6a0fe571e2ca2f531d4f63ca3566777faf  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/exllamav3/REVISION
+e7922e4e0f653a1b5dd8bce69d21a170702ccdcae204c08362c4ae8495f70a72  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/exllamav3/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+7cdc51b75a11aba20896de97a2f10583f934aacc79e9b1faa2c51c11f83eb5b1  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/exllamav3/exllamav3/exllamav3_ext/cpu/moe_handoff.h
+57855d3af3750479a2cea0f9666e2b0f1eb6d64c95a8476c21fc9c422ab84128  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/gufo/REVISION
+68357bbfc2626b615efb0e087d2b18b96aa50564a8cd0dff62e593d1d1f58474  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/upstream/gufo/src/runtime/hip/transfer_pool.cpp
+f9cbad7bf2a56550bdfd0d7c5bf7524782f26eee5d10fcbe5dc79073fe7097cb  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/PERF_LEDGER.md
+db5700ca38c1e8fe116a91acafdd25becccc9a254ee1882e1dfca899abeda356  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/collectives.cpp
+4270572a32eb2052b8e33fa0e8a7caade79eef2e00f7ec22d473010a79bb1e50  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/cp_graph.cpp
+49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp
+aeea90688448b1ba5e5c7384c640a66b749a0ae18deed24f28e2567748ef6f7c  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/runtime_internal.hpp
+891af0af8897c3b757b8dd909f43ba1d3b7467be61fe0ba15da0b31056213cf3  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/runtime_ops.hip
+0acd887dbe9355de75745cbb933aab2ddabecb997f3c592e05082b5568f32ce2  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/transport/include/halomesh_transport.h
+03b94f504e643188e5bd1513fdd07de7ef0f76b552cd9b028ac656314f781e59  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/transport/src/rdma_fabric.cpp
+b801f7ec36111668358463b492a2d208e8b2dd40ecdbb1dd166b4f050a661024  /tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/transport/src/reduce3.hpp
+== derived counts ==
+calls=85
+reduce_calls=83
+wait_calls=2
+signal_words=251
+normal_layer_waits_removed=76
+engram_layer_waits_removed=6
+embed_waits_removed=1
+total_projection_waits_removed=83
+== summary ==
+checked_files=27 failures=0

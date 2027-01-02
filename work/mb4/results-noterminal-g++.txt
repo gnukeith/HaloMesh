@@ -1,0 +1,5 @@
+noterminal control-deferred   viol= 0 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=6 gate_bytes=768 group_colls=3 group_bytes=393216
+noterminal control-eager      viol= 0 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=6 gate_bytes=768 group_colls=3 group_bytes=393216
+noterminal cancel-deferred    viol=17 hist= 0 status=4/4/9 entered=0/0/0 fatal=1 gate_rounds=2 gate_bytes=192 group_colls=0 group_bytes=0
+noterminal cancel-eager       viol=17 hist= 0 status=4/4/0 entered=0/0/0 fatal=1 gate_rounds=2 gate_bytes=192 group_colls=0 group_bytes=0
+arm=noterminal cases=4 checks_failed=0

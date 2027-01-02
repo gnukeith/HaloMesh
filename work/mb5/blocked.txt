@@ -1,0 +1,44 @@
+--- --sessions 300
+BLOCKED: unsupported shape, no reconciliation produced
+  sessions               0 < sessions <= 256 sequence slots  [W runtime/src/engine.cpp seq_lookup]
+  spec_slots             sessions exceed kSpecSlots  [W runtime/src/runtime_internal.hpp kSpecSlots]
+exit=2
+--- --input-tokens 409601
+BLOCKED: unsupported shape, no reconciliation produced
+  prefix_target          prefix attach target must be a multiple of 128  [W runtime/src/prefix.cpp PrefixRequest::valid]
+  control_pages          the control plane floors tokens/128 and would drop the tail page  [G src/prefix.rs insert_checkpoint_with_images]
+exit=2
+--- --ranks 2
+BLOCKED: unsupported shape, no reconciliation produced
+  ranks                  world_size must be exactly 3  [W include/halomesh_engine.h HM_ENGINE_WORLD_SIZE]
+exit=2
+--- --max-context-tokens 262144
+BLOCKED: unsupported shape, no reconciliation produced
+  control_context        input exceeds HALOMESH_MAX_CONTEXT_TOKENS  [G src/main.rs parse_context_env]
+exit=2
+--- --input-tokens 1048577
+BLOCKED: unsupported shape, no reconciliation produced
+  context                input + generation exceeds HM_CONTEXT_MAX  [W runtime/src/engine.cpp step_plan_build E_CAPACITY]
+  control_context        input exceeds HALOMESH_MAX_CONTEXT_TOKENS  [G src/main.rs parse_context_env]
+  prefix_target          prefix attach target must be a multiple of 128  [W runtime/src/prefix.cpp PrefixRequest::valid]
+  control_pages          the control plane floors tokens/128 and would drop the tail page  [G src/prefix.rs insert_checkpoint_with_images]
+exit=2
+--- --spec-drafts 600
+BLOCKED: unsupported shape, no reconciliation produced
+  spec_drafts            exceeds kSpecMaxDrafts  [W runtime/src/engine.cpp E_CAPACITY]
+  spec_drafts_total      sessions x drafts exceeds kSpecMaxDrafts  [W runtime/src/engine.cpp E_CAPACITY]
+  spec_rows              verify rows exceed kSpecBatchRows  [W runtime/src/engine.cpp plan.spec_verify E_CAPACITY]
+exit=2
+--- --kv-pool-bytes 1000
+BLOCKED: unsupported shape, no reconciliation produced
+  kv_pool_bytes          below one KV page  [W runtime/src/engine.cpp workspace_init]
+exit=2
+--- --prefix-shared-tokens 409600
+BLOCKED: unsupported shape, no reconciliation produced
+  prefix_shared_tokens   the assignment requires private, unshared histories  [shape]
+exit=2
+--- --spec-drafts 100
+BLOCKED: unsupported shape, no reconciliation produced
+  spec_drafts_total      sessions x drafts exceeds kSpecMaxDrafts  [W runtime/src/engine.cpp E_CAPACITY]
+  spec_rows              verify rows exceed kSpecBatchRows  [W runtime/src/engine.cpp plan.spec_verify E_CAPACITY]
+exit=2

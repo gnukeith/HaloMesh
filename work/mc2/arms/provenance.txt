@@ -1,0 +1,66 @@
+# block  source  first_line  last_line  sha256  lines
+fn_base                            base/runtime/src/forward.cpp                 710   858 1f580f8cc06845c678a23a4df317a98cff81ce7baa6f8ddaa8d8f5038ccff094  148
+fn_candidate                       candidate/runtime/src/forward.cpp            710   916 3bcfa2862dc9a7c55160221f751e5f4e2a034a0d2ddaa49c21549630066c5c3c  206
+cand_wire_decl                     candidate/runtime/src/forward.cpp            757   762 0c41c270e5fbb903cb98560d7cb8688bc6b24e8c2fc888abfcdd8e1990e0c2b3    6
+cand_dead_status                   candidate/runtime/src/forward.cpp            825   829 6362db103a4c6ec284bb1fee5bcf29993c04633727a2a74027532b4e1b26f150    5
+cand_dead_validate                 candidate/runtime/src/forward.cpp            846   869 749e7504dbaf687510c6bf41b2c9986a6f7b802cf37fcd14306b0860da7d3ffa   24
+cand_frame_lines                   candidate/runtime/src/forward.cpp            871   872 0ca5b596e7a825e420c5f4e225d8507487174da09155080b503b8599951928df    2
+cand_sig_tail                      candidate/runtime/src/forward.cpp            712   713 0bd5ed520250340e9e4b6383fbb538a133fa7621bb901e05fc78c978b744df02    2
+kQLora                             base/runtime/src/runtime_internal.hpp         44    44 83080077fd696c7411eae8393f5f31840ce3abc33279a6b7850d6da96f94f842    1
+kLayers                            base/runtime/src/runtime_internal.hpp         40    40 7b5922b48a495096f397fd89734e4581c976af1c48fe1ade621e972639a3513a    1
+kWindow                            base/runtime/src/runtime_internal.hpp         56    56 269cc549df0d3cb96a1a143439ed117340f77f0a4d36f51ac1e79a12f821d6c8    1
+kIndexTopK                         base/runtime/src/runtime_internal.hpp         59    59 a1a6c7fe9b183f641aef8dcf8bcd18e786368b7901371f0f63b0adc7e8cddd08    1
+kCandidateLayer                    base/runtime/src/runtime_internal.hpp         60    60 bcaa830c1320415ad9d30f954daccb952663917d714f4ab0633a13c103da21d6    1
+kCandidateBlocks                   base/runtime/src/runtime_internal.hpp         61    61 fab0118de6ed5d37ff834cbb2acb15dca01c5923f4c8ef3f00ebb34baedb061e    1
+kSpecBatchRows                     base/runtime/src/runtime_internal.hpp        110   110 c0e959adeab8869d475cd2bfed3aa37c4fa6af5986f7cb4b2a403199037464ef    1
+kSpecCompMaxRows                   base/runtime/src/runtime_internal.hpp        130   130 0bf96902aac0e7eaf7d0b098f7593e28acf2f4820044d6252feccf9eeaa055e1    1
+kMaxRows                           base/runtime/src/runtime_internal.hpp        107   107 42c195a8cf137584c9ab16000c43971acd713178e0ee074a8723724c5dd02801    1
+kMaxSeqSlots                       base/runtime/src/runtime_internal.hpp        108   108 acf9c1d1bc289929e1238992bf3b897f9cc17d0f87846c582bc168fe0bd286be    1
+kAttnBatchRows                     base/runtime/src/runtime_internal.hpp        109   109 cb5baba682e97f99ce7093ea3df2f5ec335bf8c5d93a81b52acaf2f6ee350acf    1
+kGatherBytes                       base/runtime/src/runtime_internal.hpp        139   139 1a31bc2beca25b0dab5d3f173c13e1abca077261e47781739f96c5a342fbe63c    1
+kPrefixTargets                     base/runtime/src/runtime_internal.hpp        488   488 0fd765a495398d952b615c58b1401dfdc93773a50c1a41e303686b378f1663b7    1
+PrefixCuts                         base/runtime/src/runtime_internal.hpp        490   490 39be225d75afbaaf11ac9cbd624e2be00e69158f74ba2de20e1cf327aa0ec0fe    1
+kEosId                             base/runtime/src/runtime_internal.hpp        106   106 4b94087561a983bf7063f747c3f0ce26f0646dec7c995cd7097e2287a6abb299    1
+kPrefixSlots                       base/runtime/src/runtime_internal.hpp        487   487 397a9ceb1faf4022c351bf1d9e625f710a7df56d9de28b5b4b557346ebd50c40    1
+kNoPrefix                          base/runtime/src/runtime_internal.hpp        492   492 c0ebde4ffd8e6956f0badb22c4c9a838a3e13702decadd81ebccfaea5e52dfb4    1
+compress_ratio                     base/runtime/src/runtime_internal.hpp        327   330 96ca3795e1f00e2f5d30584d00cd8772d13d44f8d0c411151ef6fbd628631976    4
+RowPlan                            base/runtime/src/runtime_internal.hpp        824   832 b64f1c9acb5273ba641ff6498186255d2e790543a3db149ea32feece32870514    9
+SampleParams                       base/runtime/src/runtime_internal.hpp        388   396 86733a549ec419e38b8b2862c4af360fa0831312a9a11099ebe802964a948b0e    9
+PrefixRequest                      base/runtime/src/runtime_internal.hpp        573   578 6555cc57f2f6a8a48551db3fa539cc75739a2ebe1cbac1bd76aba14fb9aca236    6
+SlotMeta                           base/runtime/src/runtime_internal.hpp        834   844 111fcb383debdd890fa9a8fffc42a388bcad51ac6e8a53d9e73a4106456a560e   11
+StepPlan                           base/runtime/src/runtime_internal.hpp        845   868 6842ccab358e267e86e1c71f81563ccf2b0eac04f2688e9db22d377e847d90e9   24
+SeqState.pages                     base/runtime/src/runtime_internal.hpp        564   564 441eeccbed988e11f2e8f5ae8ff7f0060cb783f632d7878832b8eaf9c7dc8f30    1
+HM_STEP_MAX_SLOTS                  base/include/halomesh_engine.h                16    16 657de4fb01ff005f9eeea3954a360559156433b050edd3c77c29e120d92b3f61    1
+HM_STEP_PREFILL_RING_TOKENS        base/include/halomesh_engine.h                20    20 80a19e4fbf2c24aa5808f298cd7b4f066e6d899635704294cf4ae34b8ceca2b5    1
+HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS base/include/halomesh_engine.h                21    21 bda0eba7aba7e73813780583d0b0a6f40940b8cdf729fcb95b86df9eb7bc2278    1
+HM_CONTEXT_MAX                     base/include/halomesh_kernels.h              247   247 8e7a95d675b4548082c1b21bd215f1d78e887a3e1c20b3298debea956dedca86    1
+HM_PAGE_TOKENS                     base/include/halomesh_kernels.h              247   247 8e7a95d675b4548082c1b21bd215f1d78e887a3e1c20b3298debea956dedca86    1
+PrefixPins                         base/runtime/src/runtime_internal.hpp        489   489 0417a9647889dc4101b93caf718b5955c2726542bd352d5169b62dee2cf4d885    1
+kIndexSources                      candidate/runtime/src/runtime_internal.hpp    65    65 81c25bc550c655f67fcf0934977202cacc77b99474e2daa96b0ab45855d45e8a    1
+is_index_source                    candidate/runtime/src/runtime_internal.hpp    66    70 1d02e3ad7d3cba62d928d85c043c4f5033dad87c9d6b68ea97b7ee8b5fda029c    5
+first_compact_index_layer          candidate/runtime/src/runtime_internal.hpp    73    78 d467aba32a4aaaca357efc8009507b5241362bd06fcd0cee3afda4b88dfe7c1b    6
+kCompactIndexLayer                 candidate/runtime/src/runtime_internal.hpp    79    79 b60371b955c1aadff9cbc86c03634d7cc973bf4f04d6a79d7f74d33fcb12f5cb    1
+index_sources_in_range             candidate/runtime/src/runtime_internal.hpp    80    84 9ccd3ec4b84447a428e88102feb81b8f7a7cefdfa7b96dfcb4d89f7ac63a70d0    5
+static_assert_index_sources        candidate/runtime/src/runtime_internal.hpp    85    85 0f0ec0a60419cadec5f01f19be8690323c2fcdcf6456d16f8d6ec428c545e3d9    1
+static_assert_candidate_layer      candidate/runtime/src/runtime_internal.hpp    86    87 aa145bcf37fbcd7f8d5511585c6417e53054bb4c45b415e553716a1118f5b957    2
+static_assert_compact_layer        candidate/runtime/src/runtime_internal.hpp    88    90 c56adfc37697989e4a729ce6b15ebb76dca68fd305ddb54538ad15153163a779    3
+yoco_cone_begin                    candidate/runtime/src/runtime_internal.hpp  1764  1768 3b8be093e8122ea0cbacf3efa38dd88bfeee6010a71c28acf30574d76abcdd93    5
+cone_containment_static_assert     candidate/runtime/src/runtime_internal.hpp  1772  1781 41f3acc35ad98e39d3a247a8eb88a055daa897a5e765e3701265449cb29d7afa   10
+YocoPlan                           candidate/runtime/src/runtime_internal.hpp  1785  1808 6bb863f190c42f52c4d0435845261fde5611aab98bf1f645c4deddb8dd1f0b57   24
+YocoPlan_ctor                      candidate/runtime/src/schedule.cpp            34    53 89ec780faf260d7513ddea54789c3a478620d8a28c577534558444624631a9fa   20
+YocoPlan_late_dead                 candidate/runtime/src/schedule.cpp            60    66 a05eecef7a4538b16a17049e38b17cea9ff51499ce8b6b0ac617a31e2bc22f81    7
+YocoPlan_Spans_add                 candidate/runtime/src/schedule.cpp            68    78 f243c43600e2e35911d9bf0c49945489b732e85dafc446c75073d9e5c633ceb1   11
+YocoPlan_spans                     candidate/runtime/src/schedule.cpp            80    99 561f6024f5411d24c1760f17a7076c19ef1766d2f5c969d150cfb69109b43485   20
+base_fabric_preflight_mode         base/runtime/src/engine.cpp                 1222  1227 574a7d2d44263d73a91c5415e7556397ffe5291e8036cf5dddca014ef0496582    6
+base_preflight_handshake           base/runtime/src/engine.cpp                 1366  1383 d4ce97e8426184b62b577997c75ba77363a78f37cef17269f2b57bb4f2aa922c   18
+base_kCmdReady                     base/runtime/src/engine.cpp                   24    24 c13d9d0fff8fc9620863c4032b570519378dbd2ff4e5e8dd607f2af8c41381e9    1
+hm_engine_status_enum              base/include/halomesh_engine.h                29    41 804e9df233277d2824ea68bd7c432358e521c5ad26657129de13fd065189fd2a   13
+HM_RDMA_LINKS                      base/transport/include/halomesh_transport.h    56    56 5415a3d97ba9756a0f673d98958ed03ec70b554489f25907e07ef24aac68482b    1
+HM_RDMA_INLINE_MAX_BYTES           base/transport/include/halomesh_transport.h    73    73 584aa625ecb02e0b2a283c96345139be9fcdc8481660f5ec26f832ad45414ce0    1
+hm_rdma_inline_exchange_t          base/transport/include/halomesh_transport.h   525   529 68463d8aedd9ccf16716311e386ababfe87e8ed3bbd776602736d522b08b39e4    5
+
+# emitted arms
+arm_original                       sha256=1f580f8cc06845c678a23a4df317a98cff81ce7baa6f8ddaa8d8f5038ccff094 lines=148
+arm_skips                          sha256=577bce4d6b579386f9af8162db9123bf41c1c5aa749c217df168840e598a8add lines=186
+arm_mapped                         sha256=14da0eb1c59832c15870a88f67886cd077cb6e8a1165dc87567aed7fd671097d lines=172
+arm_both                           sha256=3bcfa2862dc9a7c55160221f751e5f4e2a034a0d2ddaa49c21549630066c5c3c lines=206

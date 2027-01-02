@@ -1,0 +1,22 @@
+pins ok: {'me10': '91600d71854c', 'd167': '018a014adbce', 'd142': '8d98e47b7d63', 'e224': '35009d2a8b5c'}
+selftest: {'random_fraction_mismatches': 0, 'd142_fma_vectors_checked': 9, 'd142_fma_failures': 0, 'd142_activation_vectors_checked': 16, 'd142_activation_failures': 0, 'asc_predicate': {'1.0': False, '2^-127': False, 'zero': True, '-1.0': True, '1.5': True, 'NaN': True, '+Inf': True, 'subnormal_two_bits': True}}
+activation reach: {'routed': {'preimage_bf16_y': '0x2000', 'activation_bf16': '0x80', 'activation_f32': '0x800000', 'equals_2^-126': True}, 'dense': {'preimage_bf16_y': '0x2000', 'activation_bf16': '0x80', 'activation_f32': '0x800000', 'equals_2^-126': True}}
+minimal witness mode outputs:
+  mode 0 guard 0x0 0 dense 0x0 0 noreplay 0x80000000 0
+  mode 1 guard 0x0 0 dense 0x0 0 noreplay 0x80000000 0
+  mode 2 guard 0x0 0 dense 0x0 0 noreplay 0x80000000 0
+  mode 3 guard 0x81c00000 0 dense 0x81c00000 0 noreplay 0x81c00000 0
+minimization prefix mismatches: [(1, []), (2, []), (3, []), (4, []), (5, []), (6, []), (7, []), (8, []), (9, []), (10, []), (11, []), (12, []), (13, []), (14, []), (15, []), (16, []), (17, [0, 1, 2])]
+remove_group mismatches: 0
+remove_active mismatches: 0
+flip/dead controls: {'mismatch_modes': []} {'mismatch_modes': []}
+fully dead control: {'me10_zero_contrib': {'ftz=0': {'zero_contrib_true_bits': '0x80400000', 'zero_contrib_false_bits': '0x80400000', 'differ': False}, 'ftz=1': {'zero_contrib_true_bits': '0x0', 'zero_contrib_false_bits': '0x80000000', 'differ': True}}, 'actual_body': {'0': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}, '1': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}, '2': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}, '3': {'guard': '0x81800000', 'dense': '0x81800000', 'noreplay': '0x81800000', 'all_equal': True}}}
+no-flush signed subnormal tie: {'0': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}, '1': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}, '2': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}, '3': {'guard': '0x0', 'dense': '0x0', 'noreplay': '0x0', 'all_equal': True}}
+search encoded split guard_vs_noreplay: {0: 0, 1: 0, 2: 0, 3: 0}
+search structured native guard_vs_noreplay: {0: 160, 1: 160, 2: 160, 3: 0}
+search structured signed guard_vs_noreplay: {0: 160, 1: 160, 2: 160, 3: 0}
+search above-threshold mismatches: {'bf16_ge_2^-118': {0: 0, 1: 0, 2: 0, 3: 0}, 'e4m3_scaled_ge_2^-122': {0: 0, 1: 0, 2: 0, 3: 0}, 'fp32_ge_2^-102': {0: 0, 1: 0, 2: 0, 3: 0}}
+search signed random: {'cases': 180, 'mode3_mismatches': 0, 'flush_mode_or_guard_dense_mismatches': 0}
+arithmetic path found: 3
+e224 panel observation: {'metadata_denorm_mode_32_lines': [6, 18, 30], 'panels_sh_has_ieee_denorm_flag': False, 'dense_hip_states_ieee_flags': True, 'interpretation': 'metadata 3 is emitted without the IEEE-denorm flags dense.hip says are required; host mock g_mode=3 keep-both is not source evidence of hardware mode semantics'}
+wrote results.json and counterexample.json

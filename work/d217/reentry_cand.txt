@@ -1,0 +1,2 @@
+arm=cand mode=reentry
+reentry arm=cand outer_status=26 outer_ready=1 inner_status=20 inner_ready=0 calls=1 reader_failed=1 pending=0 slot_active=0

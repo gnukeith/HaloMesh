@@ -1,0 +1,1 @@
+D332 cases=70 checks=21051 failed=0 elapsed_ns=3023574426 peak_rss_kib=334692 burst72_median_ns=130693111 burst72_min_ns=129543204 burst72_max_ns=173749617

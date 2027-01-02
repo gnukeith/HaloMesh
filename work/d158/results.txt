@@ -1,0 +1,15 @@
+cases=1058 diff_base=0 diff_oracle=0 first=-
+mutant=thresh_nomask    caught=1
+mutant=keep_off1        caught=1
+mutant=no_highid        caught=1
+mutant=narrow_shift     caught=1
+mutant=compact_le       caught=1
+mutant=narrow_rank      caught=1
+mutant=boundary_rev     caught=1
+mutant=nth_off          caught=1
+bench cand rows=8 k=1024 host_ms=0.0721
+bench base rows=8 k=1024 host_ms=0.1261
+bench cand rows=64 k=1024 host_ms=0.5776
+bench base rows=64 k=1024 host_ms=1.5509
+bench cand rows=128 k=1024 host_ms=1.1741
+bench base rows=128 k=1024 host_ms=3.2039

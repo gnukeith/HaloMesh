@@ -1,0 +1,18 @@
+frames=2 runs=1 events={'step': 1, 'drain': 1}
+run=000000000000002a frames=2 steps=1 terminal=True proven_complete=True unknown_records=0
+GAP [snapshot_ledger_absent] compact snapshot carries no records_written/bytes_written counters
+cannot_be_proven_from_frames:
+  - tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it
+  - the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written
+  - frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content
+  - delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band
+  - committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet
+  - an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters
+  - a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for
+  - clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it
+validation_errors=0 loss_findings=0 unknown_findings=0 gaps=1
+verdict=clean
+capture_validity=valid
+task_success=unknown
+performance_eligible=false
+  BLOCK [delivery_incomplete] 000000000000002a: delivery is not complete ({'unattempted': 4}, incomplete_streams=1, ok=False)

@@ -1,0 +1,11 @@
+built out/f09_test
+cost: building production-shape synthetic weights (H=2048 I=7680 NH=16 NKV=4 HD=128 L=7)
+  M rows    median ms       ns/row        GFLOP/s      MFLOP/row
+      64       34.530     539531.0          497.7          268.5
+     128       63.602     496890.1          540.4          268.5
+     256      122.994     480445.0          558.9          268.5
+     512      238.542     465903.1          576.3          268.5
+
+eliminated slice (2 conv layers + qkvg) at production shapes, single core:
+  T=210 1 call  cached=58  -> saving depends on the measured ns/row above
+  T=980 8 calls cached=548 -> saving depends on the measured ns/row above

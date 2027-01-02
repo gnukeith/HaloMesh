@@ -1,0 +1,36 @@
+eval9 security/integrity static audit evidence
+date_utc=2026-12-29T22:49:55Z
+base=db0143abed1c91c5c69f984f0cd69f7df934949d
+worktree=fresh-b8 clean apply + reverse check
+dba4064a212ac6a3cd4ff0bc5093ed76145d30addee6ccf2a77364e5b3f38501  /workspace/HaloMesh-DSpine-study-20261228/research128/release/clean2/eval9/overlay.patch
+bfcd5c8cc1111a4ad68993a8249314b699a2de482ec14347e2d5017d946b9183  /workspace/HaloMesh-DSpine-study-20261228/lab/eval9-delta/eval9-delta.diff
+expected.sha256: 433/433 OK
+changed_24_files:
+ M control-plane/src/ffi.rs
+ M control-plane/src/http.rs
+ M control-plane/src/keys.rs
+ M control-plane/src/main.rs
+ M control-plane/src/prefix.rs
+ M control-plane/src/scheduler.rs
+ M control-plane/tests/common/mod.rs
+ M kernels/runtime/CMakeLists.txt
+ M kernels/runtime/include/halomesh_runtime.h
+ M kernels/runtime/runtime.map
+ M kernels/runtime/src/collectives.cpp
+ M kernels/runtime/src/engine.cpp
+ M kernels/runtime/src/forward.cpp
+ M kernels/runtime/src/prefix.cpp
+ M kernels/runtime/src/runtime_internal.hpp
+ M kernels/runtime/src/schedule.cpp
+ M kernels/runtime/src/snapshot.cpp
+ M kernels/runtime/src/snapshot.hpp
+ M kernels/runtime/src/worker_config.hpp
+ M kernels/runtime/tests/fabric_parity.cpp
+ M kernels/transport/include/halomesh_transport.h
+ M kernels/transport/src/rdma_fabric.cpp
+ M kernels/transport/src/rdma_runtime.hpp
+?? control-plane/tests/revocation_purge_contract.rs
+diffstat:
+ kernels/transport/src/rdma_fabric.cpp          |  244 +-
+ kernels/transport/src/rdma_runtime.hpp         |    4 +
+ 23 files changed, 8084 insertions(+), 588 deletions(-)

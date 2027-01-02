@@ -1,0 +1,37 @@
+epilogue descriptors (native shape -> rank-local shape, start)
+layers.0.attention_connection.reader.read_logit      r0 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.reader.read_logit      r1 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.reader.read_logit      r2 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.writer.write_logit     r0 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.writer.write_logit     r1 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.writer.write_logit     r2 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.writer.discount.retention_logit r0 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.writer.discount.retention_logit r1 [3,0]->[3,0] start[0,0] 6 B
+layers.0.attention_connection.writer.discount.retention_logit r2 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_norm.weight                             r0 [64,0]->[64,0] start[0,0] 128 B
+layers.0.ffn_norm.weight                             r1 [64,0]->[64,0] start[0,0] 128 B
+layers.0.ffn_norm.weight                             r2 [64,0]->[64,0] start[0,0] 128 B
+layers.0.ffn_connection.reader.read_logit            r0 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.reader.read_logit            r1 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.reader.read_logit            r2 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.writer.write_logit           r0 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.writer.write_logit           r1 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.writer.write_logit           r2 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.writer.discount.retention_logit r0 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.writer.discount.retention_logit r1 [3,0]->[3,0] start[0,0] 6 B
+layers.0.ffn_connection.writer.discount.retention_logit r2 [3,0]->[3,0] start[0,0] 6 B
+layers.0.routed_expert_up_proj.weight                r0 [64,64]->[22,64] start[0,0] 2816 B
+layers.0.routed_expert_up_proj.weight                r1 [64,64]->[21,64] start[22,0] 2688 B
+layers.0.routed_expert_up_proj.weight                r2 [64,64]->[21,64] start[43,0] 2688 B
+layers.0.routed_expert_norm.weight                   r0 [64,0]->[64,0] start[0,0] 128 B
+layers.0.routed_expert_norm.weight                   r1 [64,0]->[64,0] start[0,0] 128 B
+layers.0.routed_expert_norm.weight                   r2 [64,0]->[64,0] start[0,0] 128 B
+layers.0.shared_experts.w1.weight                    r0 [64,64]->[22,64] start[0,0] 2816 B
+layers.0.shared_experts.w1.weight                    r1 [64,64]->[21,64] start[22,0] 2688 B
+layers.0.shared_experts.w1.weight                    r2 [64,64]->[21,64] start[43,0] 2688 B
+layers.0.shared_experts.w2.weight                    r0 [64,64]->[64,22] start[0,0] 2816 B
+layers.0.shared_experts.w2.weight                    r1 [64,64]->[64,21] start[0,22] 2688 B
+layers.0.shared_experts.w2.weight                    r2 [64,64]->[64,21] start[0,43] 2688 B
+rank 0: w1 rows [0,22) w2 cols [0,22) up rows [0,22)
+rank 1: w1 rows [22,43) w2 cols [22,43) up rows [22,43)
+rank 2: w1 rows [43,64) w2 cols [43,64) up rows [43,64)

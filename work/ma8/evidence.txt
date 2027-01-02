@@ -1,0 +1,356 @@
+A8 branch-vs-chain optimizer -- host CPU study, no hardware claim
+reference-v8 constants mirrored; d92 layout, y05 fork-row rule
+
+[shape contract (d92 layout, equal target shape)]
+  chain K=8 -> V=9 rows; fork K=8 j=1 -> V=9 rows, draft rows 8 vs 8
+[closed-form algebra on arbitrary laws]
+[exact rational enumeration (L1)]
+  forkable lossless-q K=3 j=1: E[chain]=2.952000000 E[fork]=2.640000000 diff=-0.312000000 predicted=-0.312000000 P(+1)=0.200000 P(-1)=0.512000 leaves=126 paths=27
+  flat     greedy     K=2 j=1: E[chain]=3.000000000 E[fork]=2.000000000 diff=-1.000000000 predicted=-1.000000000 P(+1)=0.000000 P(-1)=1.000000
+[negative control: per-child q acceptance breaks the sampled law]
+  target       law=[0.500000 0.200000 0.300000]
+  shipped      law=[0.500000 0.200000 0.300000]
+  per-child    law=[0.500000 0.266667 0.233333]
+[greedy lossless transitions (stream equality with plain decode)]
+[ideal law vs seeded law (counterexample)]
+  seed 1 first divergence at index 1
+  plain : 4 3 0 1 6 0 0 7 0 3 5 6 2 4 0 6 5 6 7 4 4 3 5 4
+  chain : 4 3 0 1 6 0 0 7 0 2 6 3 5 0 7 5 0 5 7 3 0 3 0 5
+  fork  : 4 0 2 0 0 1 3 6 0 3 6 0 3 4 6 3 2 5 1 7 2 2 5 1
+  first-token empirical law max |delta| = 0.00155 over 40000 draws
+[causal freeze]
+  chain commits/step 2.1950   clairvoyant-fork 2.7375
+[closed form vs the seeded walk (fixed shapes, same law)]
+  regime               mode        K   j      b walk     b law    c walk     c law
+  familiar-prose       greedy      2   -      2.6261    2.6250         -         -
+  familiar-prose       greedy      2   1           -         -    1.8758    1.8750
+  familiar-prose       greedy      4   -      3.8718    3.8750         -         -
+  familiar-prose       greedy      4   1           -         -    3.2489    3.2500
+  familiar-prose       greedy      4   3           -         -    3.2489    3.2500
+  familiar-prose       onehot      2   -      1.7780    1.7731         -         -
+  familiar-prose       onehot      2   1           -         -    1.7349    1.7343
+  familiar-prose       onehot      4   -      1.9763    1.9744         -         -
+  familiar-prose       onehot      4   1           -         -    2.1311    2.1273
+  familiar-prose       onehot      4   3           -         -    1.9631    1.9631
+  familiar-prose       lossless-q  2   -      2.2523    2.2489         -         -
+  familiar-prose       lossless-q  2   1           -         -    1.8274    1.8281
+  familiar-prose       lossless-q  4   -      2.9623    2.9690         -         -
+  familiar-prose       lossless-q  4   1           -         -    2.7784    2.7798
+  familiar-prose       lossless-q  4   3           -         -    2.7371    2.7265
+  moderate             greedy      2   -      1.8867    1.8750         -         -
+  moderate             greedy      2   1           -         -    1.6319    1.6250
+  moderate             greedy      4   -      2.0141    2.0000         -         -
+  moderate             greedy      4   1           -         -    2.0141    2.0000
+  moderate             greedy      4   3           -         -    2.0141    2.0000
+  moderate             onehot      2   -      1.5582    1.5438         -         -
+  moderate             onehot      2   1           -         -    1.5970    1.5965
+  moderate             onehot      4   -      1.6240    1.6213         -         -
+  moderate             onehot      4   1           -         -    1.8120    1.8046
+  moderate             onehot      4   3           -         -    1.6408    1.6400
+  moderate             lossless-q  2   -      2.1831    2.1768         -         -
+  moderate             lossless-q  2   1           -         -    1.7742    1.7725
+  moderate             lossless-q  4   -      2.8426    2.8174         -         -
+  moderate             lossless-q  4   1           -         -    2.6441    2.6388
+  moderate             lossless-q  4   3           -         -    2.5873    2.5862
+  unfamiliar           greedy      2   -      1.1255    1.1250         -         -
+  unfamiliar           greedy      2   1           -         -    1.1255    1.1250
+  unfamiliar           greedy      4   -      1.1255    1.1250         -         -
+  unfamiliar           greedy      4   1           -         -    1.1255    1.1250
+  unfamiliar           greedy      4   3           -         -    1.1255    1.1250
+  unfamiliar           onehot      2   -      1.3308    1.3273         -         -
+  unfamiliar           onehot      2   1           -         -    1.3519    1.3522
+  unfamiliar           onehot      4   -      1.3526    1.3484         -         -
+  unfamiliar           onehot      4   1           -         -    1.4425    1.4337
+  unfamiliar           onehot      4   3           -         -    1.3389    1.3482
+  unfamiliar           lossless-q  2   -      2.3544    2.3551         -         -
+  unfamiliar           lossless-q  2   1           -         -    1.8024    1.7991
+  unfamiliar           lossless-q  4   -      3.1593    3.1521         -         -
+  unfamiliar           lossless-q  4   1           -         -    2.8330    2.8398
+  unfamiliar           lossless-q  4   3           -         -    2.8250    2.8294
+  adversarial-all-fail greedy      2   -      1.0000    1.0000         -         -
+  adversarial-all-fail greedy      2   1           -         -    1.0000    1.0000
+  adversarial-all-fail greedy      4   -      1.0000    1.0000         -         -
+  adversarial-all-fail greedy      4   1           -         -    1.0000    1.0000
+  adversarial-all-fail greedy      4   3           -         -    1.0000    1.0000
+  adversarial-all-fail onehot      2   -      1.2448    1.2398         -         -
+  adversarial-all-fail onehot      2   1           -         -    1.2308    1.2331
+  adversarial-all-fail onehot      4   -      1.2484    1.2492         -         -
+  adversarial-all-fail onehot      4   1           -         -    1.2878    1.2812
+  adversarial-all-fail onehot      4   3           -         -    1.2484    1.2489
+  adversarial-all-fail lossless-q  2   -      1.7228    1.7112         -         -
+  adversarial-all-fail lossless-q  2   1           -         -    1.4889    1.4886
+  adversarial-all-fail lossless-q  4   -      1.8753    1.8645         -         -
+  adversarial-all-fail lossless-q  4   1           -         -    1.8236    1.8166
+  adversarial-all-fail lossless-q  4   3           -         -    1.8236    1.8166
+  runner-up-heavy      greedy      2   -      1.8867    1.8750         -         -
+  runner-up-heavy      greedy      2   1           -         -    1.8758    1.8750
+  runner-up-heavy      greedy      4   -      2.0141    2.0000         -         -
+  runner-up-heavy      greedy      4   1           -         -    2.2580    2.2500
+  runner-up-heavy      greedy      4   3           -         -    2.0141    2.0000
+  runner-up-heavy      onehot      2   -      1.5606    1.5619         -         -
+  runner-up-heavy      onehot      2   1           -         -    1.7533    1.7463
+  runner-up-heavy      onehot      4   -      1.6286    1.6317         -         -
+  runner-up-heavy      onehot      4   1           -         -    1.9466    1.9479
+  runner-up-heavy      onehot      4   3           -         -    1.6660    1.6720
+  runner-up-heavy      lossless-q  2   -      2.1494    2.1414         -         -
+  runner-up-heavy      lossless-q  2   1           -         -    1.7790    1.7747
+  runner-up-heavy      lossless-q  4   -      2.6774    2.6978         -         -
+  runner-up-heavy      lossless-q  4   1           -         -    2.5786    2.5708
+  runner-up-heavy      lossless-q  4   3           -         -    2.5046    2.5205
+[bounds and generator safety]
+  admissible shapes over K<=12: 78
+[regimes: equal target shape, paired fresh anchors]
+  commits per step b (chain) and c (fork); speedup = c/(b*r), r = 1 + h
+  regime               mode        K     b chain      c O2  c/(b r)      c O1  c/(b r)   forks  althit
+  familiar-prose       greedy      2      2.6183    2.6180   0.9999    2.3537   0.8920       1       0
+  familiar-prose       greedy      4      3.8523    3.8520   0.9999    3.2353   0.8234       1       0
+  familiar-prose       greedy      8      6.1017    6.1010   0.9999    5.5940   0.8988       2       0
+  familiar-prose       onehot      2      1.7827    1.7697   0.9904    1.7693   0.9849     356      81
+  familiar-prose       onehot      4      1.9710    2.1260   1.0575    2.1260   1.0575    2998     646
+  familiar-prose       onehot      8      2.0523    2.2937   1.0957    2.2937   1.0957    3000     634
+  familiar-prose       lossless-q  2      2.2493    2.2493   1.0000    1.9567   0.8556       1       0
+  familiar-prose       lossless-q  4      2.9573    2.9573   0.9999    2.7457   0.9102       8       0
+  familiar-prose       lossless-q  8      3.6137    3.5260   0.9713    3.6930   1.0019     679      88
+  moderate             greedy      2      1.9020    1.9020   1.0000    1.6373   0.8461       1       0
+  moderate             greedy      4      2.0350    2.2863   1.1015    2.0350   0.9804    3000     754
+  moderate             greedy      8      2.0350    2.2863   1.1015    2.0350   0.9804    3000     754
+  moderate             onehot      2      1.5600    1.5853   1.0032    1.6180   1.0194    1953     377
+  moderate             onehot      4      1.6110    1.8263   1.1114    1.8263   1.1114    3000     627
+  moderate             onehot      8      1.6583    1.8263   1.0797    1.8263   1.0797    3000     597
+  moderate             lossless-q  2      2.1820    2.1820   1.0000    1.8010   0.8096       2       0
+  moderate             lossless-q  4      2.8263    2.8263   1.0000    2.6497   0.9191       2       0
+  moderate             lossless-q  8      3.3430    3.4290   1.0246    3.3307   0.9768     165      15
+  unfamiliar           greedy      2      1.1210    1.1210   0.9999    1.1210   0.9804      11       0
+  unfamiliar           greedy      4      1.1210    1.1210   0.9999    1.1210   0.9804      18       0
+  unfamiliar           greedy      8      1.1210    1.1210   0.9999    1.1210   0.9804      20       0
+  unfamiliar           onehot      2      1.3337    1.3340   0.9938    1.3530   0.9946     971      82
+  unfamiliar           onehot      4      1.3530    1.4377   1.0417    1.4377   1.0417    3000     291
+  unfamiliar           onehot      8      1.3530    1.4570   1.0558    1.4570   1.0558    3000     287
+  unfamiliar           lossless-q  2      2.3613    2.3613   1.0000    1.8083   0.7508       1       0
+  unfamiliar           lossless-q  4      3.1890    3.1890   1.0000    2.8260   0.8688       1       0
+  unfamiliar           lossless-q  8      3.9263    3.9263   0.9999    3.8167   0.9530      12       0
+  adversarial-all-fail greedy      2      1.0000    1.0000   0.9999    1.0000   0.9923      11       0
+  adversarial-all-fail greedy      4      1.0000    1.0000   0.9999    1.0000   0.9804      20       0
+  adversarial-all-fail greedy      8      1.0000    1.0000   0.9998    1.0000   0.9804      23       0
+  adversarial-all-fail onehot      2      1.2397    1.2397   1.0000    1.2483   0.9993       6       0
+  adversarial-all-fail onehot      4      1.2450    1.2907   1.0174    1.2907   1.0164    2840     106
+  adversarial-all-fail onehot      8      1.2450    1.2907   1.0167    1.2907   1.0164    2951     107
+  adversarial-all-fail lossless-q  2      1.7377    1.7377   1.0000    1.5037   0.8510       3       0
+  adversarial-all-fail lossless-q  4      1.8860    1.8860   0.9999    1.8363   0.9546      11       0
+  adversarial-all-fail lossless-q  8      1.9357    1.9357   0.9999    1.9357   0.9804      13       0
+  runner-up-heavy      greedy      2      1.9020    1.8680   0.9632    1.8697   0.9637    2942     682
+  runner-up-heavy      greedy      4      2.0350    2.2863   1.1015    2.2673   1.0923    3000     754
+  runner-up-heavy      greedy      8      2.0350    2.2863   1.1015    2.2673   1.0923    3000     754
+  runner-up-heavy      onehot      2      1.5760    1.7567   1.0928    1.7567   1.0928    3000    1000
+  runner-up-heavy      onehot      4      1.6197    1.9497   1.1801    1.9497   1.1801    3000    1031
+  runner-up-heavy      onehot      8      1.6197    1.9783   1.1975    1.9783   1.1975    3000     990
+  runner-up-heavy      lossless-q  2      2.1583    2.1583   0.9999    1.7830   0.8099       8       1
+  runner-up-heavy      lossless-q  4      2.6470    2.6470   0.9987    2.6067   0.9655     193      23
+  runner-up-heavy      lossless-q  8      3.0817    3.1867   1.0290    3.1203   0.9927     733      71
+  max equal-shape speedup c/(b*r): O2 1.1975, O1 1.1975
+[regimes: equal target shape, one long trajectory]
+  commits per step b (chain) and c (fork); speedup = c/(b*r), r = 1 + h
+  regime               mode        K     b chain      c O2  c/(b r)      c O1  c/(b r)   forks  althit
+  familiar-prose       greedy      2      2.5913    2.5913   1.0000    2.1737   0.8292       1       0
+  familiar-prose       greedy      4      3.6960    3.6943   0.9995    3.2423   0.8604       2       0
+  familiar-prose       greedy      8      5.1477    5.1477   1.0000    4.8653   0.9266       2       0
+  familiar-prose       onehot      2      1.7400    1.7457   1.0027    1.7303   0.9834      85      21
+  familiar-prose       onehot      4      1.9490    2.1120   1.0624    2.1300   1.0719    3000     771
+  familiar-prose       onehot      8      2.0333    2.2743   1.0966    2.2277   1.0741    3000     733
+  familiar-prose       lossless-q  2      2.3397    2.3037   0.9846    1.9657   0.8264       2       0
+  familiar-prose       lossless-q  4      3.0090    3.0303   1.0070    2.8437   0.9266       7       0
+  familiar-prose       lossless-q  8      3.6607    3.6463   0.9958    3.6243   0.9707      47       2
+  moderate             greedy      2      1.7543    1.7400   0.9724    1.7490   0.9809    2998     719
+  moderate             greedy      4      1.9530    2.1220   1.0652    2.1143   1.0614    2999     723
+  moderate             greedy      8      2.0150    2.2433   1.0915    2.2400   1.0899    3000     714
+  moderate             onehot      2      1.5297    1.6447   1.0542    1.6243   1.0445    2988     818
+  moderate             onehot      4      1.5913    1.8273   1.1258    1.8423   1.1350    3000     799
+  moderate             onehot      8      1.6560    1.8717   1.1081    1.8840   1.1154    3000     834
+  moderate             lossless-q  2      2.2470    2.2883   1.0184    1.8277   0.7982       1       0
+  moderate             lossless-q  4      2.9250    2.9407   1.0053    2.6850   0.8999      14       1
+  moderate             lossless-q  8      3.4540    3.3857   0.9800    3.4980   0.9929      26       0
+  unfamiliar           greedy      2      1.1733    1.2237   1.0227    1.2253   1.0239    2958     199
+  unfamiliar           greedy      4      1.1777    1.2477   1.0387    1.2480   1.0389    2993     209
+  unfamiliar           greedy      8      1.1777    1.2483   1.0392    1.2483   1.0392    3000     210
+  unfamiliar           onehot      2      1.3367    1.3860   1.0167    1.3857   1.0164    2985     352
+  unfamiliar           onehot      4      1.3433    1.4610   1.0663    1.4610   1.0663    3000     335
+  unfamiliar           onehot      8      1.3613    1.4590   1.0507    1.4590   1.0507    3000     349
+  unfamiliar           lossless-q  2      2.3317    2.3617   1.0129    1.8090   0.7606       1       0
+  unfamiliar           lossless-q  4      3.1337    3.1337   1.0000    2.8063   0.8780       1       0
+  unfamiliar           lossless-q  8      3.8760    3.8267   0.9871    3.7610   0.9513      24       1
+  adversarial-all-fail greedy      2      1.0000    1.0000   0.9999    1.0000   0.9887      11       0
+  adversarial-all-fail greedy      4      1.0000    1.0000   0.9999    1.0000   0.9809      20       0
+  adversarial-all-fail greedy      8      1.0000    1.0000   0.9998    1.0000   0.9804      23       0
+  adversarial-all-fail onehot      2      1.2457    1.2223   0.9810    1.2320   0.9779      48       1
+  adversarial-all-fail onehot      4      1.2603    1.2627   0.9827    1.2827   0.9982    2922      87
+  adversarial-all-fail onehot      8      1.2603    1.2807   0.9963    1.2693   0.9874    2986     104
+  adversarial-all-fail lossless-q  2      1.6803    1.6890   1.0052    1.4783   0.8654       1       0
+  adversarial-all-fail lossless-q  4      1.8683    1.8683   0.9999    1.7963   0.9427       9       0
+  adversarial-all-fail lossless-q  8      1.8663    1.8663   0.9999    1.8170   0.9545      11       0
+  runner-up-heavy      greedy      2      1.6613    1.8410   1.0864    1.8410   1.0865    2996    1172
+  runner-up-heavy      greedy      4      1.7887    2.1310   1.1680    2.1310   1.1680    3000    1196
+  runner-up-heavy      greedy      8      1.8203    2.1933   1.1813    2.1933   1.1813    3000    1195
+  runner-up-heavy      onehot      2      1.4630    1.7380   1.1648    1.7237   1.1551    2981    1137
+  runner-up-heavy      onehot      4      1.5317    1.9123   1.2241    1.8803   1.2036    3000    1110
+  runner-up-heavy      onehot      8      1.5420    1.9023   1.2095    1.9000   1.2080    3000    1096
+  runner-up-heavy      lossless-q  2      2.1773    2.1663   0.9949    1.8010   0.8110       5       1
+  runner-up-heavy      lossless-q  4      2.7580    2.7707   1.0045    2.5990   0.9239      20       3
+  runner-up-heavy      lossless-q  8      3.1127    3.2017   1.0230    3.2030   1.0088     815      72
+  max equal-shape speedup c/(b*r): O2 1.2241, O1 1.2080
+[joint view: commits per step over K at equal V (no cost model)]
+  ranking K needs a measured per-row cost, so this table reports commits only
+  regime               mode        K      b chain  c fork-O2      c/b        P_K
+  familiar-prose       greedy      1       1.8697     1.8697   1.0000   0.875000
+  familiar-prose       greedy      2       2.6183     2.6180   0.9999   0.750000
+  familiar-prose       greedy      4       3.8523     3.8520   0.9999   0.625000
+  familiar-prose       greedy      8       6.1017     6.1010   0.9999   0.500000
+  familiar-prose       onehot      1       1.5113     1.5113   1.0000   0.517000
+  familiar-prose       onehot      2       1.7827     1.7697   0.9927   0.274333
+  familiar-prose       onehot      4       1.9710     2.1260   1.0786   0.072000
+  familiar-prose       onehot      8       2.0523     2.2937   1.1176   0.006000
+  familiar-prose       lossless-q  1       1.7063     1.7063   1.0000   0.701000
+  familiar-prose       lossless-q  2       2.2493     2.2493   1.0000   0.538000
+  familiar-prose       lossless-q  4       2.9573     2.9573   1.0000   0.312000
+  familiar-prose       lossless-q  8       3.6137     3.5260   0.9757   0.101000
+  moderate             greedy      1       1.6373     1.6373   1.0000   0.625000
+  moderate             greedy      2       1.9020     1.9020   1.0000   0.250000
+  moderate             greedy      4       2.0350     2.2863   1.1235   0.000000
+  moderate             greedy      8       2.0350     2.2863   1.1235   0.000000
+  moderate             onehot      1       1.3983     1.3983   1.0000   0.389333
+  moderate             onehot      2       1.5600     1.5853   1.0162   0.137333
+  moderate             onehot      4       1.6110     1.8263   1.1337   0.015000
+  moderate             onehot      8       1.6583     1.8263   1.1013   0.000000
+  moderate             lossless-q  1       1.6867     1.6867   1.0000   0.665333
+  moderate             lossless-q  2       2.1820     2.1820   1.0000   0.486667
+  moderate             lossless-q  4       2.8263     2.8263   1.0000   0.272333
+  moderate             lossless-q  8       3.3430     3.4290   1.0257   0.074000
+  unfamiliar           greedy      1       1.1210     1.1210   1.0000   0.125000
+  unfamiliar           greedy      2       1.1210     1.1210   1.0000   0.000000
+  unfamiliar           greedy      4       1.1210     1.1210   1.0000   0.000000
+  unfamiliar           greedy      8       1.1210     1.1210   1.0000   0.000000
+  unfamiliar           onehot      1       1.2573     1.2573   1.0000   0.273000
+  unfamiliar           onehot      2       1.3337     1.3340   1.0002   0.070667
+  unfamiliar           onehot      4       1.3530     1.4377   1.0626   0.007000
+  unfamiliar           onehot      8       1.3530     1.4570   1.0769   0.000000
+  unfamiliar           lossless-q  1       1.7747     1.7747   1.0000   0.757333
+  unfamiliar           lossless-q  2       2.3613     2.3613   1.0000   0.583333
+  unfamiliar           lossless-q  4       3.1890     3.1890   1.0000   0.321333
+  unfamiliar           lossless-q  8       3.9263     3.9263   1.0000   0.106000
+  adversarial-all-fail greedy      1       1.0000     1.0000   1.0000   0.000000
+  adversarial-all-fail greedy      2       1.0000     1.0000   1.0000   0.000000
+  adversarial-all-fail greedy      4       1.0000     1.0000   1.0000   0.000000
+  adversarial-all-fail greedy      8       1.0000     1.0000   1.0000   0.000000
+  adversarial-all-fail onehot      1       1.1903     1.1903   1.0000   0.207333
+  adversarial-all-fail onehot      2       1.2397     1.2397   1.0000   0.038333
+  adversarial-all-fail onehot      4       1.2450     1.2907   1.0367   0.003000
+  adversarial-all-fail onehot      8       1.2450     1.2907   1.0367   0.000000
+  adversarial-all-fail lossless-q  1       1.4853     1.4853   1.0000   0.483000
+  adversarial-all-fail lossless-q  2       1.7377     1.7377   1.0000   0.214667
+  adversarial-all-fail lossless-q  4       1.8860     1.8860   1.0000   0.047000
+  adversarial-all-fail lossless-q  8       1.9357     1.9357   1.0000   0.002667
+  runner-up-heavy      greedy      1       1.6373     1.6373   1.0000   0.625000
+  runner-up-heavy      greedy      2       1.9020     1.8680   0.9821   0.250000
+  runner-up-heavy      greedy      4       2.0350     2.2863   1.1235   0.000000
+  runner-up-heavy      greedy      8       2.0350     2.2863   1.1235   0.000000
+  runner-up-heavy      onehot      1       1.4263     1.4263   1.0000   0.405000
+  runner-up-heavy      onehot      2       1.5760     1.7567   1.1146   0.143000
+  runner-up-heavy      onehot      4       1.6197     1.9497   1.2037   0.016000
+  runner-up-heavy      onehot      8       1.6197     1.9783   1.2214   0.000333
+  runner-up-heavy      lossless-q  1       1.6573     1.6573   1.0000   0.663000
+  runner-up-heavy      lossless-q  2       2.1583     2.1583   1.0000   0.462000
+  runner-up-heavy      lossless-q  4       2.6470     2.6470   1.0000   0.232000
+  runner-up-heavy      lossless-q  8       3.0817     3.1867   1.0341   0.055333
+[bursty repair]
+  mode 0  good: b 5.2000 c 5.2000 c/(b r) 0.9998 | bad: b 1.0400 c 1.0500 c/(b r) 0.9940
+  mode 1  good: b 2.2750 c 2.3450 c/(b r) 1.0106 | bad: b 1.3050 c 1.4350 c/(b r) 1.0781
+  mode 2  good: b 3.5150 c 3.5350 c/(b r) 1.0053 | bad: b 3.4700 c 3.4700 c/(b r) 0.9993
+  switching law: 0 fork decisions inside 300 bad steps
+  bad phase: b 1.0633 c 1.0633 c/(b r) 1.0000
+[independent sessions and the hybrid row envelope]
+  hybrid envelope 16 rows, batch 576 rows
+  S      anchors    drafts/slot  fork?     
+  1      1          8            yes       
+  2      2          7            yes       
+  3      3          4            yes       
+  4      4          3            yes       
+  8      8          1            no        
+  16     16         0            no        
+[3x conditions with a nonunit baseline]
+  b (strongest-chain commits/step)  r=1.00   r=1.02   r=1.05   r=1.10
+  1.00                                 2.0000   1.9608   1.9048   1.8182
+  1.50                                 1.6667   1.6340   1.5873   1.5152
+  2.00                                 1.5000   1.4706   1.4286   1.3636
+  3.00                                 1.3333   1.3072   1.2698   1.2121
+  5.00                                 1.2000   1.1765   1.1429   1.0909
+  8.00                                 1.1250   1.1029   1.0714   1.0227
+  required (c - b) for a target speedup s at b, r=1.02:
+  s      b      c - b       
+  1.05   1.00   0.071000    
+  1.05   2.00   0.142000    
+  1.05   4.00   0.284000    
+  1.15   1.00   0.173000    
+  1.15   2.00   0.346000    
+  1.15   4.00   0.692000    
+  1.25   1.00   0.275000    
+  1.25   2.00   0.550000    
+  1.25   4.00   1.100000    
+  2.00   1.00   1.040000    
+  2.00   2.00   2.080000    
+  2.00   4.00   4.160000    
+  3.00   1.00   2.060000    
+  3.00   2.00   4.120000    
+  3.00   4.00   8.240000    
+  grid supremum (h>=g, r=1.02): ratio 1.2254 at h=0.50 g=0.50 K=12 j=1
+  unrestricted grid supremum: 1.9608 (still below 2)
+[allocation decision: the deepest draft row goes to depth or to the fork]
+  a fork spends the depth-K draft row on branch B, so it wins iff
+  max_j P_{j-1} D_j  >  P_K   (the value of the depth row it gives up)
+  regime               mode        K   depth P_K    alt P_{j-1}D_j net        verdict  j*  
+  familiar-prose       greedy      2   0.750000     0.000000       -0.750000  depth    1   
+  familiar-prose       greedy      4   0.625000     0.000000       -0.625000  depth    1   
+  familiar-prose       greedy      8   0.500000     0.125000       -0.375000  depth    7   
+  familiar-prose       onehot      2   0.274667     0.223333       -0.051333  depth    1   
+  familiar-prose       onehot      4   0.069667     0.223333       0.153667   fork     1   
+  familiar-prose       onehot      8   0.005333     0.223333       0.218000   fork     1   
+  familiar-prose       lossless-q  2   0.545333     0.120000       -0.425333  depth    1   
+  familiar-prose       lossless-q  4   0.314000     0.120000       -0.194000  depth    1   
+  familiar-prose       lossless-q  8   0.102000     0.120000       0.018000   fork     1   
+  moderate             greedy      2   0.250000     0.000000       -0.250000  depth    1   
+  moderate             greedy      4   0.000000     0.250000       0.250000   fork     2   
+  moderate             greedy      8   0.000000     0.250000       0.250000   fork     2   
+  moderate             onehot      2   0.148667     0.204833       0.056167   fork     1   
+  moderate             onehot      4   0.019500     0.204833       0.185333   fork     1   
+  moderate             onehot      8   0.000167     0.204833       0.204667   fork     1   
+  moderate             lossless-q  2   0.499667     0.093833       -0.405833  depth    1   
+  moderate             lossless-q  4   0.276833     0.093833       -0.183000  depth    1   
+  moderate             lossless-q  8   0.078667     0.093833       0.015167   fork     1   
+  unfamiliar           greedy      2   0.000000     0.000000       0.000000   depth    1   
+  unfamiliar           greedy      4   0.000000     0.000000       0.000000   depth    1   
+  unfamiliar           greedy      8   0.000000     0.000000       0.000000   depth    1   
+  unfamiliar           onehot      2   0.068000     0.098333       0.030333   fork     1   
+  unfamiliar           onehot      4   0.004333     0.098333       0.094000   fork     1   
+  unfamiliar           onehot      8   0.000000     0.098333       0.098333   fork     1   
+  unfamiliar           lossless-q  2   0.586667     0.039667       -0.547000  depth    1   
+  unfamiliar           lossless-q  4   0.328000     0.039667       -0.288333  depth    1   
+  unfamiliar           lossless-q  8   0.115167     0.039667       -0.075500  depth    1   
+  adversarial-all-fail greedy      2   0.000000     0.000000       0.000000   depth    1   
+  adversarial-all-fail greedy      4   0.000000     0.000000       0.000000   depth    1   
+  adversarial-all-fail greedy      8   0.000000     0.000000       0.000000   depth    1   
+  adversarial-all-fail onehot      2   0.040000     0.030000       -0.010000  depth    1   
+  adversarial-all-fail onehot      4   0.002667     0.030000       0.027333   fork     1   
+  adversarial-all-fail onehot      8   0.000000     0.030000       0.030000   fork     1   
+  adversarial-all-fail lossless-q  2   0.220167     0.000000       -0.220167  depth    1   
+  adversarial-all-fail lossless-q  4   0.049667     0.000000       -0.049667  depth    1   
+  adversarial-all-fail lossless-q  8   0.002667     0.000000       -0.002667  depth    1   
+  runner-up-heavy      greedy      2   0.250000     0.250000       0.000000   depth    1   
+  runner-up-heavy      greedy      4   0.000000     0.250000       0.250000   fork     1   
+  runner-up-heavy      greedy      8   0.000000     0.250000       0.250000   fork     1   
+  runner-up-heavy      onehot      2   0.151000     0.338500       0.187500   fork     1   
+  runner-up-heavy      onehot      4   0.016833     0.338500       0.321667   fork     1   
+  runner-up-heavy      onehot      8   0.000333     0.338500       0.338167   fork     1   
+  runner-up-heavy      lossless-q  2   0.468833     0.108833       -0.360000  depth    1   
+  runner-up-heavy      lossless-q  4   0.231167     0.108833       -0.122333  depth    1   
+  runner-up-heavy      lossless-q  8   0.054167     0.108833       0.054667   fork     1   
+
+checks 71, failures 0
+RESULT: PASS

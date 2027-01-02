@@ -1,0 +1,41 @@
+D129 production random-tape indexing, affinity [5]
+a111_vkey matches production verify_state 1776 tuples; a111_qkey matches production propose_state 2304 tuples
+key domains distinct: verify/domain=0xb95050f8cfe51e1c filtered=0x58b77ac8d6ce59da gumbel_state=0x8a178c2553981bc3
+gumbel kernel key is splitmix(seed ^ counter*G ^ rank<<48 ^ r<<32 ^ token)
+exact dyadic target-law mass checks 81
+K3 widths per pass [[3, 3, 3, 3, 3, 3, 3, 3], [3, 3, 3, 3, 3, 3, 3, 3], [3, 1, 1, 1, 1, 1, 1, 1]] rows [32, 32, 18]
+recover widths per pass [[3, 3, 3, 3, 3, 3, 3, 3], [5, 3, 3, 3, 3, 3, 3, 3], [1, 1, 1, 1, 1, 1, 1, 1]] rows [32, 34, 16]
+lane0 K3 outputs [1839, 664, 1098, 1035, 1818, 39, 922, 1174, 311, 1318]
+lane0 recover outputs [1839, 664, 1098, 1035, 1818, 38, 870, 483, 1683, 274]
+seven peers histories and tapes equal across schedules True
+lane0 first unequal output 6 a111_claim 6 REPRODUCED
+unchanged prefix outputs 1..5 equal True
+output6 K3 role bonus step 102 emitted_before 3 r 3 vkey 0xb95050f8cfe51e1c u1 0x1f4a7f78d62012 token 39 pdist ((38, 0.75), (39, 0.25))
+output6 recover role draft step 102 emitted_before 3 r 3 vkey 0xb95050f8cfe51e1c u1 0x1f4a7f78d62012 accepted True token 38
+output6 recover draft 38 depth 4 proposal_step 101 proposal_emitted 3 proposal_key 0xe51ae2fff75a11a1 proposal_u 0xcf014c54c889b
+output6 target law identical K3/recover: ((38, 0.75), (39, 0.25)) ((38, 0.75), (39, 0.25)) keys/proposal roles differ -> seed replay only
+negative control unchanged counters packing permutation: K3 same True recover same True lane0 first diff still 6
+determinism control repeated K3 identical: True
+wrong-ID slot_index instead of seq_id changes output under packing: True (packing invariant with production seq_id: True )
+wrong-ID verify_no_row changes K3 outputs True cross-schedule first diff None
+wrong-ID verify_spec_mix changes K3 outputs True cross-schedule first diff 8
+wrong-ID verify_no_domain changes K3 outputs True cross-schedule first diff 6
+wrong-ID proposal_0based changes K3 outputs True cross-schedule first diff 6
+wrong-ID proposal_step_same changes K3 outputs True cross-schedule first diff 6
+host q!=p probe q=(1/2,1/2): draft 38 u*qd<pd -> True draws 1 token 38 K3 bonus token 39 exact output law equals p True {38: Fraction(3, 4), 39: Fraction(1, 4)}
+host step_id shift +1 changes K3 tape True
+host initial emitted+1 changes K3 tape True
+alternate seed 78 first output diff None lane0 tapes differ True
+MINIMAL RULES
+verify key = mix64_forward(seed ^ step_id*G ^ seq_id<<32 ^ ((emitted+r)&0xffffffff) ^ 0xd1b54a32d192ed03)
+propose key = mix64_spec(seed ^ prev_step_id*G ^ seq_id<<32 ^ ((emitted*131+1000+j)&0xffffffff))
+Rng: state=seed or G if zero; each draw state+=G then splitmix; uniform=(next>>11)*2^-53
+row r: r+1<count => draft accept if u*q[d]<p[d], else residual with next draw; last row bonus from p
+proposal at end of step S-1 uses step=S-1 and post-emit emitted; verification at step S uses emitted+r
+count==1 (k=0) production verification uses sample_row (filtered/gumbel), not DOMAIN; excluded here
+slot order/packing is not in any key; seq_id, step_id, emitted, r, depth are
+--- minimal.py ---
+minimal K3 widths [[3, 3, 3, 3, 3, 3, 3, 3], [3, 3, 3, 3, 3, 3, 3, 3], [3, 1, 1, 1, 1, 1, 1, 1]]
+minimal recover widths [[3, 3, 3, 3, 3, 3, 3, 3], [5, 3, 3, 3, 3, 3, 3, 3], [1, 1, 1, 1, 1, 1, 1, 1]]
+minimal peers equal True; first unequal output 6
+minimal output6 K3 token 39 recover token 38 verify_key 0xb95050f8cfe51e1c proposal_key(101,1,3,4) 0xe51ae2fff75a11a1

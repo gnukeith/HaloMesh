@@ -1,0 +1,4 @@
+  (base reader accepts the inconsistent compact summary: it skips every delivery cross-check)
+compact_unchanged        base=clean   v4=clean   v4_codes= cb=0.001845 (terminal_frame) eligible=True
+compact_accepted_p1      base=clean   v4=errors  v4_codes=run_delivery,snapshot_delivery,total_regression cb=0.001845 (terminal_frame) eligible=False
+failures: 0

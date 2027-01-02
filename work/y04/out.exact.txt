@@ -1,0 +1,87 @@
+== Y04 parallel DSpine2 tail plan: planner + adoption + wire schedule ==
+shim=exact  (reduced geometry H=64 INTER=96 KCAND=8 VOCAB=96; costs use real 5120/1024)
+
+T1 greedy, bs=1 and bs=8, ragged depths: plan == original, bit for bit
+  bs=1 eff depths=2
+    original  rounds=5   exchanges=3   wire/rank=49208     launches=4    hits=0   misses=0   order_ok=1
+    plan      rounds=5   exchanges=3   wire/rank=49200     launches=4    hits=1   misses=0   order_ok=1
+  [PASS] plan reproduces the original tail exactly (h_corr, scores, sparse Q, tokens)
+  [PASS] all three ranks issued the identical collective sequence
+  [PASS] adoption chain executed
+  bs=8 eff depths=8
+    original  rounds=30  exchanges=9   wire/rank=1606280   launches=175  hits=0   misses=0   order_ok=1
+    plan      rounds=39  exchanges=5   wire/rank=2458144   launches=275  hits=14  misses=15  order_ok=1
+  [PASS] plan reproduces the original tail exactly (h_corr, scores, sparse Q, tokens)
+  [PASS] all three ranks issued the identical collective sequence
+  [PASS] adoption chain executed
+
+T2 sampled with per-rank libm skew: ownership preserved
+  bs=1
+    original  rounds=5   exchanges=3   wire/rank=49208     launches=4    hits=0   misses=0   order_ok=1
+    plan      rounds=5   exchanges=3   wire/rank=49208     launches=4    hits=1   misses=0   order_ok=1
+  [PASS] sampled plan reproduces the original (owner-of-depth adoption intact)
+  [PASS] sampled adoption takes depth j's token from rank (j mod 3)
+  [PASS] identical collective sequence across ranks
+  bs=8
+    original  rounds=30  exchanges=9   wire/rank=1606280   launches=175  hits=0   misses=0   order_ok=1
+    plan      rounds=35  exchanges=9   wire/rank=2286216   launches=262  hits=18  misses=11  order_ok=1
+  [PASS] sampled plan reproduces the original (owner-of-depth adoption intact)
+  [PASS] sampled adoption takes depth j's token from rank (j mod 3)
+  [PASS] identical collective sequence across ranks
+
+T3 adversarial guesses: lowest pass-1 scores chosen, so most depths miss
+    original  rounds=23  exchanges=9   wire/rank=344264    launches=28   hits=0   misses=0   order_ok=1
+    plan      rounds=15  exchanges=3   wire/rank=663648    launches=75   hits=3   misses=4   order_ok=1
+  [PASS] all-miss plan still reproduces the original exactly
+    misses=4 -> the plan pays the batch plus the original path per missed depth
+
+T4 invalid ids in the shortlist, exact score ties, wire-order guesses
+    original  rounds=23  exchanges=9   wire/rank=688392    launches=49   hits=0   misses=0   order_ok=1
+    plan      rounds=17  exchanges=3   wire/rank=958624    launches=109  hits=6   misses=5   order_ok=1
+  [PASS] invalid ids and exact score ties handled identically
+  [PASS] collective order intact with invalid ids present
+
+T4b sticky error: a whole candidate row is invalid at depth 2
+    original  rounds=8   exchanges=4   wire/rank=98384     launches=8    hits=0   misses=0   order_ok=1
+    plan      rounds=9   exchanges=3   wire/rank=442464    launches=53   hits=1   misses=1   order_ok=1
+    original status=2 plan status=2 adopted=2/8
+  [PASS] the original aborts on an all-invalid candidate row
+  [PASS] the plan returns the same sticky status and adopts the same prefix
+  [PASS] no rank is left waiting after the abort
+
+T5 plan divergence across ranks must be refused
+  [PASS] the plan is invariant to the pass-1 candidate wire order
+    plans identical across ranks: no
+  [PASS] rank-divergent guess sets are refused before any collective is issued
+
+T6 mode-crossing control: same rows, sub- and super-65536 B collectives
+    one 4-row collective vs four 1-row collectives: h_corr+scores identical=1
+  [PASS] per-element bits do not depend on the collective's row count or mode
+
+T7 cost sweep, real geometry (counts only, no speed claim)
+    plan columns assume a hit rate h; a miss costs exactly the original path for that depth.
+    depth 1 cannot miss (its predecessor is the agreed slot-0 token).
+    bs  J   P   | rounds  wire/rank  launches | r(h=1)   r(h=.8)  r(h=.5)  | p_wire(h=1) p_launch
+    1   4   1   | 11      147560     12       | 5        7        8        | 147520      10      
+    1   4   2   | 11      147560     12       | 6        8        9        | 143424      16      
+    1   4   3   | 11      147560     12       | 6        8        9        | 200768      22      
+    1   4   4   | 11      147560     12       | 6        8        9        | 258112      28      
+    1   4   8   | 11      147560     12       | 7        9        10       | 417856      53      
+    1   8   1   | 23      344264     28       | 6        10       15       | 200800      22      
+    1   8   2   | 23      344264     28       | 6        10       15       | 372832      40      
+    1   8   3   | 23      344264     28       | 7        11       16       | 467040      59      
+    1   8   4   | 23      344264     28       | 7        11       16       | 614496      77      
+    1   8   8   | 23      344264     28       | 7        11       16       | 1204320     151     
+    8   4   1   | 14      688456     75       | 8        10       12       | 590112      74      
+    8   4   2   | 14      688456     75       | 8        10       12       | 983328      123     
+    8   4   3   | 14      688456     75       | 8        10       12       | 1376544     172     
+    8   4   4   | 14      688456     75       | 8        10       12       | 1769760     221     
+    8   4   8   | 14      688456     75       | 8        10       12       | 3342624     417     
+    8   8   1   | 30      1606280    175      | 9        14       21       | 1376800     172     
+    8   8   2   | 30      1606280    175      | 9        14       21       | 2556448     319     
+    8   8   3   | 30      1606280    175      | 9        14       21       | 3736096     466     
+    8   8   4   | 30      1606280    175      | 9        14       21       | 4915744     613     
+    8   8   8   | 30      1606280    175      | 9        14       21       | 9634336     1201    
+    sampled mode adds (J-2) agreements to every plan column: see REPORT.
+
+== ALL CHECKS PASSED (0 failing checks) ==

@@ -1,0 +1,36 @@
+--- g++ cleanup
+=== d166
+d166_fast alloc_calls=0 alloc_bytes=0 bz_calls=1 bz_bytes=57344
+d166_fast live_blocks=4 live_bytes=40960 matches=0 blocks_with=0 size57344_matches=0
+d166_ordered1 alloc_calls=4 alloc_bytes=65536 bz_calls=2 bz_bytes=512
+d166_ordered1 live_blocks=8 live_bytes=106496 matches=0 blocks_with=0 size57344_matches=0
+d166_ordered2 alloc_calls=0 alloc_bytes=0 bz_calls=2 bz_bytes=512
+d166_ordered_radix alloc_bytes=0 bz_calls=4 bz_bytes=65536
+d166_ordered_radix live_blocks=8 live_bytes=106496 matches=0 blocks_with=0 size57344_matches=0
+d166_fallback alloc_bytes=0 bz_calls=4 bz_bytes=114688
+d166_fallback live_blocks=10 live_bytes=155648 matches=0 blocks_with=0 size57344_matches=0
+d166_highid free_checked=1 free_nonzero=0 bz_bytes=90152
+d166_highid live_blocks=12 live_bytes=180224 matches=0 blocks_with=0 size57344_matches=0
+d166_engine_pre_scrub live_blocks=14 live_bytes=229376 matches=0 blocks_with=0 size57344_matches=0
+d166_engine_scrub bz_bytes=49156
+d166_engine_post_scrub live_blocks=14 live_bytes=229376 matches=0 blocks_with=0 size57344_matches=0
+d166_worker_pre_scrub live_blocks=19 live_bytes=294968 matches=0 blocks_with=0 size57344_matches=0
+d166_worker_post_scrub live_blocks=19 live_bytes=294968 matches=0 blocks_with=0 size57344_matches=0
+d166_fault_reserve caught=1 hits=1 bz_calls=0 bz_bytes=0
+d166_fault_reserve live_blocks=14 live_bytes=253952 matches=0 blocks_with=0 size57344_matches=0
+d166_throw_keys caught=1 bz_calls=1 bz_bytes=24576
+d166_throw_keys live_blocks=18 live_bytes=319488 matches=0 blocks_with=0 size57344_matches=0
+d166 clean checks PASS
+=== mut_no_tls
+mut_no_tls bz_bytes=0 matches=8192 blocks_with=4
+mut_no_tls residue detected (control)
+=== mut_no_fast
+mut_no_fast bz_calls=0 bz_bytes=0 alloc_bytes=8192
+mut_no_fast missing wipe detected (control)
+=== mut_no_fb
+mut_no_fb free_checked=1 free_nonzero=1
+mut_no_fb freed selection entries detected (control)
+=== y16
+y16_residue alloc_bytes=122880 bz_bytes=0
+y16_residue_after_scrub live_blocks=9 live_bytes=163968 matches=7232 blocks_with=3 size57344_matches=7168
+y16 new TLS residue detected after actual scrub (control)

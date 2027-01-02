@@ -1,0 +1,5 @@
+D318 full run: failures=none
+D318 harness: 32/32 wall=41.388s digests y12=b57bc72d8f50b918 c13=632b510f4c33fe53 rec=f82955fe8a257744
+MD7 suite: decisions_equal=True entries=[('E1_clean_10pair_ABBA_three_rank', 1122), ('E4_recovery_new_epoch_fresh_histories', 1122)]
+D286 compat: 42/42 wall=76.973s
+patch_check: PATCH_APPLY_OK HASH_MATCH 05d32d239aed475ebfd37a769893ddd0729a3c9862c7975ee1ae7134ce32f659

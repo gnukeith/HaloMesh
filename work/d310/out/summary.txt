@@ -1,0 +1,27 @@
+D310 schema=halomesh-d310-release-witness-v1 source_ok=True cases=24 checks=213 failures=0
+D306_CONTROL cases=19 checks=206 failures=0 unknown_fields=17 gate=ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY
+H_EVIDENCE first_missing_signals=admission_binding,peer_acknowledgement h_positive_allowed=False
+CASE unchanged_d306_control ok=True checks=10 verdict=D306_CONTROL_UNCHANGED
+CASE h_done_stateless ok=True checks=8 verdict=DENY_RELEASE_WITNESS
+CASE h_disconnect_after_last_byte_stateless ok=True checks=8 verdict=DENY_RELEASE_WITNESS
+CASE h_disconnect_after_last_byte_parked ok=True checks=11 verdict=DENY_RELEASE_WITNESS
+CASE h_disconnect_before_admission ok=True checks=10 verdict=DENY_RELEASE_WITNESS
+CASE synthetic_positive_all_bound ok=True checks=2 verdict=ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE
+CASE synthetic_idle_prefix_cache_retained_no_lease ok=True checks=2 verdict=ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE
+CASE stale_receipt_same_role ok=True checks=4 verdict=DENY_RELEASE_WITNESS
+CASE stale_receipt_peer_role ok=True checks=3 verdict=DENY_RELEASE_WITNESS
+CASE lost_peer ok=True checks=3 verdict=DENY_RELEASE_WITNESS
+CASE lost_peer_missing_ack ok=True checks=4 verdict=DENY_RELEASE_WITNESS
+CASE forced_close_client_socket ok=True checks=7 verdict=DENY_RELEASE_WITNESS
+CASE forced_close_backend_global ok=True checks=5 verdict=DENY_RELEASE_WITNESS
+CASE late_acknowledgement ok=True checks=5 verdict=DENY_RELEASE_WITNESS
+CASE cross_request_reuse ok=True checks=5 verdict=DENY_RELEASE_WITNESS
+CASE cancel_wait_timed_out ok=True checks=6 verdict=DENY_RELEASE_WITNESS
+CASE cancel_step_failure ok=True checks=5 verdict=DENY_RELEASE_WITNESS
+CASE staged_cancel_failure ok=True checks=4 verdict=DENY_RELEASE_WITNESS
+CASE output_mismatch ok=True checks=3 verdict=DENY_RELEASE_WITNESS
+CASE output_sink_rejected ok=True checks=3 verdict=DENY_RELEASE_WITNESS
+CASE queue_empty_but_owned_active_work ok=True checks=4 verdict=DENY_RELEASE_WITNESS
+CASE idle_prefix_parked_lease_retained ok=True checks=7 verdict=DENY_RELEASE_WITNESS
+CASE public_state_only_no_private_witness ok=True checks=7 verdict=DENY_RELEASE_WITNESS
+CASE disconnect_before_admission_synthetic_public_true ok=True checks=5 verdict=DENY_RELEASE_WITNESS

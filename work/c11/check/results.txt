@@ -1,0 +1,9 @@
+variant,result,first message
+pinned,PASS,
+wrong_row,FAIL,shared scores differ from the replicated baseline
+wrong_row_legacy,FAIL,shared scores differ from the replicated baseline
+wrong_row_v2,FAIL,shared scores differ from the replicated baseline
+fallback_per_row,FAIL,shared scores differ from the replicated baseline
+disabled_reject,FAIL,shared entry rejected a valid row0-only batch
+disabled_noop,FAIL,shared scores differ from the replicated baseline
+wrapper_weakened,FAIL,shared entry accepted flat keys

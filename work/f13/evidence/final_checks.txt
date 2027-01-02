@@ -1,0 +1,71 @@
+== sha256 source/delta inputs ==
+9811986442eedd9149bd19cc1860c12e3d73e1a8d95887ef60b51b1c9b61b317  /workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp
+d2e0094af82047766682ade08b32939ee1abcf66ce713b651bf1b97dcf3b10dd  /workspace/HaloMesh/work/f13/scratch/base/runtime/src/spec_telemetry.hpp
+f0c91843919e92de1e65dc604b808a556a32c4f3882ff81e002c22a984114bf5  /workspace/HaloMesh/work/f13/scratch/f12-src/f12_delivery.cpp
+56a97902f0f1bf64ca2ec5da115620a8dc1b84d2d2925dac7fdbef418b99be32  /workspace/HaloMesh/work/f13/scratch/review_regression.cpp
+6ca2a7dcb1963a33a6902e1388667a22c1484253826953901dd3ace413c86ea9  /workspace/HaloMesh/work/f13/scratch/validate_frames.py
+89666733663f372c71719d963e487d8d774e0f6e9626e675a6f1193cfd6adda0  /workspace/HaloMesh/work/f13/scratch/delta_f12_delivery_honesty.patch
+== exact original tests (read-only test sources) ==
+test_step_profile mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/step_profile.hpp rc=0 :: SUMMARY: 28 run, 0 failed
+test_spec_telemetry mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp rc=0 :: checks=108440 failures=0
+test_spec_telemetry_f10 mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp rc=0 :: f10 checks=173 failures=0
+== D90 review_regression + validate_frames ==
+review_regression mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp rc=0 :: review_checks=1621 failures=0
+validate_frames rc=0 :: validation_errors=0
+== F12 real TokenSink slices / failure injection / slow / negative controls ==
+82f9d28385e20c939ee26bc4b5fd825a95df7ff0b95a4fcc67ed49567128c2d8  /workspace/HaloMesh/work/f13/gen/patched_sink_decl.inc
+002d64726f45148ef7b589215b5f060398dedd96553c3240e47a5b2823fcb609  /workspace/HaloMesh/work/f13/gen/patched_sink_emit.inc
+f12_delivery rc=0 :: f12_checks=110 failures=0
+f12_delivery_F12_BUG_NO_EXCLUDE rc=1 :: f12_checks=110 failures=6
+f12_delivery_F12_BUG_SUPPRESSED_AS_ACCEPTED rc=1 :: f12_checks=110 failures=14
+f12_delivery_F12_BUG_UNATTEMPTED_AS_ACCEPTED rc=1 :: f12_checks=110 failures=4
+f12_delivery mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp
+f12_defect_patched rc=0 :: f12_defect_checks=12 failures=0
+f12_defect_base rc=0 :: f12_defect_checks=10 failures=0
+== F13 adverse framing + sink overflow tests ==
+f13_adverse mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp rc=0 :: f13_checks=16082 failures=0
+validate_f13_frames rc=0 :: validation_errors=0
+f13_sink mm_header=/workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp rc=0 :: f13_sink_checks=2914 failures=0
+validate_f13_sink_frames rc=0 :: validation_errors=0
+== F13 negative-control mutants of final header ==
+mutant m1 rc=1 :: f13_checks=16082 failures=7 first=FAIL 371: has(summary, compact_delivery)
+mutant m2 rc=1 :: f13_checks=16082 failures=3 first=FAIL 520: has(ssum, "\"delivery\":{\"accepted\":" + std::to_string(small_ledger.accepted) + ",\"refused\":" + std::to_string(small_ledger.refused))
+mutant m3 rc=1 :: f13_checks=16082 failures=1 first=FAIL 421: saw_partial
+== reproduced pre-fix failures (original test_spec_telemetry.cpp vs F12 header) ==
+FAIL line 170: line.find('\n') == line.size() - 1u
+FAIL line 616: agg.find("\"by_S\":{\"1\":{\"steps\":1") != std::string::npos
+FAIL line 617: agg.find("\"9\":{\"steps\":1") != std::string::npos
+FAIL line 2000: lines.front().size() <= 4096u
+FAIL line 2004: lines[i].size() <= 4096u
+checks=108440 failures=5
+== delta apply checks ==
+patching file runtime/src/forward.cpp
+Hunk #1 succeeded at 2834.
+Hunk #2 succeeded at 3543.
+Hunk #3 succeeded at 3562.
+Hunk #4 succeeded at 3604.
+Hunk #5 succeeded at 3637.
+Hunk #6 succeeded at 3648.
+done
+Hmm...  Looks like a unified diff to me...
+The text leading up to this was:
+--------------------------
+|--- a/runtime/src/spec_telemetry.hpp
+|+++ b/runtime/src/spec_telemetry.hpp
+--------------------------
+patching file runtime/src/spec_telemetry.hpp
+Hunk #1 succeeded at 62.
+Hunk #2 succeeded at 1753.
+Hunk #3 succeeded at 1765.
+Hunk #4 succeeded at 1775.
+Hunk #5 succeeded at 1883.
+Hunk #6 succeeded at 2052.
+Hunk #7 succeeded at 2116.
+Hunk #8 succeeded at 2188.
+done
+== sha256 artifacts ==
+63b3b6872bb2e7ecd3e3fa703137eae91b5522e2d3ff6892b7b98ddfb726c60a  /workspace/HaloMesh/work/f13/delta_f13_vs_f12.patch
+4cde30c6c7e76cfc6df721338eb99450e9bd40bb0b257cb43dfebd1ca2078bd9  /workspace/HaloMesh/work/f13/tests/f13_adverse_framing.cpp
+34a2fb2fd366cb0589ef45319cc1b0da7e261de19deb7e4df77f1d137e30ef63  /workspace/HaloMesh/work/f13/tests/f13_sink_mixed_overflow.cpp
+== measured frame bounds (original test_spec_telemetry --dump-json) ==
+records=1170 max_split_summary=4073 (compact fallback) max_full_split_summary=3584 max_detail=587 max_any_line=19777 (inline aggregate, not split summary)

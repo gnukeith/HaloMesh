@@ -1,0 +1,77 @@
+== pinned inputs ==
+2d459668533afe811711b7769fc13ebb59a50b4cb81d5148c8fbcef169324298  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/mc5/candidate.patch
+3b80a2cb5c03a83bbbd9754b2b61755b295b0437df818dc0d967586950e12955  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/a124/manifest.sha256
+pinned manifest entries OK: 253
+a124 manifest entries OK: 5
+== public header untouched ==
+include/halomesh_kernels.h is byte-identical to the pinned base
+== patch content ==
+shipped mc6.patch matches a fresh diff of the pinned base against the candidate
+== patch replay and reverse ==
+patch replays to the candidate tree exactly
+patch reverses to the pinned base exactly
+== ABI control ==
+sizeof 128 indices 16 output 48 pages 80 gather 112 gather_bytes 120
+sizeof 128 indices 16 output 48 pages 80 gather 112 gather_bytes 120
+negative control failed as required: MC5 public header layout
+    /workspace/HaloMesh/work/mc6/host/check_abi.c:7:1: error: static assertion failed: "hm_attention size"
+        7 | _Static_assert(sizeof(hm_attention) == 128, "hm_attention size");
+          | ^~~~~~~~~~~~~~
+    /workspace/HaloMesh/work/mc6/host/check_abi.c:10:1: error: static assertion failed: "indices"
+       10 | _Static_assert(offsetof(hm_attention, indices) == 16, "indices");
+          | ^~~~~~~~~~~~~~
+hm_sparse_mla keeps its exact signature and C linkage
+== original callers ==
+test_v3 compiles against the candidate
+test_v9 compiles against the candidate
+negative control failed as required: MC5 breaks the original callers
+    /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/mc5/candidate/tests/test_v3.cpp: In function ‘int main()’:
+    /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/mc5/candidate/tests/test_v3.cpp:120:45: error: cannot convert ‘int*’ to ‘const hm_bf16*’ {aka ‘const short unsigned int*’} in initialization
+      120 |         query.data(), cache.data(), ids.data(), &pos, &sink, &tree, nullptr, 1, 1, 2, 65, 2, 0, {}, nullptr, 0};
+          |                                     ~~~~~~~~^~
+          |                                             |
+          |                                             int*
+== scope lookup in the real forward.cpp ==
+candidate forward.cpp type-checks with -Wall -Wextra
+negative control failed as required: MC5 unqualified SplitKv / split_kv_layout
+    /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/mc5/candidate/runtime/src/forward.cpp: In function ‘hm_engine_status_t hmrt::do_attention_layer(Engine&, ModelWeights::LayerW&, int, uint32_t, const uint16_t*, std::span<const Run>, uint32_t, const uint16_t**, OutputReduction*, ProjectionSlice, bool, bool)’:
+    /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/mc5/candidate/runtime/src/forward.cpp:1387:19: error: ‘SplitKv’ does not name a type
+     1387 |             const SplitKv split = cr == 2 && !defer_window_shared
+          |                   ^~~~~~~
+    /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/mc5/candidate/runtime/src/forward.cpp:1390:17: error: ‘split’ was not declared in this scope
+     1390 |             if (split.usable()) {
+== eligibility gate ==
+break-even table (ratio two, prefill, overflow present)
+  p0      count  batch_rows  split_rows  ratio  use
+  405504   2      1153        202882      0.01   0
+  405504   64     32959       202975      0.16   0
+  405504   256    131836      203263      0.65   0
+  405504   797    410512      204074      2.01   1
+  405504   1024   527344      204415      2.58   1
+  405504   4096   2109376     209023      10.09  1
+  409600   2      1153        204930      0.01   0
+  409600   64     32959       205023      0.16   0
+  409600   256    131836      205311      0.64   0
+  409600   797    410512      206122      1.99   0
+  409600   1024   527344      206463      2.55   1
+  409600   4096   2109376     211071      9.99   1
+shapes 9282 accepted 46 rejected 9236 failures 0
+kSplitMinGain 2
+GATE CONTROL PASSED
+== selected index mapping ==
+405504/4096 target prefill         use=1 overflow=45023 dense=159777 split=164000 slots=209023 batch_rows=2109376 split_rows=209023 columns=2621440 mismatches=0 masked_only=0 err=3/3 OK
+409600/1024 long prefill           use=1 overflow=42463 dense=162849 split=164000 slots=206463 batch_rows=527344 split_rows=206463 columns=655360 mismatches=0 masked_only=0 err=0/0 OK
+409600/64 short prefill            use=0 overflow=41023 dense=163809 split=164000 slots=205023 batch_rows=32959 split_rows=205023 columns=40960 mismatches=0 masked_only=0 err=0/0 OK
+409600/2 two-row continuation      use=0 overflow=40930 dense=163871 split=164000 slots=204930 batch_rows=1153 split_rows=204930 columns=1280 mismatches=0 masked_only=0 err=0/0 OK
+405504/4096 adversarial picks      use=1 overflow=45023 dense=159777 split=164000 slots=209023 batch_rows=2109376 split_rows=209023 columns=2621440 mismatches=0 masked_only=4096 err=3/3 OK
+MAPPING CONTROL PASSED
+negative control failed as required: split boundary shifted by one slot
+    405504/4096 target prefill         use=1 overflow=45023 dense=159778 split=164000 slots=209023 batch_rows=2109376 split_rows=209023 columns=2621440 mismatches=452394 masked_only=0 err=3/3 FAIL
+        first divergence row 0 col 140 base 801489 split 801491 want 801489
+    409600/1024 long prefill           use=1 overflow=42463 dense=162850 split=164000 slots=206463 batch_rows=527344 split_rows=206463 columns=655360 mismatches=107718 masked_only=0 err=0/0 FAIL
+        first divergence row 0 col 131 base 1371521 split 1371522 want 1371521
+    409600/64 short prefill            use=0 overflow=41023 dense=163810 split=164000 slots=205023 batch_rows=32959 split_rows=205023 columns=40960 mismatches=6668 masked_only=0 err=0/0 FAIL
+        first divergence row 0 col 131 base 485520 split 485521 want 485520
+== device row address ==
+row address control PASSED
+== all controls passed ==

@@ -1,0 +1,44 @@
+PASS baseline note_decision gated only by telemetry.enabled() @ pinned:3411
+PASS baseline builds per-token DecisionRecord @ pinned:3413
+PASS baseline records raw input token id @ pinned:2939
+PASS baseline records raw output token id @ pinned:2976
+PASS baseline records sampler seed @ pinned:2971
+PASS baseline records prefix scope @ pinned:2957
+PASS baseline records history chain @ pinned:2936
+PASS baseline folds page history per emitted token @ pinned:2956
+PASS baseline allocates dec_picks under ordinary telemetry @ pinned:3060
+PASS baseline HeadProjection captures picks under ordinary telemetry @ pinned:2431
+PASS baseline updates history chain unconditionally @ pinned:964
+PASS baseline destructor does not scrub dec/work_buf @ pinned:1511
+PASS baseline renders decisions with fixed 640-byte buffer @ pinned:2346
+PASS baseline note_decision has no synthetic opt-in @ pinned:1753
+PASS baseline has no scrub_sensitive
+PASS baseline scrub_host_staging omits dec_picks
+PASS baseline append has no capture_chain flag @ pinned:477
+PASS delta synthetic opt-in defaults false @ delta:1511
+PASS delta explicit per-instance synthetic API @ delta:3159
+PASS delta note_decision rejects non-synthetic @ delta:1776
+PASS delta facade drops non-synthetic decisions @ delta:3288
+PASS delta renders decisions only when synthetic enabled @ delta:2371
+PASS delta defines scrub_sensitive @ delta:1524
+PASS delta stop_output scrubs @ delta:3168
+PASS delta record buffer sized to max JSON bound @ delta:2388
+PASS delta removes fixed 640-byte buffer
+PASS delta max record JSON bound constant @ delta:24
+PASS delta render_json size query @ delta:185
+PASS delta render_json fail-closed on truncation @ delta:186
+PASS delta removes silent cap truncation
+PASS delta note_decision requires explicit synthetic flag @ delta:3414
+PASS delta dec_picks allocated only for synthetic capture @ delta:3063
+PASS delta TokenSink history chain gated @ delta:2915
+PASS delta history chain only when synthetic capture enabled @ delta:964
+PASS delta removes unconditional history chain update
+PASS delta append defaults capture_chain false @ delta:477
+PASS delta prefix restore chain gated @ delta:760
+PASS delta scrubs dec_picks at teardown @ delta:315
+PASS delta engine teardown scrubs diagnostics @ delta:1581
+PASS delta adds no getenv switch
+PASS delta adds no HALOMESH_ env knob
+PASS delta adds no compiler suppression
+PASS delta adds no TODO
+checks=43 failures=0

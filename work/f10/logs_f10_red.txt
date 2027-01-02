@@ -1,0 +1,37 @@
+FAIL 162: drained == complete
+FAIL 166: snap.drain_ok == drained
+FAIL 162: drained == complete
+FAIL 166: snap.drain_ok == drained
+FAIL 162: drained == complete
+FAIL 166: snap.drain_ok == drained
+FAIL 162: drained == complete
+FAIL 166: snap.drain_ok == drained
+FAIL 162: drained == complete
+FAIL 166: snap.drain_ok == drained
+FAIL 162: drained == complete
+FAIL 166: snap.drain_ok == drained
+FAIL 201: drained == complete
+FAIL 228: c.slot_streams == 1u && c.slot_planned_proposed == 2u && c.slot_planned_verify_rows == 3u
+FAIL 229: c.unmatched_completions == 1u && c.clamps == t.invariant_clamps()
+FAIL 235: agg.find("\"invalid\":{\"slot\":1,\"slot_proposed\":2,\"slot_rows\":3") != std::string::npos
+FAIL 237: agg.find("\"unmatched\":1") != std::string::npos
+FAIL 240: ds.invalid_slot_streams == 1u && ds.unmatched_completions == 1u
+FAIL 245: fin.invalid_slot_streams == 1u && fin.unmatched_completions == 1u
+FAIL 246: fin.invalid_slot_planned_proposed == 2u && fin.invalid_slot_planned_verify_rows == 3u
+FAIL 265: ::fcntl(good[1], F_GETFD) >= 0
+FAIL 268: after.active && after.configured && after.exclusive_owner
+FAIL 269: after.records_attempted == before.records_attempted && after.records_written == before.records_written && after.bytes_written == before.bytes_written
+FAIL 272: after.loss_consistent() && !after.failed && after.error_errno == 0
+FAIL 274: t.emit_raw_frame(frame, sizeof(frame) - 1u)
+FAIL 275: t.output_health().records_written == 2u
+FAIL 278: ds.records_written == 2u && ds.active
+FAIL 304: h.records_written == 1u && h.records_attempted == 1u && h.loss_consistent()
+FAIL 305: h.configured && !h.active
+FAIL 393: ::fcntl(good[1], F_GETFD) >= 0
+FAIL 395: dupw >= 3
+FAIL 400: ::fcntl(good[1], F_GETFD) >= 0
+FAIL 402: h.active && h.configured && h.exclusive_owner
+FAIL 403: h.records_written == 1u && h.records_attempted == 1u && h.loss_consistent()
+FAIL 404: t.emit_raw_frame(frame, sizeof(frame) - 1u)
+FAIL 405: t.output_health().records_written == 2u
+f10 checks=170 failures=36

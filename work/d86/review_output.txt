@@ -1,0 +1,48 @@
+shards=43104,43104,43072 offsets=0,43104,86208
+ref_vs_scalar_full t=1 equal=1
+ref_vs_scalar_full t=0.69999998807907104 equal=1
+ref_vs_scalar_full t=9.9999999392252903e-09 equal=1
+ref_vs_scalar_full t=1 equal=1
+ref_vs_scalar_full t=0.69999998807907104 equal=1
+ref_vs_scalar_full t=9.9999999392252903e-09 equal=1
+ref_hotset_vs_brute t=1 k=0 p=1 maxdiff=0
+ref_hotset_vs_brute t=0.59999999999999998 k=40 p=0.94999999999999996 maxdiff=0
+ref_hotset_vs_brute t=1 k=40 p=1 maxdiff=0
+FLAT_DRAFT_MISMATCH seed=261 u=0x1.f69f2c5fd40fp-5 dense_tok=7931 prod_tok=7932 owner=0 local_target=0x1.efcp+12 qd=7.7351485148514852e-06
+FLAT_BONUS_MISMATCH seed=398 u=0x1.1bc93ff358a08p-3 dense_tok=17913 prod_tok=17914 owner=0 local_target=0x1.17e8p+14
+host_expf_tiny=2.9802306400483758e-08 half_ulp_1=5.9604644775390625e-08
+hostile_reduction local_sum=[256,43104,43072] sum_v=256.00256824358718 true_double_sum=256.00384521484375 rel_err=4.98809404796681e-06
+REDUCTION_HOSTILE_MISMATCH seed=28 u=0x1.adfe7bda0c601p-1 dense_tok=215 prod_tok=214 owner=0 local_target=0x1.adff96p+7
+residual_AB z=1 res_total=1 p_A0=0x1p-13
+residual_AB r_sums=[0.350830078125,0.350830078125,0.29833984375] total=1
+RESIDUAL_AB_MISMATCH seed=18821 u_res=0x1.20efffe682b5fp-1 dense_tok=69330 prod_tok=69345 owner=1 local_target=0x1.b54p-3
+accept_host_expf_L26=1.4901146094814521e-08 half_ulp_1=5.9604644775390625e-08
+accept_stats q_sum_v=256.0012841211788 p_sum_v=256.00256824358718 q_sum_true=256.00192260742188 p_sum_true=256.00384521484375
+ACCEPT_FLIP seed=799926 token=129 u=0x1.ffff32d565de5p-1 dense_accept=0 prod_accept=1 dense_ratio=0x1.ffff0400f80fp-1 prod_ratio=0x1.ffff57b06f29dp-1
+UNDERFLOW_RESIDUAL scalar_z=7.6676480737219997e-53 scalar_residual_T=7.6676480737219997e-53 prod_r_sums=[0,0,0] total=0 => CPU_FALLBACK_GATHER
+UNDERFLOW_RESIDUAL scalar_token=43210 (T=43210)
+CERT_GUARD max_grouped_vs_seq_boundary_err=3.6441960560296138e-12 guard=1.862645149230957e-09 ratio=0.0019564628601074219 checks=2640 hits=2096
+REVIEW_TEST_OK
+	Command being timed: "./review_test"
+	User time (seconds): 1.60
+	System time (seconds): 0.00
+	Percent of CPU this job got: 99%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.60
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 10060
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 6859
+	Voluntary context switches: 1
+	Involuntary context switches: 5
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

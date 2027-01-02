@@ -1,0 +1,325 @@
+SCEN serial calls=101_per_request (8 solo requests, same calls/keys except seq_id/emit) pure=100 decode=1
+EV serial final seq=1 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=6139c6fc785ece5a ctr=6139c6fc785ece5a fkey=73b4bfbe9b866eca fword=719c1162363fb9ec g=1(gh=ad882af8f7a8e0c0) k2=0 p90=0 gr=0
+EV serial decode1 seq=1 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=629dd49ab350158f ctr=33e1152d94721f1a fkey=3f70aa1fb5139e17 fword=3f4c351da9693926 g=1(gh=a25201135a15ea0a) k2=0 p90=0 gr=0
+EV serial final seq=2 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=3a3e69aa357ac7c0 ctr=3a3e69aa357ac7c0 fkey=d11d2f827db636ed fword=5b10a696a6b02547 g=0(gh=d553c2a3b18ac60e) k2=0 p90=0 gr=0
+EV serial decode1 seq=2 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=4735180608b74ee1 ctr=1649d9b12f954474 fkey=edb034d43f83de1f fword=3746ccbd958f154b g=1(gh=3690f6871bfa1a7b) k2=0 p90=0 gr=0
+EV serial final seq=3 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=b85c581476be9d49 ctr=b85c581476be9d49 fkey=cf3e0140bff3ce25 fword=fe98dc8de0d04056 g=1(gh=de59747c9022a4c2) k2=1 p90=1 gr=0
+EV serial decode1 seq=3 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=72be79e1f0265df6 ctr=23c2b856d7045763 fkey=9c4f0715e097c133 fword=11abbae53b01b08c g=1(gh=7b0f1c23afe94aaa) k2=0 p90=0 gr=0
+EV serial final seq=4 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9dec6e50776d1a6 ctr=a9dec6e50776d1a6 fkey=f1b9611f67678e8e fword=a7e7035662cbf13f g=1(gh=377e8794c3858072) k2=1 p90=1 gr=0
+EV serial decode1 seq=4 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=c452d84759e0d3f4 ctr=952e19f07ec2d961 fkey=d3f5220e3f6c9ecc fword=1910b2b54c425c2b g=0(gh=324ce18e420e79bd) k2=0 p90=0 gr=0
+EV serial final seq=5 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=74a198849805c89d ctr=74a198849805c89d fkey=5cddcfdadc31eb6c fword=06581a285cb443bc g=0(gh=45c41c088d150ad2) k2=0 p90=0 gr=0
+EV serial decode1 seq=5 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=5fdaa6e6a74e69e5 ctr=0ea66751806c6370 fkey=8dc9b472f8f08a36 fword=dffd322cf6c17b1f g=0(gh=c4ae4186435e084c) k2=1 p90=1 gr=0
+EV serial final seq=6 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=66b0747bb601061e ctr=66b0747bb601061e fkey=d3cbc6faf6157c9a fword=b495edf858da6a63 g=0(gh=698e80d710da5654) k2=1 p90=1 gr=0
+EV serial decode1 seq=6 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=bb67f552a73e325d ctr=ea1b34e5801c38c8 fkey=26f945851966fb61 fword=4e06326bd1ba5580 g=1(gh=48aa582cf40137dc) k2=0 p90=0 gr=0
+EV serial final seq=7 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=e17e53c672aa2755 ctr=e17e53c672aa2755 fkey=e80de2c72386b4ec fword=404ea42b43da0056 g=1(gh=67afc31092e57280) k2=0 p90=0 gr=0
+EV serial decode1 seq=7 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=cb94b52b545f22e7 ctr=9ae8749c737d2872 fkey=ee08792aa6f1d00f fword=b3d3b4c9b6b5f1f2 g=0(gh=c7110531550b3e1f) k2=1 p90=1 gr=0
+EV serial final seq=8 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a2ae6fcc5001c1e9 ctr=a2ae6fcc5001c1e9 fkey=5f1e89a611cc061f fword=29fb2391f78194c4 g=1(gh=ced592a00103aeee) k2=0 p90=0 gr=0
+EV serial decode1 seq=8 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=7d92b14a5535e702 ctr=2cee70fd7217ed97 fkey=2cc8d2031edbea6f fword=09c3f15fe39917fb g=0(gh=be6129bc43f021fc) k2=0 p90=0 gr=0
+SCEN h_orig calls=8292 pure=100 decode=8191 mixed=0 cancel_steps=1 refusals=7 rows_refused=0
+  outcomes 2:deadline 3:deadline 4:deadline 5:deadline 6:deadline 7:deadline 8:deadline 1:budget
+EV h_orig final seq=1 step=100 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=6139c6fc785ece5a ctr=6139c6fc785ece5a fkey=73b4bfbe9b866eca fword=719c1162363fb9ec g=1(gh=ad882af8f7a8e0c0) k2=0 p90=0 gr=0
+EV h_orig decode1 seq=1 step=101 emit=1 off=409600 slots=1 rows=1 row=r0/1 base=629dd49ab350158f ctr=33e1152d94721f1a fkey=3f70aa1fb5139e17 fword=3f4c351da9693926 g=1(gh=a25201135a15ea0a) k2=0 p90=0 gr=0
+SCEN h_mb7 calls=8299 pure=107 decode=8191 mixed=0 cancel_steps=1 refusals=7 rows_refused=28672
+  outcomes 2:deadline 3:deadline 4:deadline 5:deadline 6:deadline 7:deadline 8:deadline 1:budget
+EV h_mb7 final seq=1 step=107 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=24023094c98776d5 ctr=24023094c98776d5 fkey=e9fe51036a00dce2 fword=83b6a48c10449ae7 g=1(gh=eaabb80e036c7a93) k2=1 p90=1 gr=0
+EV h_mb7 decode1 seq=1 step=108 emit=1 off=409600 slots=8 rows=1 row=r0/1 base=85aecc01a82c1241 ctr=d4d20db68f0e18d4 fkey=6e2f87a363f4c973 fword=2a0e01b187f70bd8 g=0(gh=fbf612758cd853ab) k2=0 p90=0 gr=0
+SCEN mb8 calls=8992 pure=800 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 1:budget 2:budget 3:budget 4:budget 5:budget 6:budget 7:budget 8:budget
+EV mb8 final seq=1 step=793 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a05ac18dace11d36 ctr=a05ac18dace11d36 fkey=d7540af92eb7d249 fword=aa9f6efa7b71e4cd g=0(gh=2cd8fde44a203dc6) k2=1 p90=1 gr=0
+EV mb8 final seq=2 step=794 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=3dfc07527f685504 ctr=3dfc07527f685504 fkey=79537e48df8c4a0f fword=f172ee6c5de97d96 g=0(gh=6c33458714828e2e) k2=1 p90=1 gr=0
+EV mb8 final seq=3 step=795 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=0422e91bc8a1ac27 ctr=0422e91bc8a1ac27 fkey=4a52d99830713c68 fword=292a0738a8b9a2bc g=0(gh=c87b438203d93cab) k2=0 p90=0 gr=0
+EV mb8 final seq=4 step=796 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=228a45eb2cc23f06 ctr=228a45eb2cc23f06 fkey=68bb2731a2fcef53 fword=ff5c69967841c12b g=0(gh=473ff4b6b5c61cc6) k2=1 p90=1 gr=0
+EV mb8 final seq=5 step=797 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=94763b3fa892af6b ctr=94763b3fa892af6b fkey=bc0f6df128df4132 fword=644d93524870b486 g=1(gh=7f816d5e0a836d63) k2=0 p90=0 gr=0
+EV mb8 final seq=6 step=798 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=961e977041a5f7ad ctr=961e977041a5f7ad fkey=3fc55cd90f139560 fword=d246555453a4d1ef g=1(gh=7d5b90b77a768752) k2=1 p90=1 gr=0
+EV mb8 final seq=7 step=799 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9088c6c34ea315d ctr=a9088c6c34ea315d fkey=8b03c3d51401f79c fword=75b9248706c35995 g=1(gh=8b31a4993dc043cb) k2=0 p90=0 gr=0
+EV mb8 final seq=8 step=800 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=b500a0f91f45bc65 ctr=b500a0f91f45bc65 fkey=f540936fa6e452ed fword=abfc2bd161e716d4 g=1(gh=f76d4633e633a2e8) k2=1 p90=1 gr=0
+EV mb8 decode1 seq=1 step=801 emit=1 off=409600 slots=8 rows=8 row=perm0/8 base=5d1d2e6bc7a6587b ctr=0c61efdce08452ee fkey=cb4c3faaa2b3bf2e fword=e14a160305f87591 g=0(gh=ed1c7da82c8eeec6) k2=1 p90=1 gr=0
+EV mb8 decode1 seq=2 step=801 emit=1 off=409600 slots=8 rows=8 row=perm1/8 base=ac3bf3c336d7841f ctr=fd47327411f58e8a fkey=7193d87037980fc5 fword=a4fd42dacae3fca2 g=0(gh=c8d2d012775f2761) k2=1 p90=1 gr=0
+EV mb8 decode1 seq=3 step=801 emit=1 off=409600 slots=8 rows=8 row=perm2/8 base=9f1a244cd9406add ctr=ce66e5fbfe626048 fkey=f4b93bef132c5df7 fword=14f2e51296a9f4fd g=1(gh=ee95c3e265601f44) k2=0 p90=0 gr=0
+EV mb8 decode1 seq=4 step=801 emit=1 off=409600 slots=8 rows=8 row=perm3/8 base=abf89bc860f6eebe ctr=fa845a7f47d4e42b fkey=c805b8b6e0f252ad fword=5442693a50ef76a3 g=1(gh=a3f56b01317005dd) k2=0 p90=0 gr=0
+EV mb8 decode1 seq=5 step=801 emit=1 off=409600 slots=8 rows=8 row=perm4/8 base=ac9bd52d71a69f68 ctr=fde7149a568495fd fkey=5ae93992e129c195 fword=7f573d1a74e5b2d9 g=1(gh=bc112ffef7dbdfae) k2=0 p90=0 gr=0
+EV mb8 decode1 seq=6 step=801 emit=1 off=409600 slots=8 rows=8 row=perm5/8 base=1f01f5bbfc0349fe ctr=4e7d340cdb21436b fkey=03513f84aeae2800 fword=be539052553b9846 g=0(gh=e9cf467f0f37600f) k2=1 p90=1 gr=0
+EV mb8 decode1 seq=7 step=801 emit=1 off=409600 slots=8 rows=8 row=perm6/8 base=b8ca38d127a90504 ctr=e9b6f966008b0f91 fkey=af38b9763c8ea681 fword=641fed0062527220 g=0(gh=7d72651612b2e462) k2=0 p90=0 gr=0
+EV mb8 decode1 seq=8 step=801 emit=1 off=409600 slots=8 rows=8 row=perm7/8 base=08b71ce51367bdcd ctr=59cbdd523445b758 fkey=6f7e307783647112 fword=b3bc80fbc7bfef06 g=0(gh=eb2a35f770f285be) k2=1 p90=1 gr=0
+SCEN mb8_late400 calls=8593 pure=401 decode=8189 mixed=2 cancel_steps=1 refusals=7 rows_refused=1232896
+  outcomes 2:deadline 3:deadline 4:deadline 5:deadline 6:deadline 7:deadline 8:deadline 9:budget 1:budget
+EV mb8_late400 final seq=1 step=401 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=9d0ebb669d517635 ctr=9d0ebb669d517635 fkey=16cfc928fdfa9f6a fword=48a118d979f1a072 g=1(gh=8bab4548cce87cc2) k2=0 p90=0 gr=0
+EV mb8_late400 decode1 seq=1 step=402 emit=1 off=409600 slots=6 rows=1 row=r0/1 base=638f79aa71a3ad6c ctr=32f3b81d5681a7f9 fkey=2f0bb01489cad85f fword=e6916c97dc310a84 g=0(gh=eef283606b930450) k2=1 p90=1 gr=0
+EV mb8_late400 final seq=9 step=403 emit=0 off=1024 slots=2 rows=2 row=r0/2 base=08660152e3872977 ctr=08660152e3872977 fkey=7af5f7f00d63125f fword=a9aed048b9ae1ffd g=1(gh=ff72856bda6cde28) k2=1 p90=1 gr=0
+EV mb8_late400 decode1 seq=9 step=404 emit=1 off=1024 slots=2 rows=2 row=perm1/2 base=19252d96a865ac26 ctr=4859ec218f47a6b3 fkey=b2d377ab8e74a938 fword=efb88fdeea5094b7 g=0(gh=6a69f870c05940f3) k2=1 p90=1 gr=0
+SCEN mb8_eos1 calls=8992 pure=800 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 1:eos 2:budget 3:budget 4:budget 5:budget 6:budget 7:budget 8:budget
+EV mb8_eos1 final seq=1 step=793 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a05ac18dace11d36 ctr=a05ac18dace11d36 fkey=d7540af92eb7d249 fword=aa9f6efa7b71e4cd g=1(gh=2bc8b5cd3153a98d) k2=1 p90=1 gr=1
+EV mb8_eos1 final seq=2 step=794 emit=0 off=409600 slots=2 rows=1 row=r0/1 base=3dfc07527f685504 ctr=3dfc07527f685504 fkey=79537e48df8c4a0f fword=f172ee6c5de97d96 g=0(gh=6c33458714828e2e) k2=0 p90=0 gr=0
+EV mb8_eos1 final seq=3 step=795 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=0422e91bc8a1ac27 ctr=0422e91bc8a1ac27 fkey=4a52d99830713c68 fword=292a0738a8b9a2bc g=0(gh=c87b438203d93cab) k2=0 p90=0 gr=0
+EV mb8_eos1 final seq=4 step=796 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=228a45eb2cc23f06 ctr=228a45eb2cc23f06 fkey=68bb2731a2fcef53 fword=ff5c69967841c12b g=0(gh=473ff4b6b5c61cc6) k2=0 p90=0 gr=0
+EV mb8_eos1 final seq=5 step=797 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=94763b3fa892af6b ctr=94763b3fa892af6b fkey=bc0f6df128df4132 fword=644d93524870b486 g=0(gh=373b4eeb9cf64fe8) k2=0 p90=0 gr=0
+EV mb8_eos1 final seq=6 step=798 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=961e977041a5f7ad ctr=961e977041a5f7ad fkey=3fc55cd90f139560 fword=d246555453a4d1ef g=0(gh=19af6c8ff579dd0d) k2=0 p90=0 gr=0
+EV mb8_eos1 final seq=7 step=799 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9088c6c34ea315d ctr=a9088c6c34ea315d fkey=8b03c3d51401f79c fword=75b9248706c35995 g=0(gh=781d991b18877366) k2=0 p90=0 gr=0
+EV mb8_eos1 final seq=8 step=800 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=b500a0f91f45bc65 ctr=b500a0f91f45bc65 fkey=f540936fa6e452ed fword=abfc2bd161e716d4 g=0(gh=3a1d522129a6e44d) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=2 step=801 emit=1 off=409600 slots=7 rows=7 row=perm0/7 base=ac3bf3c336d7841f ctr=fd47327411f58e8a fkey=7193d87037980fc5 fword=a4fd42dacae3fca2 g=0(gh=c8d2d012775f2761) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=3 step=801 emit=1 off=409600 slots=7 rows=7 row=perm1/7 base=9f1a244cd9406add ctr=ce66e5fbfe626048 fkey=f4b93bef132c5df7 fword=14f2e51296a9f4fd g=0(gh=595b13cd47088ca7) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=4 step=801 emit=1 off=409600 slots=7 rows=7 row=perm2/7 base=abf89bc860f6eebe ctr=fa845a7f47d4e42b fkey=c805b8b6e0f252ad fword=5442693a50ef76a3 g=0(gh=2a3b39a7f3d2c52f) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=5 step=801 emit=1 off=409600 slots=7 rows=7 row=perm3/7 base=ac9bd52d71a69f68 ctr=fde7149a568495fd fkey=5ae93992e129c195 fword=7f573d1a74e5b2d9 g=0(gh=a1f58d1ca09729c0) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=6 step=801 emit=1 off=409600 slots=7 rows=7 row=perm4/7 base=1f01f5bbfc0349fe ctr=4e7d340cdb21436b fkey=03513f84aeae2800 fword=be539052553b9846 g=0(gh=e9cf467f0f37600f) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=7 step=801 emit=1 off=409600 slots=7 rows=7 row=perm5/7 base=b8ca38d127a90504 ctr=e9b6f966008b0f91 fkey=af38b9763c8ea681 fword=641fed0062527220 g=0(gh=7d72651612b2e462) k2=0 p90=0 gr=0
+EV mb8_eos1 decode1 seq=8 step=801 emit=1 off=409600 slots=7 rows=7 row=perm6/7 base=08b71ce51367bdcd ctr=59cbdd523445b758 fkey=6f7e307783647112 fword=b3bc80fbc7bfef06 g=0(gh=eb2a35f770f285be) k2=0 p90=0 gr=0
+SCEN mb8_eos7 calls=8992 pure=800 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 7:eos 1:budget 2:budget 3:budget 4:budget 5:budget 6:budget 8:budget
+EV mb8_eos7 final seq=1 step=793 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a05ac18dace11d36 ctr=a05ac18dace11d36 fkey=d7540af92eb7d249 fword=aa9f6efa7b71e4cd g=0(gh=2cd8fde44a203dc6) k2=0 p90=0 gr=0
+EV mb8_eos7 final seq=2 step=794 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=3dfc07527f685504 ctr=3dfc07527f685504 fkey=79537e48df8c4a0f fword=f172ee6c5de97d96 g=0(gh=6c33458714828e2e) k2=0 p90=0 gr=0
+EV mb8_eos7 final seq=3 step=795 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=0422e91bc8a1ac27 ctr=0422e91bc8a1ac27 fkey=4a52d99830713c68 fword=292a0738a8b9a2bc g=0(gh=c87b438203d93cab) k2=0 p90=0 gr=0
+EV mb8_eos7 final seq=4 step=796 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=228a45eb2cc23f06 ctr=228a45eb2cc23f06 fkey=68bb2731a2fcef53 fword=ff5c69967841c12b g=0(gh=473ff4b6b5c61cc6) k2=0 p90=0 gr=0
+EV mb8_eos7 final seq=5 step=797 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=94763b3fa892af6b ctr=94763b3fa892af6b fkey=bc0f6df128df4132 fword=644d93524870b486 g=0(gh=373b4eeb9cf64fe8) k2=0 p90=0 gr=0
+EV mb8_eos7 final seq=6 step=798 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=961e977041a5f7ad ctr=961e977041a5f7ad fkey=3fc55cd90f139560 fword=d246555453a4d1ef g=0(gh=19af6c8ff579dd0d) k2=0 p90=0 gr=0
+EV mb8_eos7 final seq=7 step=799 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9088c6c34ea315d ctr=a9088c6c34ea315d fkey=8b03c3d51401f79c fword=75b9248706c35995 g=1(gh=8b31a4993dc043cb) k2=1 p90=1 gr=1
+EV mb8_eos7 final seq=8 step=800 emit=0 off=409600 slots=2 rows=1 row=r0/1 base=b500a0f91f45bc65 ctr=b500a0f91f45bc65 fkey=f540936fa6e452ed fword=abfc2bd161e716d4 g=0(gh=3a1d522129a6e44d) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=1 step=801 emit=1 off=409600 slots=7 rows=7 row=perm0/7 base=5d1d2e6bc7a6587b ctr=0c61efdce08452ee fkey=cb4c3faaa2b3bf2e fword=e14a160305f87591 g=0(gh=ed1c7da82c8eeec6) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=2 step=801 emit=1 off=409600 slots=7 rows=7 row=perm1/7 base=ac3bf3c336d7841f ctr=fd47327411f58e8a fkey=7193d87037980fc5 fword=a4fd42dacae3fca2 g=0(gh=c8d2d012775f2761) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=3 step=801 emit=1 off=409600 slots=7 rows=7 row=perm2/7 base=9f1a244cd9406add ctr=ce66e5fbfe626048 fkey=f4b93bef132c5df7 fword=14f2e51296a9f4fd g=0(gh=595b13cd47088ca7) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=4 step=801 emit=1 off=409600 slots=7 rows=7 row=perm3/7 base=abf89bc860f6eebe ctr=fa845a7f47d4e42b fkey=c805b8b6e0f252ad fword=5442693a50ef76a3 g=0(gh=2a3b39a7f3d2c52f) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=5 step=801 emit=1 off=409600 slots=7 rows=7 row=perm4/7 base=ac9bd52d71a69f68 ctr=fde7149a568495fd fkey=5ae93992e129c195 fword=7f573d1a74e5b2d9 g=0(gh=a1f58d1ca09729c0) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=6 step=801 emit=1 off=409600 slots=7 rows=7 row=perm5/7 base=1f01f5bbfc0349fe ctr=4e7d340cdb21436b fkey=03513f84aeae2800 fword=be539052553b9846 g=0(gh=e9cf467f0f37600f) k2=0 p90=0 gr=0
+EV mb8_eos7 decode1 seq=8 step=801 emit=1 off=409600 slots=7 rows=7 row=perm6/7 base=08b71ce51367bdcd ctr=59cbdd523445b758 fkey=6f7e307783647112 fword=b3bc80fbc7bfef06 g=0(gh=eb2a35f770f285be) k2=0 p90=0 gr=0
+SCEN mb8_eos0 calls=8992 pure=800 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 1:budget 2:budget 3:budget 4:budget 5:budget 6:budget 7:budget 8:budget
+EV mb8_eos0 final seq=1 step=793 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a05ac18dace11d36 ctr=a05ac18dace11d36 fkey=d7540af92eb7d249 fword=aa9f6efa7b71e4cd g=0(gh=2cd8fde44a203dc6) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=2 step=794 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=3dfc07527f685504 ctr=3dfc07527f685504 fkey=79537e48df8c4a0f fword=f172ee6c5de97d96 g=0(gh=6c33458714828e2e) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=3 step=795 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=0422e91bc8a1ac27 ctr=0422e91bc8a1ac27 fkey=4a52d99830713c68 fword=292a0738a8b9a2bc g=0(gh=c87b438203d93cab) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=4 step=796 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=228a45eb2cc23f06 ctr=228a45eb2cc23f06 fkey=68bb2731a2fcef53 fword=ff5c69967841c12b g=0(gh=473ff4b6b5c61cc6) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=5 step=797 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=94763b3fa892af6b ctr=94763b3fa892af6b fkey=bc0f6df128df4132 fword=644d93524870b486 g=0(gh=373b4eeb9cf64fe8) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=6 step=798 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=961e977041a5f7ad ctr=961e977041a5f7ad fkey=3fc55cd90f139560 fword=d246555453a4d1ef g=0(gh=19af6c8ff579dd0d) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=7 step=799 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9088c6c34ea315d ctr=a9088c6c34ea315d fkey=8b03c3d51401f79c fword=75b9248706c35995 g=0(gh=781d991b18877366) k2=0 p90=0 gr=0
+EV mb8_eos0 final seq=8 step=800 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=b500a0f91f45bc65 ctr=b500a0f91f45bc65 fkey=f540936fa6e452ed fword=abfc2bd161e716d4 g=0(gh=3a1d522129a6e44d) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=1 step=801 emit=1 off=409600 slots=8 rows=8 row=perm0/8 base=5d1d2e6bc7a6587b ctr=0c61efdce08452ee fkey=cb4c3faaa2b3bf2e fword=e14a160305f87591 g=0(gh=ed1c7da82c8eeec6) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=2 step=801 emit=1 off=409600 slots=8 rows=8 row=perm1/8 base=ac3bf3c336d7841f ctr=fd47327411f58e8a fkey=7193d87037980fc5 fword=a4fd42dacae3fca2 g=0(gh=c8d2d012775f2761) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=3 step=801 emit=1 off=409600 slots=8 rows=8 row=perm2/8 base=9f1a244cd9406add ctr=ce66e5fbfe626048 fkey=f4b93bef132c5df7 fword=14f2e51296a9f4fd g=0(gh=595b13cd47088ca7) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=4 step=801 emit=1 off=409600 slots=8 rows=8 row=perm3/8 base=abf89bc860f6eebe ctr=fa845a7f47d4e42b fkey=c805b8b6e0f252ad fword=5442693a50ef76a3 g=0(gh=2a3b39a7f3d2c52f) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=5 step=801 emit=1 off=409600 slots=8 rows=8 row=perm4/8 base=ac9bd52d71a69f68 ctr=fde7149a568495fd fkey=5ae93992e129c195 fword=7f573d1a74e5b2d9 g=0(gh=a1f58d1ca09729c0) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=6 step=801 emit=1 off=409600 slots=8 rows=8 row=perm5/8 base=1f01f5bbfc0349fe ctr=4e7d340cdb21436b fkey=03513f84aeae2800 fword=be539052553b9846 g=0(gh=e9cf467f0f37600f) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=7 step=801 emit=1 off=409600 slots=8 rows=8 row=perm6/8 base=b8ca38d127a90504 ctr=e9b6f966008b0f91 fkey=af38b9763c8ea681 fword=641fed0062527220 g=0(gh=7d72651612b2e462) k2=0 p90=0 gr=0
+EV mb8_eos0 decode1 seq=8 step=801 emit=1 off=409600 slots=8 rows=8 row=perm7/8 base=08b71ce51367bdcd ctr=59cbdd523445b758 fkey=6f7e307783647112 fword=b3bc80fbc7bfef06 g=0(gh=eb2a35f770f285be) k2=0 p90=0 gr=0
+SCEN mb8_eos_decode1 calls=8992 pure=800 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 1:eos 2:budget 3:budget 4:budget 5:budget 6:budget 7:budget 8:budget
+EV mb8_eos_decode1 final seq=1 step=793 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a05ac18dace11d36 ctr=a05ac18dace11d36 fkey=d7540af92eb7d249 fword=aa9f6efa7b71e4cd g=0(gh=2cd8fde44a203dc6) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=2 step=794 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=3dfc07527f685504 ctr=3dfc07527f685504 fkey=79537e48df8c4a0f fword=f172ee6c5de97d96 g=0(gh=6c33458714828e2e) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=3 step=795 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=0422e91bc8a1ac27 ctr=0422e91bc8a1ac27 fkey=4a52d99830713c68 fword=292a0738a8b9a2bc g=0(gh=c87b438203d93cab) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=4 step=796 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=228a45eb2cc23f06 ctr=228a45eb2cc23f06 fkey=68bb2731a2fcef53 fword=ff5c69967841c12b g=0(gh=473ff4b6b5c61cc6) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=5 step=797 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=94763b3fa892af6b ctr=94763b3fa892af6b fkey=bc0f6df128df4132 fword=644d93524870b486 g=0(gh=373b4eeb9cf64fe8) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=6 step=798 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=961e977041a5f7ad ctr=961e977041a5f7ad fkey=3fc55cd90f139560 fword=d246555453a4d1ef g=0(gh=19af6c8ff579dd0d) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=7 step=799 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9088c6c34ea315d ctr=a9088c6c34ea315d fkey=8b03c3d51401f79c fword=75b9248706c35995 g=0(gh=781d991b18877366) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 final seq=8 step=800 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=b500a0f91f45bc65 ctr=b500a0f91f45bc65 fkey=f540936fa6e452ed fword=abfc2bd161e716d4 g=0(gh=3a1d522129a6e44d) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=1 step=801 emit=1 off=409600 slots=8 rows=8 row=perm0/8 base=5d1d2e6bc7a6587b ctr=0c61efdce08452ee fkey=cb4c3faaa2b3bf2e fword=e14a160305f87591 g=1(gh=2b16f74ada281f1d) k2=1 p90=1 gr=1
+EV mb8_eos_decode1 decode1 seq=2 step=801 emit=1 off=409600 slots=8 rows=8 row=perm1/8 base=ac3bf3c336d7841f ctr=fd47327411f58e8a fkey=7193d87037980fc5 fword=a4fd42dacae3fca2 g=0(gh=c8d2d012775f2761) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=3 step=801 emit=1 off=409600 slots=8 rows=8 row=perm2/8 base=9f1a244cd9406add ctr=ce66e5fbfe626048 fkey=f4b93bef132c5df7 fword=14f2e51296a9f4fd g=0(gh=595b13cd47088ca7) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=4 step=801 emit=1 off=409600 slots=8 rows=8 row=perm3/8 base=abf89bc860f6eebe ctr=fa845a7f47d4e42b fkey=c805b8b6e0f252ad fword=5442693a50ef76a3 g=0(gh=2a3b39a7f3d2c52f) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=5 step=801 emit=1 off=409600 slots=8 rows=8 row=perm4/8 base=ac9bd52d71a69f68 ctr=fde7149a568495fd fkey=5ae93992e129c195 fword=7f573d1a74e5b2d9 g=0(gh=a1f58d1ca09729c0) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=6 step=801 emit=1 off=409600 slots=8 rows=8 row=perm5/8 base=1f01f5bbfc0349fe ctr=4e7d340cdb21436b fkey=03513f84aeae2800 fword=be539052553b9846 g=0(gh=e9cf467f0f37600f) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=7 step=801 emit=1 off=409600 slots=8 rows=8 row=perm6/8 base=b8ca38d127a90504 ctr=e9b6f966008b0f91 fkey=af38b9763c8ea681 fword=641fed0062527220 g=0(gh=7d72651612b2e462) k2=0 p90=0 gr=0
+EV mb8_eos_decode1 decode1 seq=8 step=801 emit=1 off=409600 slots=8 rows=8 row=perm7/8 base=08b71ce51367bdcd ctr=59cbdd523445b758 fkey=6f7e307783647112 fword=b3bc80fbc7bfef06 g=0(gh=eb2a35f770f285be) k2=0 p90=0 gr=0
+SCEN mb8_cancel150 calls=9043 pure=851 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 2:cancel 1:budget 3:budget 4:budget 5:budget 6:budget 7:budget 8:budget 9:budget
+EV mb8_cancel150 final seq=1 step=844 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=de101f6f198b1903 ctr=de101f6f198b1903 fkey=a78273a6f4e8e061 fword=9d77fdb3e3190678 g=1(gh=f4bf2ed196d505ce) k2=1 p90=1 gr=0
+EV mb8_cancel150 final seq=3 step=845 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=c5c1e46565b8ecb8 ctr=c5c1e46565b8ecb8 fkey=e763f853b90d0ee7 fword=9878b5564abc5dbf g=1(gh=e38a39f20ee5b4f1) k2=1 p90=1 gr=0
+EV mb8_cancel150 final seq=4 step=846 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=152a1c302a0b160b ctr=152a1c302a0b160b fkey=cbdd8bd1ae3507f8 fword=091bc80b63de31bb g=0(gh=7d11a77fd1258a80) k2=0 p90=0 gr=0
+EV mb8_cancel150 final seq=5 step=847 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=7ad188cbf65cdc9b ctr=7ad188cbf65cdc9b fkey=f6a27a9a8f0b4af7 fword=f8ae62f72d836125 g=1(gh=2b666b8c1a392c93) k2=1 p90=1 gr=0
+EV mb8_cancel150 final seq=6 step=848 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=d20df5dcc0ebed68 ctr=d20df5dcc0ebed68 fkey=d8b8d149bead80ea fword=f12234c2c5363f15 g=0(gh=91ab2beb02faad4c) k2=1 p90=1 gr=0
+EV mb8_cancel150 final seq=7 step=849 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=871326e8558a94f7 ctr=871326e8558a94f7 fkey=97edea6f3b9b3bf6 fword=eca56c7ef6f58952 g=0(gh=bd254750e98da7a1) k2=1 p90=1 gr=0
+EV mb8_cancel150 final seq=8 step=850 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=66ebc9b43ec076d5 ctr=66ebc9b43ec076d5 fkey=140c852e2aa7f21c fword=1e00e2363b20cce5 g=1(gh=867fcc601b9adc48) k2=0 p90=0 gr=0
+EV mb8_cancel150 final seq=9 step=851 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=81ce666645ae1fd2 ctr=81ce666645ae1fd2 fkey=18c6aace9336dac2 fword=f636a87509372822 g=0(gh=24f2148fe0055ab0) k2=1 p90=1 gr=0
+EV mb8_cancel150 decode1 seq=1 step=852 emit=1 off=409600 slots=8 rows=8 row=perm0/8 base=4b8687cd25aeb95e ctr=1afa467a028cb3cb fkey=a3c1b3328eacd35e fword=2da4bae4248a4d80 g=0(gh=bd27a53615095fd8) k2=0 p90=0 gr=0
+EV mb8_cancel150 decode1 seq=3 step=852 emit=1 off=409600 slots=8 rows=8 row=perm1/8 base=530df42d2f4b18cb ctr=0271359a0869125e fkey=fdc2205021d477a3 fword=0965b9b7e591d813 g=0(gh=eb9878c5de2abc67) k2=0 p90=0 gr=0
+EV mb8_cancel150 decode1 seq=4 step=852 emit=1 off=409600 slots=8 rows=8 row=perm2/8 base=0bd1c723ab5dbbc6 ctr=5aad06948c7fb153 fkey=bc201bec8278e926 fword=af40da491a2623be g=1(gh=d00ec432ceb874e5) k2=1 p90=1 gr=0
+EV mb8_cancel150 decode1 seq=5 step=852 emit=1 off=409600 slots=8 rows=8 row=perm3/8 base=59bd17a4bdb27de0 ctr=08c1d6139a907775 fkey=f9beeb720c1dee71 fword=a19c81826bb7fb39 g=0(gh=b8223711da8ca245) k2=1 p90=1 gr=0
+EV mb8_cancel150 decode1 seq=6 step=852 emit=1 off=409600 slots=8 rows=8 row=perm4/8 base=a247526ddb64406d ctr=f33b93dafc464af8 fkey=94b7fe3ee71d55cb fword=b51b5e765a253935 g=1(gh=3e31d257d93e0057) k2=1 p90=1 gr=0
+EV mb8_cancel150 decode1 seq=7 step=852 emit=1 off=409600 slots=8 rows=8 row=perm5/8 base=e93acfb33b777acb ctr=b8460e041c55705e fkey=d4389419b3e139ca fword=fadb63197aa0a141 g=1(gh=e745ccf58cd12e77) k2=1 p90=1 gr=0
+EV mb8_cancel150 decode1 seq=8 step=852 emit=1 off=409600 slots=8 rows=8 row=perm6/8 base=84da5a433e30671e ctr=d5a69bf419126d8b fkey=4781dd9d0a09e367 fword=bf33fb1a76049b83 g=0(gh=5f5ff512e41a9bbe) k2=1 p90=1 gr=0
+EV mb8_cancel150 decode1 seq=9 step=852 emit=1 off=409600 slots=8 rows=8 row=perm7/8 base=a0583bd15f8434a9 ctr=f124fa6678a63e3c fkey=e4b3f81fc5c39191 fword=d457daab933c6b55 g=0(gh=be60734bd2827d07) k2=1 p90=1 gr=0
+SCEN mb8_cancel_held793 calls=8992 pure=800 decode=8191 mixed=0 cancel_steps=1 refusals=0 rows_refused=0
+  outcomes 1:cancel 2:budget 3:budget 4:budget 5:budget 6:budget 7:budget 8:budget
+EV mb8_cancel_held793 final seq=1 step=793 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a05ac18dace11d36 ctr=a05ac18dace11d36 fkey=d7540af92eb7d249 fword=aa9f6efa7b71e4cd g=0(gh=2cd8fde44a203dc6) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 final seq=2 step=794 emit=0 off=409600 slots=2 rows=1 row=r0/1 base=3dfc07527f685504 ctr=3dfc07527f685504 fkey=79537e48df8c4a0f fword=f172ee6c5de97d96 g=0(gh=6c33458714828e2e) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 final seq=3 step=795 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=0422e91bc8a1ac27 ctr=0422e91bc8a1ac27 fkey=4a52d99830713c68 fword=292a0738a8b9a2bc g=0(gh=c87b438203d93cab) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 final seq=4 step=796 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=228a45eb2cc23f06 ctr=228a45eb2cc23f06 fkey=68bb2731a2fcef53 fword=ff5c69967841c12b g=0(gh=473ff4b6b5c61cc6) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 final seq=5 step=797 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=94763b3fa892af6b ctr=94763b3fa892af6b fkey=bc0f6df128df4132 fword=644d93524870b486 g=1(gh=7f816d5e0a836d63) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 final seq=6 step=798 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=961e977041a5f7ad ctr=961e977041a5f7ad fkey=3fc55cd90f139560 fword=d246555453a4d1ef g=1(gh=7d5b90b77a768752) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 final seq=7 step=799 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=a9088c6c34ea315d ctr=a9088c6c34ea315d fkey=8b03c3d51401f79c fword=75b9248706c35995 g=1(gh=8b31a4993dc043cb) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 final seq=8 step=800 emit=0 off=409600 slots=1 rows=1 row=r0/1 base=b500a0f91f45bc65 ctr=b500a0f91f45bc65 fkey=f540936fa6e452ed fword=abfc2bd161e716d4 g=1(gh=f76d4633e633a2e8) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 decode1 seq=2 step=801 emit=1 off=409600 slots=7 rows=7 row=perm0/7 base=ac3bf3c336d7841f ctr=fd47327411f58e8a fkey=7193d87037980fc5 fword=a4fd42dacae3fca2 g=0(gh=c8d2d012775f2761) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 decode1 seq=3 step=801 emit=1 off=409600 slots=7 rows=7 row=perm1/7 base=9f1a244cd9406add ctr=ce66e5fbfe626048 fkey=f4b93bef132c5df7 fword=14f2e51296a9f4fd g=1(gh=ee95c3e265601f44) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 decode1 seq=4 step=801 emit=1 off=409600 slots=7 rows=7 row=perm2/7 base=abf89bc860f6eebe ctr=fa845a7f47d4e42b fkey=c805b8b6e0f252ad fword=5442693a50ef76a3 g=1(gh=a3f56b01317005dd) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 decode1 seq=5 step=801 emit=1 off=409600 slots=7 rows=7 row=perm3/7 base=ac9bd52d71a69f68 ctr=fde7149a568495fd fkey=5ae93992e129c195 fword=7f573d1a74e5b2d9 g=1(gh=bc112ffef7dbdfae) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 decode1 seq=6 step=801 emit=1 off=409600 slots=7 rows=7 row=perm4/7 base=1f01f5bbfc0349fe ctr=4e7d340cdb21436b fkey=03513f84aeae2800 fword=be539052553b9846 g=0(gh=e9cf467f0f37600f) k2=1 p90=1 gr=0
+EV mb8_cancel_held793 decode1 seq=7 step=801 emit=1 off=409600 slots=7 rows=7 row=perm5/7 base=b8ca38d127a90504 ctr=e9b6f966008b0f91 fkey=af38b9763c8ea681 fword=641fed0062527220 g=0(gh=7d72651612b2e462) k2=0 p90=0 gr=0
+EV mb8_cancel_held793 decode1 seq=8 step=801 emit=1 off=409600 slots=7 rows=7 row=perm6/7 base=08b71ce51367bdcd ctr=59cbdd523445b758 fkey=6f7e307783647112 fword=b3bc80fbc7bfef06 g=0(gh=eb2a35f770f285be) k2=1 p90=1 gr=0
+CMP h_orig final seq=1 sstep=100 ostep=100 key_same=yes tok_same=yes base=6139c6fc785ece5a/6139c6fc785ece5a ctr=6139c6fc785ece5a/6139c6fc785ece5a fkey=73b4bfbe9b866eca/73b4bfbe9b866eca fword=719c1162363fb9ec/719c1162363fb9ec tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP h_orig decode1 seq=1 sstep=101 ostep=101 key_same=yes tok_same=yes base=629dd49ab350158f/629dd49ab350158f ctr=33e1152d94721f1a/33e1152d94721f1a fkey=3f70aa1fb5139e17/3f70aa1fb5139e17 fword=3f4c351da9693926/3f4c351da9693926 tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP h_orig final seq=2 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=2 serial_step=101 missing(serial_only)
+CMP h_orig final seq=3 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=3 serial_step=101 missing(serial_only)
+CMP h_orig final seq=4 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=4 serial_step=101 missing(serial_only)
+CMP h_orig final seq=5 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=5 serial_step=101 missing(serial_only)
+CMP h_orig final seq=6 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=6 serial_step=101 missing(serial_only)
+CMP h_orig final seq=7 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=7 serial_step=101 missing(serial_only)
+CMP h_orig final seq=8 serial_step=100 missing(serial_only)
+CMP h_orig decode1 seq=8 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=1 sstep=100 ostep=107 key_same=NO tok_same=NO base=6139c6fc785ece5a/24023094c98776d5 ctr=6139c6fc785ece5a/24023094c98776d5 fkey=73b4bfbe9b866eca/e9fe51036a00dce2 fword=719c1162363fb9ec/83b6a48c10449ae7 tok g=1/1 k2=0/1 p90=0/1 gr=0/0
+CMP h_mb7 decode1 seq=1 sstep=101 ostep=108 key_same=NO tok_same=NO base=629dd49ab350158f/85aecc01a82c1241 ctr=33e1152d94721f1a/d4d20db68f0e18d4 fkey=3f70aa1fb5139e17/6e2f87a363f4c973 fword=3f4c351da9693926/2a0e01b187f70bd8 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP h_mb7 final seq=2 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=2 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=3 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=3 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=4 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=4 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=5 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=5 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=6 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=6 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=7 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=7 serial_step=101 missing(serial_only)
+CMP h_mb7 final seq=8 serial_step=100 missing(serial_only)
+CMP h_mb7 decode1 seq=8 serial_step=101 missing(serial_only)
+CMP mb8 final seq=1 sstep=100 ostep=793 key_same=NO tok_same=NO base=6139c6fc785ece5a/a05ac18dace11d36 ctr=6139c6fc785ece5a/a05ac18dace11d36 fkey=73b4bfbe9b866eca/d7540af92eb7d249 fword=719c1162363fb9ec/aa9f6efa7b71e4cd tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8 decode1 seq=1 sstep=101 ostep=801 key_same=NO tok_same=NO base=629dd49ab350158f/5d1d2e6bc7a6587b ctr=33e1152d94721f1a/0c61efdce08452ee fkey=3f70aa1fb5139e17/cb4c3faaa2b3bf2e fword=3f4c351da9693926/e14a160305f87591 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8 final seq=2 sstep=100 ostep=794 key_same=NO tok_same=NO base=3a3e69aa357ac7c0/3dfc07527f685504 ctr=3a3e69aa357ac7c0/3dfc07527f685504 fkey=d11d2f827db636ed/79537e48df8c4a0f fword=5b10a696a6b02547/f172ee6c5de97d96 tok g=0/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8 decode1 seq=2 sstep=101 ostep=801 key_same=NO tok_same=NO base=4735180608b74ee1/ac3bf3c336d7841f ctr=1649d9b12f954474/fd47327411f58e8a fkey=edb034d43f83de1f/7193d87037980fc5 fword=3746ccbd958f154b/a4fd42dacae3fca2 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8 final seq=3 sstep=100 ostep=795 key_same=NO tok_same=NO base=b85c581476be9d49/0422e91bc8a1ac27 ctr=b85c581476be9d49/0422e91bc8a1ac27 fkey=cf3e0140bff3ce25/4a52d99830713c68 fword=fe98dc8de0d04056/292a0738a8b9a2bc tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8 decode1 seq=3 sstep=101 ostep=801 key_same=NO tok_same=yes base=72be79e1f0265df6/9f1a244cd9406add ctr=23c2b856d7045763/ce66e5fbfe626048 fkey=9c4f0715e097c133/f4b93bef132c5df7 fword=11abbae53b01b08c/14f2e51296a9f4fd tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8 final seq=4 sstep=100 ostep=796 key_same=NO tok_same=NO base=a9dec6e50776d1a6/228a45eb2cc23f06 ctr=a9dec6e50776d1a6/228a45eb2cc23f06 fkey=f1b9611f67678e8e/68bb2731a2fcef53 fword=a7e7035662cbf13f/ff5c69967841c12b tok g=1/0 k2=1/1 p90=1/1 gr=0/0
+CMP mb8 decode1 seq=4 sstep=101 ostep=801 key_same=NO tok_same=NO base=c452d84759e0d3f4/abf89bc860f6eebe ctr=952e19f07ec2d961/fa845a7f47d4e42b fkey=d3f5220e3f6c9ecc/c805b8b6e0f252ad fword=1910b2b54c425c2b/5442693a50ef76a3 tok g=0/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8 final seq=5 sstep=100 ostep=797 key_same=NO tok_same=NO base=74a198849805c89d/94763b3fa892af6b ctr=74a198849805c89d/94763b3fa892af6b fkey=5cddcfdadc31eb6c/bc0f6df128df4132 fword=06581a285cb443bc/644d93524870b486 tok g=0/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8 decode1 seq=5 sstep=101 ostep=801 key_same=NO tok_same=NO base=5fdaa6e6a74e69e5/ac9bd52d71a69f68 ctr=0ea66751806c6370/fde7149a568495fd fkey=8dc9b472f8f08a36/5ae93992e129c195 fword=dffd322cf6c17b1f/7f573d1a74e5b2d9 tok g=0/1 k2=1/0 p90=1/0 gr=0/0
+CMP mb8 final seq=6 sstep=100 ostep=798 key_same=NO tok_same=NO base=66b0747bb601061e/961e977041a5f7ad ctr=66b0747bb601061e/961e977041a5f7ad fkey=d3cbc6faf6157c9a/3fc55cd90f139560 fword=b495edf858da6a63/d246555453a4d1ef tok g=0/1 k2=1/1 p90=1/1 gr=0/0
+CMP mb8 decode1 seq=6 sstep=101 ostep=801 key_same=NO tok_same=NO base=bb67f552a73e325d/1f01f5bbfc0349fe ctr=ea1b34e5801c38c8/4e7d340cdb21436b fkey=26f945851966fb61/03513f84aeae2800 fword=4e06326bd1ba5580/be539052553b9846 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8 final seq=7 sstep=100 ostep=799 key_same=NO tok_same=yes base=e17e53c672aa2755/a9088c6c34ea315d ctr=e17e53c672aa2755/a9088c6c34ea315d fkey=e80de2c72386b4ec/8b03c3d51401f79c fword=404ea42b43da0056/75b9248706c35995 tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8 decode1 seq=7 sstep=101 ostep=801 key_same=NO tok_same=NO base=cb94b52b545f22e7/b8ca38d127a90504 ctr=9ae8749c737d2872/e9b6f966008b0f91 fkey=ee08792aa6f1d00f/af38b9763c8ea681 fword=b3d3b4c9b6b5f1f2/641fed0062527220 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8 final seq=8 sstep=100 ostep=800 key_same=NO tok_same=NO base=a2ae6fcc5001c1e9/b500a0f91f45bc65 ctr=a2ae6fcc5001c1e9/b500a0f91f45bc65 fkey=5f1e89a611cc061f/f540936fa6e452ed fword=29fb2391f78194c4/abfc2bd161e716d4 tok g=1/1 k2=0/1 p90=0/1 gr=0/0
+CMP mb8 decode1 seq=8 sstep=101 ostep=801 key_same=NO tok_same=NO base=7d92b14a5535e702/08b71ce51367bdcd ctr=2cee70fd7217ed97/59cbdd523445b758 fkey=2cc8d2031edbea6f/6f7e307783647112 fword=09c3f15fe39917fb/b3bc80fbc7bfef06 tok g=0/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_late400 final seq=1 sstep=100 ostep=401 key_same=NO tok_same=yes base=6139c6fc785ece5a/9d0ebb669d517635 ctr=6139c6fc785ece5a/9d0ebb669d517635 fkey=73b4bfbe9b866eca/16cfc928fdfa9f6a fword=719c1162363fb9ec/48a118d979f1a072 tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_late400 decode1 seq=1 sstep=101 ostep=402 key_same=NO tok_same=NO base=629dd49ab350158f/638f79aa71a3ad6c ctr=33e1152d94721f1a/32f3b81d5681a7f9 fkey=3f70aa1fb5139e17/2f0bb01489cad85f fword=3f4c351da9693926/e6916c97dc310a84 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_late400 final seq=2 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=2 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=3 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=3 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=4 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=4 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=5 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=5 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=6 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=6 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=7 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=7 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=8 serial_step=100 missing(serial_only)
+CMP mb8_late400 decode1 seq=8 serial_step=101 missing(serial_only)
+CMP mb8_late400 final seq=9 no_serial(created_seq) step=403
+CMP mb8_late400 decode1 seq=9 no_serial(created_seq) step=404
+CMP mb8_eos1 final seq=1 sstep=100 ostep=793 key_same=NO tok_same=NO base=6139c6fc785ece5a/a05ac18dace11d36 ctr=6139c6fc785ece5a/a05ac18dace11d36 fkey=73b4bfbe9b866eca/d7540af92eb7d249 fword=719c1162363fb9ec/aa9f6efa7b71e4cd tok g=1/1 k2=0/1 p90=0/1 gr=0/1
+CMP mb8_eos1 decode1 seq=1 serial_step=101 missing(serial_only)
+CMP mb8_eos1 final seq=2 sstep=100 ostep=794 key_same=NO tok_same=yes base=3a3e69aa357ac7c0/3dfc07527f685504 ctr=3a3e69aa357ac7c0/3dfc07527f685504 fkey=d11d2f827db636ed/79537e48df8c4a0f fword=5b10a696a6b02547/f172ee6c5de97d96 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 decode1 seq=2 sstep=101 ostep=801 key_same=NO tok_same=NO base=4735180608b74ee1/ac3bf3c336d7841f ctr=1649d9b12f954474/fd47327411f58e8a fkey=edb034d43f83de1f/7193d87037980fc5 fword=3746ccbd958f154b/a4fd42dacae3fca2 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 final seq=3 sstep=100 ostep=795 key_same=NO tok_same=NO base=b85c581476be9d49/0422e91bc8a1ac27 ctr=b85c581476be9d49/0422e91bc8a1ac27 fkey=cf3e0140bff3ce25/4a52d99830713c68 fword=fe98dc8de0d04056/292a0738a8b9a2bc tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos1 decode1 seq=3 sstep=101 ostep=801 key_same=NO tok_same=NO base=72be79e1f0265df6/9f1a244cd9406add ctr=23c2b856d7045763/ce66e5fbfe626048 fkey=9c4f0715e097c133/f4b93bef132c5df7 fword=11abbae53b01b08c/14f2e51296a9f4fd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 final seq=4 sstep=100 ostep=796 key_same=NO tok_same=NO base=a9dec6e50776d1a6/228a45eb2cc23f06 ctr=a9dec6e50776d1a6/228a45eb2cc23f06 fkey=f1b9611f67678e8e/68bb2731a2fcef53 fword=a7e7035662cbf13f/ff5c69967841c12b tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos1 decode1 seq=4 sstep=101 ostep=801 key_same=NO tok_same=yes base=c452d84759e0d3f4/abf89bc860f6eebe ctr=952e19f07ec2d961/fa845a7f47d4e42b fkey=d3f5220e3f6c9ecc/c805b8b6e0f252ad fword=1910b2b54c425c2b/5442693a50ef76a3 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 final seq=5 sstep=100 ostep=797 key_same=NO tok_same=yes base=74a198849805c89d/94763b3fa892af6b ctr=74a198849805c89d/94763b3fa892af6b fkey=5cddcfdadc31eb6c/bc0f6df128df4132 fword=06581a285cb443bc/644d93524870b486 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 decode1 seq=5 sstep=101 ostep=801 key_same=NO tok_same=NO base=5fdaa6e6a74e69e5/ac9bd52d71a69f68 ctr=0ea66751806c6370/fde7149a568495fd fkey=8dc9b472f8f08a36/5ae93992e129c195 fword=dffd322cf6c17b1f/7f573d1a74e5b2d9 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos1 final seq=6 sstep=100 ostep=798 key_same=NO tok_same=NO base=66b0747bb601061e/961e977041a5f7ad ctr=66b0747bb601061e/961e977041a5f7ad fkey=d3cbc6faf6157c9a/3fc55cd90f139560 fword=b495edf858da6a63/d246555453a4d1ef tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos1 decode1 seq=6 sstep=101 ostep=801 key_same=NO tok_same=NO base=bb67f552a73e325d/1f01f5bbfc0349fe ctr=ea1b34e5801c38c8/4e7d340cdb21436b fkey=26f945851966fb61/03513f84aeae2800 fword=4e06326bd1ba5580/be539052553b9846 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 final seq=7 sstep=100 ostep=799 key_same=NO tok_same=NO base=e17e53c672aa2755/a9088c6c34ea315d ctr=e17e53c672aa2755/a9088c6c34ea315d fkey=e80de2c72386b4ec/8b03c3d51401f79c fword=404ea42b43da0056/75b9248706c35995 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 decode1 seq=7 sstep=101 ostep=801 key_same=NO tok_same=NO base=cb94b52b545f22e7/b8ca38d127a90504 ctr=9ae8749c737d2872/e9b6f966008b0f91 fkey=ee08792aa6f1d00f/af38b9763c8ea681 fword=b3d3b4c9b6b5f1f2/641fed0062527220 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos1 final seq=8 sstep=100 ostep=800 key_same=NO tok_same=NO base=a2ae6fcc5001c1e9/b500a0f91f45bc65 ctr=a2ae6fcc5001c1e9/b500a0f91f45bc65 fkey=5f1e89a611cc061f/f540936fa6e452ed fword=29fb2391f78194c4/abfc2bd161e716d4 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos1 decode1 seq=8 sstep=101 ostep=801 key_same=NO tok_same=yes base=7d92b14a5535e702/08b71ce51367bdcd ctr=2cee70fd7217ed97/59cbdd523445b758 fkey=2cc8d2031edbea6f/6f7e307783647112 fword=09c3f15fe39917fb/b3bc80fbc7bfef06 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 final seq=1 sstep=100 ostep=793 key_same=NO tok_same=NO base=6139c6fc785ece5a/a05ac18dace11d36 ctr=6139c6fc785ece5a/a05ac18dace11d36 fkey=73b4bfbe9b866eca/d7540af92eb7d249 fword=719c1162363fb9ec/aa9f6efa7b71e4cd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 decode1 seq=1 sstep=101 ostep=801 key_same=NO tok_same=NO base=629dd49ab350158f/5d1d2e6bc7a6587b ctr=33e1152d94721f1a/0c61efdce08452ee fkey=3f70aa1fb5139e17/cb4c3faaa2b3bf2e fword=3f4c351da9693926/e14a160305f87591 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 final seq=2 sstep=100 ostep=794 key_same=NO tok_same=yes base=3a3e69aa357ac7c0/3dfc07527f685504 ctr=3a3e69aa357ac7c0/3dfc07527f685504 fkey=d11d2f827db636ed/79537e48df8c4a0f fword=5b10a696a6b02547/f172ee6c5de97d96 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 decode1 seq=2 sstep=101 ostep=801 key_same=NO tok_same=NO base=4735180608b74ee1/ac3bf3c336d7841f ctr=1649d9b12f954474/fd47327411f58e8a fkey=edb034d43f83de1f/7193d87037980fc5 fword=3746ccbd958f154b/a4fd42dacae3fca2 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 final seq=3 sstep=100 ostep=795 key_same=NO tok_same=NO base=b85c581476be9d49/0422e91bc8a1ac27 ctr=b85c581476be9d49/0422e91bc8a1ac27 fkey=cf3e0140bff3ce25/4a52d99830713c68 fword=fe98dc8de0d04056/292a0738a8b9a2bc tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos7 decode1 seq=3 sstep=101 ostep=801 key_same=NO tok_same=NO base=72be79e1f0265df6/9f1a244cd9406add ctr=23c2b856d7045763/ce66e5fbfe626048 fkey=9c4f0715e097c133/f4b93bef132c5df7 fword=11abbae53b01b08c/14f2e51296a9f4fd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 final seq=4 sstep=100 ostep=796 key_same=NO tok_same=NO base=a9dec6e50776d1a6/228a45eb2cc23f06 ctr=a9dec6e50776d1a6/228a45eb2cc23f06 fkey=f1b9611f67678e8e/68bb2731a2fcef53 fword=a7e7035662cbf13f/ff5c69967841c12b tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos7 decode1 seq=4 sstep=101 ostep=801 key_same=NO tok_same=yes base=c452d84759e0d3f4/abf89bc860f6eebe ctr=952e19f07ec2d961/fa845a7f47d4e42b fkey=d3f5220e3f6c9ecc/c805b8b6e0f252ad fword=1910b2b54c425c2b/5442693a50ef76a3 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 final seq=5 sstep=100 ostep=797 key_same=NO tok_same=yes base=74a198849805c89d/94763b3fa892af6b ctr=74a198849805c89d/94763b3fa892af6b fkey=5cddcfdadc31eb6c/bc0f6df128df4132 fword=06581a285cb443bc/644d93524870b486 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 decode1 seq=5 sstep=101 ostep=801 key_same=NO tok_same=NO base=5fdaa6e6a74e69e5/ac9bd52d71a69f68 ctr=0ea66751806c6370/fde7149a568495fd fkey=8dc9b472f8f08a36/5ae93992e129c195 fword=dffd322cf6c17b1f/7f573d1a74e5b2d9 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos7 final seq=6 sstep=100 ostep=798 key_same=NO tok_same=NO base=66b0747bb601061e/961e977041a5f7ad ctr=66b0747bb601061e/961e977041a5f7ad fkey=d3cbc6faf6157c9a/3fc55cd90f139560 fword=b495edf858da6a63/d246555453a4d1ef tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos7 decode1 seq=6 sstep=101 ostep=801 key_same=NO tok_same=NO base=bb67f552a73e325d/1f01f5bbfc0349fe ctr=ea1b34e5801c38c8/4e7d340cdb21436b fkey=26f945851966fb61/03513f84aeae2800 fword=4e06326bd1ba5580/be539052553b9846 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 final seq=7 sstep=100 ostep=799 key_same=NO tok_same=NO base=e17e53c672aa2755/a9088c6c34ea315d ctr=e17e53c672aa2755/a9088c6c34ea315d fkey=e80de2c72386b4ec/8b03c3d51401f79c fword=404ea42b43da0056/75b9248706c35995 tok g=1/1 k2=0/1 p90=0/1 gr=0/1
+CMP mb8_eos7 decode1 seq=7 serial_step=101 missing(serial_only)
+CMP mb8_eos7 final seq=8 sstep=100 ostep=800 key_same=NO tok_same=NO base=a2ae6fcc5001c1e9/b500a0f91f45bc65 ctr=a2ae6fcc5001c1e9/b500a0f91f45bc65 fkey=5f1e89a611cc061f/f540936fa6e452ed fword=29fb2391f78194c4/abfc2bd161e716d4 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos7 decode1 seq=8 sstep=101 ostep=801 key_same=NO tok_same=yes base=7d92b14a5535e702/08b71ce51367bdcd ctr=2cee70fd7217ed97/59cbdd523445b758 fkey=2cc8d2031edbea6f/6f7e307783647112 fword=09c3f15fe39917fb/b3bc80fbc7bfef06 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 final seq=1 sstep=100 ostep=793 key_same=NO tok_same=NO base=6139c6fc785ece5a/a05ac18dace11d36 ctr=6139c6fc785ece5a/a05ac18dace11d36 fkey=73b4bfbe9b866eca/d7540af92eb7d249 fword=719c1162363fb9ec/aa9f6efa7b71e4cd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 decode1 seq=1 sstep=101 ostep=801 key_same=NO tok_same=NO base=629dd49ab350158f/5d1d2e6bc7a6587b ctr=33e1152d94721f1a/0c61efdce08452ee fkey=3f70aa1fb5139e17/cb4c3faaa2b3bf2e fword=3f4c351da9693926/e14a160305f87591 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 final seq=2 sstep=100 ostep=794 key_same=NO tok_same=yes base=3a3e69aa357ac7c0/3dfc07527f685504 ctr=3a3e69aa357ac7c0/3dfc07527f685504 fkey=d11d2f827db636ed/79537e48df8c4a0f fword=5b10a696a6b02547/f172ee6c5de97d96 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 decode1 seq=2 sstep=101 ostep=801 key_same=NO tok_same=NO base=4735180608b74ee1/ac3bf3c336d7841f ctr=1649d9b12f954474/fd47327411f58e8a fkey=edb034d43f83de1f/7193d87037980fc5 fword=3746ccbd958f154b/a4fd42dacae3fca2 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 final seq=3 sstep=100 ostep=795 key_same=NO tok_same=NO base=b85c581476be9d49/0422e91bc8a1ac27 ctr=b85c581476be9d49/0422e91bc8a1ac27 fkey=cf3e0140bff3ce25/4a52d99830713c68 fword=fe98dc8de0d04056/292a0738a8b9a2bc tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos0 decode1 seq=3 sstep=101 ostep=801 key_same=NO tok_same=NO base=72be79e1f0265df6/9f1a244cd9406add ctr=23c2b856d7045763/ce66e5fbfe626048 fkey=9c4f0715e097c133/f4b93bef132c5df7 fword=11abbae53b01b08c/14f2e51296a9f4fd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 final seq=4 sstep=100 ostep=796 key_same=NO tok_same=NO base=a9dec6e50776d1a6/228a45eb2cc23f06 ctr=a9dec6e50776d1a6/228a45eb2cc23f06 fkey=f1b9611f67678e8e/68bb2731a2fcef53 fword=a7e7035662cbf13f/ff5c69967841c12b tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos0 decode1 seq=4 sstep=101 ostep=801 key_same=NO tok_same=yes base=c452d84759e0d3f4/abf89bc860f6eebe ctr=952e19f07ec2d961/fa845a7f47d4e42b fkey=d3f5220e3f6c9ecc/c805b8b6e0f252ad fword=1910b2b54c425c2b/5442693a50ef76a3 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 final seq=5 sstep=100 ostep=797 key_same=NO tok_same=yes base=74a198849805c89d/94763b3fa892af6b ctr=74a198849805c89d/94763b3fa892af6b fkey=5cddcfdadc31eb6c/bc0f6df128df4132 fword=06581a285cb443bc/644d93524870b486 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 decode1 seq=5 sstep=101 ostep=801 key_same=NO tok_same=NO base=5fdaa6e6a74e69e5/ac9bd52d71a69f68 ctr=0ea66751806c6370/fde7149a568495fd fkey=8dc9b472f8f08a36/5ae93992e129c195 fword=dffd322cf6c17b1f/7f573d1a74e5b2d9 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos0 final seq=6 sstep=100 ostep=798 key_same=NO tok_same=NO base=66b0747bb601061e/961e977041a5f7ad ctr=66b0747bb601061e/961e977041a5f7ad fkey=d3cbc6faf6157c9a/3fc55cd90f139560 fword=b495edf858da6a63/d246555453a4d1ef tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos0 decode1 seq=6 sstep=101 ostep=801 key_same=NO tok_same=NO base=bb67f552a73e325d/1f01f5bbfc0349fe ctr=ea1b34e5801c38c8/4e7d340cdb21436b fkey=26f945851966fb61/03513f84aeae2800 fword=4e06326bd1ba5580/be539052553b9846 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 final seq=7 sstep=100 ostep=799 key_same=NO tok_same=NO base=e17e53c672aa2755/a9088c6c34ea315d ctr=e17e53c672aa2755/a9088c6c34ea315d fkey=e80de2c72386b4ec/8b03c3d51401f79c fword=404ea42b43da0056/75b9248706c35995 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 decode1 seq=7 sstep=101 ostep=801 key_same=NO tok_same=NO base=cb94b52b545f22e7/b8ca38d127a90504 ctr=9ae8749c737d2872/e9b6f966008b0f91 fkey=ee08792aa6f1d00f/af38b9763c8ea681 fword=b3d3b4c9b6b5f1f2/641fed0062527220 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos0 final seq=8 sstep=100 ostep=800 key_same=NO tok_same=NO base=a2ae6fcc5001c1e9/b500a0f91f45bc65 ctr=a2ae6fcc5001c1e9/b500a0f91f45bc65 fkey=5f1e89a611cc061f/f540936fa6e452ed fword=29fb2391f78194c4/abfc2bd161e716d4 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos0 decode1 seq=8 sstep=101 ostep=801 key_same=NO tok_same=yes base=7d92b14a5535e702/08b71ce51367bdcd ctr=2cee70fd7217ed97/59cbdd523445b758 fkey=2cc8d2031edbea6f/6f7e307783647112 fword=09c3f15fe39917fb/b3bc80fbc7bfef06 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 final seq=1 sstep=100 ostep=793 key_same=NO tok_same=NO base=6139c6fc785ece5a/a05ac18dace11d36 ctr=6139c6fc785ece5a/a05ac18dace11d36 fkey=73b4bfbe9b866eca/d7540af92eb7d249 fword=719c1162363fb9ec/aa9f6efa7b71e4cd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=1 sstep=101 ostep=801 key_same=NO tok_same=NO base=629dd49ab350158f/5d1d2e6bc7a6587b ctr=33e1152d94721f1a/0c61efdce08452ee fkey=3f70aa1fb5139e17/cb4c3faaa2b3bf2e fword=3f4c351da9693926/e14a160305f87591 tok g=1/1 k2=0/1 p90=0/1 gr=0/1
+CMP mb8_eos_decode1 final seq=2 sstep=100 ostep=794 key_same=NO tok_same=yes base=3a3e69aa357ac7c0/3dfc07527f685504 ctr=3a3e69aa357ac7c0/3dfc07527f685504 fkey=d11d2f827db636ed/79537e48df8c4a0f fword=5b10a696a6b02547/f172ee6c5de97d96 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=2 sstep=101 ostep=801 key_same=NO tok_same=NO base=4735180608b74ee1/ac3bf3c336d7841f ctr=1649d9b12f954474/fd47327411f58e8a fkey=edb034d43f83de1f/7193d87037980fc5 fword=3746ccbd958f154b/a4fd42dacae3fca2 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 final seq=3 sstep=100 ostep=795 key_same=NO tok_same=NO base=b85c581476be9d49/0422e91bc8a1ac27 ctr=b85c581476be9d49/0422e91bc8a1ac27 fkey=cf3e0140bff3ce25/4a52d99830713c68 fword=fe98dc8de0d04056/292a0738a8b9a2bc tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=3 sstep=101 ostep=801 key_same=NO tok_same=NO base=72be79e1f0265df6/9f1a244cd9406add ctr=23c2b856d7045763/ce66e5fbfe626048 fkey=9c4f0715e097c133/f4b93bef132c5df7 fword=11abbae53b01b08c/14f2e51296a9f4fd tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 final seq=4 sstep=100 ostep=796 key_same=NO tok_same=NO base=a9dec6e50776d1a6/228a45eb2cc23f06 ctr=a9dec6e50776d1a6/228a45eb2cc23f06 fkey=f1b9611f67678e8e/68bb2731a2fcef53 fword=a7e7035662cbf13f/ff5c69967841c12b tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=4 sstep=101 ostep=801 key_same=NO tok_same=yes base=c452d84759e0d3f4/abf89bc860f6eebe ctr=952e19f07ec2d961/fa845a7f47d4e42b fkey=d3f5220e3f6c9ecc/c805b8b6e0f252ad fword=1910b2b54c425c2b/5442693a50ef76a3 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 final seq=5 sstep=100 ostep=797 key_same=NO tok_same=yes base=74a198849805c89d/94763b3fa892af6b ctr=74a198849805c89d/94763b3fa892af6b fkey=5cddcfdadc31eb6c/bc0f6df128df4132 fword=06581a285cb443bc/644d93524870b486 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=5 sstep=101 ostep=801 key_same=NO tok_same=NO base=5fdaa6e6a74e69e5/ac9bd52d71a69f68 ctr=0ea66751806c6370/fde7149a568495fd fkey=8dc9b472f8f08a36/5ae93992e129c195 fword=dffd322cf6c17b1f/7f573d1a74e5b2d9 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos_decode1 final seq=6 sstep=100 ostep=798 key_same=NO tok_same=NO base=66b0747bb601061e/961e977041a5f7ad ctr=66b0747bb601061e/961e977041a5f7ad fkey=d3cbc6faf6157c9a/3fc55cd90f139560 fword=b495edf858da6a63/d246555453a4d1ef tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=6 sstep=101 ostep=801 key_same=NO tok_same=NO base=bb67f552a73e325d/1f01f5bbfc0349fe ctr=ea1b34e5801c38c8/4e7d340cdb21436b fkey=26f945851966fb61/03513f84aeae2800 fword=4e06326bd1ba5580/be539052553b9846 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 final seq=7 sstep=100 ostep=799 key_same=NO tok_same=NO base=e17e53c672aa2755/a9088c6c34ea315d ctr=e17e53c672aa2755/a9088c6c34ea315d fkey=e80de2c72386b4ec/8b03c3d51401f79c fword=404ea42b43da0056/75b9248706c35995 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=7 sstep=101 ostep=801 key_same=NO tok_same=NO base=cb94b52b545f22e7/b8ca38d127a90504 ctr=9ae8749c737d2872/e9b6f966008b0f91 fkey=ee08792aa6f1d00f/af38b9763c8ea681 fword=b3d3b4c9b6b5f1f2/641fed0062527220 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_eos_decode1 final seq=8 sstep=100 ostep=800 key_same=NO tok_same=NO base=a2ae6fcc5001c1e9/b500a0f91f45bc65 ctr=a2ae6fcc5001c1e9/b500a0f91f45bc65 fkey=5f1e89a611cc061f/f540936fa6e452ed fword=29fb2391f78194c4/abfc2bd161e716d4 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_eos_decode1 decode1 seq=8 sstep=101 ostep=801 key_same=NO tok_same=yes base=7d92b14a5535e702/08b71ce51367bdcd ctr=2cee70fd7217ed97/59cbdd523445b758 fkey=2cc8d2031edbea6f/6f7e307783647112 fword=09c3f15fe39917fb/b3bc80fbc7bfef06 tok g=0/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel150 final seq=1 sstep=100 ostep=844 key_same=NO tok_same=NO base=6139c6fc785ece5a/de101f6f198b1903 ctr=6139c6fc785ece5a/de101f6f198b1903 fkey=73b4bfbe9b866eca/a78273a6f4e8e061 fword=719c1162363fb9ec/9d77fdb3e3190678 tok g=1/1 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel150 decode1 seq=1 sstep=101 ostep=852 key_same=NO tok_same=NO base=629dd49ab350158f/4b8687cd25aeb95e ctr=33e1152d94721f1a/1afa467a028cb3cb fkey=3f70aa1fb5139e17/a3c1b3328eacd35e fword=3f4c351da9693926/2da4bae4248a4d80 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel150 final seq=2 serial_step=100 missing(serial_only)
+CMP mb8_cancel150 decode1 seq=2 serial_step=101 missing(serial_only)
+CMP mb8_cancel150 final seq=3 sstep=100 ostep=845 key_same=NO tok_same=yes base=b85c581476be9d49/c5c1e46565b8ecb8 ctr=b85c581476be9d49/c5c1e46565b8ecb8 fkey=cf3e0140bff3ce25/e763f853b90d0ee7 fword=fe98dc8de0d04056/9878b5564abc5dbf tok g=1/1 k2=1/1 p90=1/1 gr=0/0
+CMP mb8_cancel150 decode1 seq=3 sstep=101 ostep=852 key_same=NO tok_same=NO base=72be79e1f0265df6/530df42d2f4b18cb ctr=23c2b856d7045763/0271359a0869125e fkey=9c4f0715e097c133/fdc2205021d477a3 fword=11abbae53b01b08c/0965b9b7e591d813 tok g=1/0 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel150 final seq=4 sstep=100 ostep=846 key_same=NO tok_same=NO base=a9dec6e50776d1a6/152a1c302a0b160b ctr=a9dec6e50776d1a6/152a1c302a0b160b fkey=f1b9611f67678e8e/cbdd8bd1ae3507f8 fword=a7e7035662cbf13f/091bc80b63de31bb tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_cancel150 decode1 seq=4 sstep=101 ostep=852 key_same=NO tok_same=NO base=c452d84759e0d3f4/0bd1c723ab5dbbc6 ctr=952e19f07ec2d961/5aad06948c7fb153 fkey=d3f5220e3f6c9ecc/bc201bec8278e926 fword=1910b2b54c425c2b/af40da491a2623be tok g=0/1 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel150 final seq=5 sstep=100 ostep=847 key_same=NO tok_same=NO base=74a198849805c89d/7ad188cbf65cdc9b ctr=74a198849805c89d/7ad188cbf65cdc9b fkey=5cddcfdadc31eb6c/f6a27a9a8f0b4af7 fword=06581a285cb443bc/f8ae62f72d836125 tok g=0/1 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel150 decode1 seq=5 sstep=101 ostep=852 key_same=NO tok_same=yes base=5fdaa6e6a74e69e5/59bd17a4bdb27de0 ctr=0ea66751806c6370/08c1d6139a907775 fkey=8dc9b472f8f08a36/f9beeb720c1dee71 fword=dffd322cf6c17b1f/a19c81826bb7fb39 tok g=0/0 k2=1/1 p90=1/1 gr=0/0
+CMP mb8_cancel150 final seq=6 sstep=100 ostep=848 key_same=NO tok_same=yes base=66b0747bb601061e/d20df5dcc0ebed68 ctr=66b0747bb601061e/d20df5dcc0ebed68 fkey=d3cbc6faf6157c9a/d8b8d149bead80ea fword=b495edf858da6a63/f12234c2c5363f15 tok g=0/0 k2=1/1 p90=1/1 gr=0/0
+CMP mb8_cancel150 decode1 seq=6 sstep=101 ostep=852 key_same=NO tok_same=NO base=bb67f552a73e325d/a247526ddb64406d ctr=ea1b34e5801c38c8/f33b93dafc464af8 fkey=26f945851966fb61/94b7fe3ee71d55cb fword=4e06326bd1ba5580/b51b5e765a253935 tok g=1/1 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel150 final seq=7 sstep=100 ostep=849 key_same=NO tok_same=NO base=e17e53c672aa2755/871326e8558a94f7 ctr=e17e53c672aa2755/871326e8558a94f7 fkey=e80de2c72386b4ec/97edea6f3b9b3bf6 fword=404ea42b43da0056/eca56c7ef6f58952 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel150 decode1 seq=7 sstep=101 ostep=852 key_same=NO tok_same=NO base=cb94b52b545f22e7/e93acfb33b777acb ctr=9ae8749c737d2872/b8460e041c55705e fkey=ee08792aa6f1d00f/d4389419b3e139ca fword=b3d3b4c9b6b5f1f2/fadb63197aa0a141 tok g=0/1 k2=1/1 p90=1/1 gr=0/0
+CMP mb8_cancel150 final seq=8 sstep=100 ostep=850 key_same=NO tok_same=yes base=a2ae6fcc5001c1e9/66ebc9b43ec076d5 ctr=a2ae6fcc5001c1e9/66ebc9b43ec076d5 fkey=5f1e89a611cc061f/140c852e2aa7f21c fword=29fb2391f78194c4/1e00e2363b20cce5 tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel150 decode1 seq=8 sstep=101 ostep=852 key_same=NO tok_same=NO base=7d92b14a5535e702/84da5a433e30671e ctr=2cee70fd7217ed97/d5a69bf419126d8b fkey=2cc8d2031edbea6f/4781dd9d0a09e367 fword=09c3f15fe39917fb/bf33fb1a76049b83 tok g=0/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel150 final seq=9 no_serial(created_seq) step=851
+CMP mb8_cancel150 decode1 seq=9 no_serial(created_seq) step=852
+CMP mb8_cancel_held793 final seq=1 sstep=100 ostep=793 key_same=NO tok_same=NO base=6139c6fc785ece5a/a05ac18dace11d36 ctr=6139c6fc785ece5a/a05ac18dace11d36 fkey=73b4bfbe9b866eca/d7540af92eb7d249 fword=719c1162363fb9ec/aa9f6efa7b71e4cd tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=1 serial_step=101 missing(serial_only)
+CMP mb8_cancel_held793 final seq=2 sstep=100 ostep=794 key_same=NO tok_same=NO base=3a3e69aa357ac7c0/3dfc07527f685504 ctr=3a3e69aa357ac7c0/3dfc07527f685504 fkey=d11d2f827db636ed/79537e48df8c4a0f fword=5b10a696a6b02547/f172ee6c5de97d96 tok g=0/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=2 sstep=101 ostep=801 key_same=NO tok_same=NO base=4735180608b74ee1/ac3bf3c336d7841f ctr=1649d9b12f954474/fd47327411f58e8a fkey=edb034d43f83de1f/7193d87037980fc5 fword=3746ccbd958f154b/a4fd42dacae3fca2 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel_held793 final seq=3 sstep=100 ostep=795 key_same=NO tok_same=NO base=b85c581476be9d49/0422e91bc8a1ac27 ctr=b85c581476be9d49/0422e91bc8a1ac27 fkey=cf3e0140bff3ce25/4a52d99830713c68 fword=fe98dc8de0d04056/292a0738a8b9a2bc tok g=1/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=3 sstep=101 ostep=801 key_same=NO tok_same=yes base=72be79e1f0265df6/9f1a244cd9406add ctr=23c2b856d7045763/ce66e5fbfe626048 fkey=9c4f0715e097c133/f4b93bef132c5df7 fword=11abbae53b01b08c/14f2e51296a9f4fd tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel_held793 final seq=4 sstep=100 ostep=796 key_same=NO tok_same=NO base=a9dec6e50776d1a6/228a45eb2cc23f06 ctr=a9dec6e50776d1a6/228a45eb2cc23f06 fkey=f1b9611f67678e8e/68bb2731a2fcef53 fword=a7e7035662cbf13f/ff5c69967841c12b tok g=1/0 k2=1/1 p90=1/1 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=4 sstep=101 ostep=801 key_same=NO tok_same=NO base=c452d84759e0d3f4/abf89bc860f6eebe ctr=952e19f07ec2d961/fa845a7f47d4e42b fkey=d3f5220e3f6c9ecc/c805b8b6e0f252ad fword=1910b2b54c425c2b/5442693a50ef76a3 tok g=0/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel_held793 final seq=5 sstep=100 ostep=797 key_same=NO tok_same=NO base=74a198849805c89d/94763b3fa892af6b ctr=74a198849805c89d/94763b3fa892af6b fkey=5cddcfdadc31eb6c/bc0f6df128df4132 fword=06581a285cb443bc/644d93524870b486 tok g=0/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=5 sstep=101 ostep=801 key_same=NO tok_same=NO base=5fdaa6e6a74e69e5/ac9bd52d71a69f68 ctr=0ea66751806c6370/fde7149a568495fd fkey=8dc9b472f8f08a36/5ae93992e129c195 fword=dffd322cf6c17b1f/7f573d1a74e5b2d9 tok g=0/1 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_cancel_held793 final seq=6 sstep=100 ostep=798 key_same=NO tok_same=NO base=66b0747bb601061e/961e977041a5f7ad ctr=66b0747bb601061e/961e977041a5f7ad fkey=d3cbc6faf6157c9a/3fc55cd90f139560 fword=b495edf858da6a63/d246555453a4d1ef tok g=0/1 k2=1/1 p90=1/1 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=6 sstep=101 ostep=801 key_same=NO tok_same=NO base=bb67f552a73e325d/1f01f5bbfc0349fe ctr=ea1b34e5801c38c8/4e7d340cdb21436b fkey=26f945851966fb61/03513f84aeae2800 fword=4e06326bd1ba5580/be539052553b9846 tok g=1/0 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel_held793 final seq=7 sstep=100 ostep=799 key_same=NO tok_same=yes base=e17e53c672aa2755/a9088c6c34ea315d ctr=e17e53c672aa2755/a9088c6c34ea315d fkey=e80de2c72386b4ec/8b03c3d51401f79c fword=404ea42b43da0056/75b9248706c35995 tok g=1/1 k2=0/0 p90=0/0 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=7 sstep=101 ostep=801 key_same=NO tok_same=NO base=cb94b52b545f22e7/b8ca38d127a90504 ctr=9ae8749c737d2872/e9b6f966008b0f91 fkey=ee08792aa6f1d00f/af38b9763c8ea681 fword=b3d3b4c9b6b5f1f2/641fed0062527220 tok g=0/0 k2=1/0 p90=1/0 gr=0/0
+CMP mb8_cancel_held793 final seq=8 sstep=100 ostep=800 key_same=NO tok_same=NO base=a2ae6fcc5001c1e9/b500a0f91f45bc65 ctr=a2ae6fcc5001c1e9/b500a0f91f45bc65 fkey=5f1e89a611cc061f/f540936fa6e452ed fword=29fb2391f78194c4/abfc2bd161e716d4 tok g=1/1 k2=0/1 p90=0/1 gr=0/0
+CMP mb8_cancel_held793 decode1 seq=8 sstep=101 ostep=801 key_same=NO tok_same=NO base=7d92b14a5535e702/08b71ce51367bdcd ctr=2cee70fd7217ed97/59cbdd523445b758 fkey=2cc8d2031edbea6f/6f7e307783647112 fword=09c3f15fe39917fb/b3bc80fbc7bfef06 tok g=0/0 k2=0/1 p90=0/1 gr=0/0
+PROOF seq1 serial==h_orig: final step100 emit0; decode steps101..8291 emit1..8191; all key arguments identical; seq2..8 refused before first grant (no V call)
+GREEDY: tie row->0 all modes; forced EOS row->1; forced0 row->0; no RNG consumed
+HOLD7: after call799 held seq1..7; seq8 final800; release at801-loop; decode801 rows=8; next normal decode call801 all seq1..8 emit1
+CANCEL150: call150 seq2 chunk51 (off208896); call151 packs seq2 cancel+seq3 chunk1; seq9 admitted152; nonfinal=843; finals844..851 seq1,3..9; decode852 rows=8
+LATE400: calls1..400: seq1 99,seq2 99,seq3 99,seq4 99,seq5 4; admit seq9; call401 seq1 final; refusals 2..8; call402 mixed seq9 512+seq1 d1; call403 mixed seq9 512 emit+seq1 d2; call404 decode rows2
+EOS: seq1 eos call793 -> cancel packed call794 (slots2); seq8 final800; decode801 rows7; eos7 eos call799 -> cancel packed call800 (slots2); eos=0 token0 not final
+CHECKS OK (11 scenarios)

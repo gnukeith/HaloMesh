@@ -1,0 +1,3 @@
+process_elapsed_s=0.04 maxrssKiB=68092
+compile_ns=3158193584
+patch_merge_d265=dry_run_exact

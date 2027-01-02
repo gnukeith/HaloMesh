@@ -1,0 +1,2 @@
+dad832918a92023ce143713435f61b73c71b19cf9445786635349b0c5aa6c6ef  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/f15/manifest.sha256
+9a7034740d62b44aa5402cc05691b73daf8d48e8cea3f1e08c4fd1874d972042  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/f15/candidate.patch

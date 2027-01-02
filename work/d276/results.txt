@@ -1,0 +1,82 @@
+test_split_kv: columns=20971520 gathers=3 passed
+chunks=10 columns_per_success=409600
+RESULT checks=1325542 fails=0 PASS
+success cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+success cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+success cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 reuse fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 reuse fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 reuse fail_at=2 attempts=2 grid_calls=1 blocks=192 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 reuse fail_at=2 attempts=2 grid_calls=1 blocks=192 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 reuse fail_at=3 attempts=3 grid_calls=2 blocks=384 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 reuse fail_at=3 attempts=3 grid_calls=2 blocks=384 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=2 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 rolling fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 rolling fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 rolling fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 rolling fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 rolling fail_at=3 attempts=3 grid_calls=2 blocks=65792 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 rolling fail_at=3 attempts=3 grid_calls=2 blocks=65792 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=2 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 selected fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 selected fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 selected fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 selected fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 selected fail_at=3 attempts=3 grid_calls=2 blocks=65920 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=2 selected fail_at=3 attempts=3 grid_calls=2 blocks=65920 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=2 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+success cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+success cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+success cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 reuse fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 reuse fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 reuse fail_at=2 attempts=2 grid_calls=1 blocks=192 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 reuse fail_at=2 attempts=2 grid_calls=1 blocks=192 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 reuse fail_at=3 attempts=3 grid_calls=2 blocks=384 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 reuse fail_at=3 attempts=3 grid_calls=2 blocks=384 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=1 reuse attempts=3 grid_calls=3 blocks=576 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 rolling fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 rolling fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 rolling fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 rolling fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 rolling fail_at=3 attempts=3 grid_calls=2 blocks=65792 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 rolling fail_at=3 attempts=3 grid_calls=2 blocks=65792 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=1 rolling attempts=3 grid_calls=3 blocks=98624 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 selected fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 selected fail_at=1 attempts=1 grid_calls=0 blocks=0 consumers=0 post=0 checked_window=0 checked_pick=0 sync=0
+retry cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 selected fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 selected fail_at=2 attempts=2 grid_calls=1 blocks=32960 consumers=1 post=0 checked_window=8192 checked_pick=32768 sync=0
+retry cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 selected fail_at=3 attempts=3 grid_calls=2 blocks=65920 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+failure cr=1 selected fail_at=3 attempts=3 grid_calls=2 blocks=65920 consumers=2 post=0 checked_window=16384 checked_pick=65536 sync=0
+retry cr=1 selected attempts=3 grid_calls=3 blocks=98880 consumers=3 checked_window=24576 checked_pick=98304 sync=0
+test_attn_batch_launch: checks=1544 fails=0 PASS

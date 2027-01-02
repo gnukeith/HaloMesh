@@ -1,0 +1,22 @@
+D306 schema=halomesh-d306-lifecycle-v1 source_ok=True cases=19 checks=206 failures=0
+REFERENCE_WINDOW public_release_proof=False internal_sequence_witness=True public_way=False unknown_fields=17
+GATE ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY owner_sole_operator=True agent_approved=False all_work_released_claim_allowed=False
+CASE source_anchors_and_inputs ok=True checks=86
+CASE public_request_bytes_incomplete ok=True checks=4
+CASE sse_complete_stateless ok=True checks=9
+CASE complete_session_parked ok=True checks=5
+CASE disconnect_before_final_byte ok=True checks=7
+CASE disconnect_after_final_byte ok=True checks=6
+CASE disconnect_after_last_visible_before_final ok=True checks=5
+CASE terminal_stream_idle_timeout ok=True checks=5
+CASE terminal_backend_timeout ok=True checks=4
+CASE armor_timeout_cancel_grace ok=True checks=4
+CASE reasoning_only_no_visible ok=True checks=4
+CASE tool_first_visible_callback ok=True checks=8
+CASE client_close_vs_null_service_evidence ok=True checks=7
+CASE missing_worker_ready_true ok=True checks=5
+CASE late_rank_agreement_and_window_boundary ok=True checks=11
+CASE task_true_missing_guard_continuation ok=True checks=9
+CASE reference_preflight_gate ok=True checks=11
+CASE exact_unknown_field_set ok=True checks=9
+CASE required_lifecycle_milestones ok=True checks=7

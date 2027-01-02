@@ -1,0 +1,16 @@
+# D287 inputs checked at outset 2026-12-30T15:11Z (UTC)
+# sha256sum -c --quiet manifest.sha256 returned 0 for:
+#   Q/d275-ready, Q/d275, Q/d251b-ready, Q/d258-ready, Q/b-worker
+# d275-ready/h.sha256 and b-worker/H.sha256 bind H; ffi/scheduler/session/prefix
+# hashes below match. Q = compare-v1; H = ../reference-v8/control-plane.
+d27824534394875bbcb91d2ace94c59a45fc4a210ab89f676a379532d7f2185f  Q/d275-ready/manifest.sha256
+999daadc6a727ad8301041037eea0cb572f6909f8d06f18f265ab0ad137025b3  Q/d275/manifest.sha256
+dbbc55c699e188962a3bae4c651502033376d2bb4bac20d5b794ec544255d823  Q/d251b-ready/manifest.sha256
+619de9be316d64d00d78d4676008917f550b7b722d14add79e984534f9ec6a63  Q/d258-ready/manifest.sha256
+0577b70dc314099b681ebd25f3c95a7e7b21147a6778933d4be8ca005146ba95  Q/b-worker/manifest.sha256
+f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334  H/src/ffi.rs
+6cd7099d7885cbf0008ecb118cc724d6edc07966b398ea183f890783d1d0ce41  H/src/scheduler.rs
+4883b5e06d577f95a23fffa6d5e41c129282362efaf8ce8f03f9e43c1060ffc1  H/src/session.rs
+f8a27cb09313b4d8882889fc6186a5fee2928d52804b4a85e237d2c2f2f4ac75  H/src/prefix.rs
+33aec0fd2ef44872b8f95b5469c8d021ec4a34c457ed6a4abb2013967f32fb41  Q/d275-ready/d275_short_join.rs
+eb3e8b74a93799aad71e1305f0c77eb71088392a066c55f45681ef4b2e464ead  Q/d275/calendar.py

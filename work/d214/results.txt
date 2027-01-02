@@ -1,0 +1,169 @@
+D214 lifecycle model (host CPU, bounded, exact format fixtures)
+fixture checks: packed/unpacked exact bit equality vs independent decode, invalid-scale markers, missing page semantics: PASS
+scenario[0]=lanes cfg=base0 states=3099 max_depth=4 depth_capped=1 state_capped=0 unique_false_masks=2
+  guard=seq_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=seq_epoch_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=kv_gen_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=position_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=content_tag_only scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=lanes shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+scenario[1]=rollback cfg=c19_327416 states=15053 max_depth=5 depth_capped=1 state_capped=0 unique_false_masks=2
+  guard=seq_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=seq_epoch_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=kv_gen_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=position_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=content_tag_only scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=rollback shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+scenario[2]=lifecycle cfg=c19_327416 states=8213 max_depth=5 depth_capped=1 state_capped=0 unique_false_masks=8
+  guard=seq_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=seq_epoch_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=kv_gen_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=position_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=content_tag_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+scenario[3]=dist cfg=c19_327416 states=1705 max_depth=4 depth_capped=1 state_capped=0 unique_false_masks=3
+  guard=seq_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=seq_epoch_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=kv_gen_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=position_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=content_tag_only scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=dist shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+scenario[4]=remap cfg=c19_327416 states=961 max_depth=4 depth_capped=1 state_capped=0 unique_false_masks=2
+  guard=seq_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=seq_epoch_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=kv_gen_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=position_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=content_tag_only scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=remap shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+scenario[5]=lifecycle cfg=a156_405504 states=486 max_depth=4 depth_capped=1 state_capped=0 unique_false_masks=3
+  guard=seq_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=seq_epoch_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=kv_gen_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=position_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=content_tag_only scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=lifecycle shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+scenario[6]=snapshot cfg=c19_327416 states=585 max_depth=3 depth_capped=1 state_capped=0 unique_false_masks=21
+  guard=seq_only scenario=snapshot shortest_stale_depth=1 view=committed cat=wrong_payload
+  guard=seq_epoch_only scenario=snapshot shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=page_epoch_only scenario=snapshot shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=write_seq_only scenario=snapshot shortest_stale_depth=1 view=committed cat=wrong_payload
+  guard=kv_gen_only scenario=snapshot shortest_stale_depth=1 view=committed cat=wrong_payload
+  guard=position_only scenario=snapshot shortest_stale_depth=1 view=committed cat=wrong_payload
+  guard=content_tag_only scenario=snapshot shortest_stale_depth=2 view=torn_pending_meta_old_payload cat=wrong_payload
+  guard=unguarded scenario=snapshot shortest_stale_depth=1 view=committed cat=wrong_payload
+
+=== Witness clauses (unique false-atom masks, shortest per mask) ===
+clause=seq_epoch+page_epoch+content_tag scenario=5 depth=1 trace=[snapshot_restore(cap0,seq2)] cat=wrong_payload view=committed layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=seq_id+seq_epoch+page_epoch+content_tag scenario=5 depth=1 trace=[snapshot_restore(cap0,seq1)] cat=wrong_payload view=committed layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=slot+seq_epoch+page_epoch+content_tag scenario=5 depth=2 trace=[fork_prefix(cap0,seq1) ; snapshot_restore(cap0,seq2)] cat=wrong_payload view=committed layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=seq_id+slot+seq_epoch+page_epoch+content_tag scenario=5 depth=2 trace=[fork_prefix(cap0,seq2) ; snapshot_restore(cap0,seq1)] cat=wrong_payload view=committed layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=publish_current scenario=0 depth=2 trace=[create(1) ; append2(slot0,lane0,c0)] cat=wrong_payload view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x8000 obs=0x0000
+clause=seq_epoch+page_epoch+write_seq+content_tag+publish_current scenario=5 depth=2 trace=[create(2) ; prefill_to_boundary(slot0,+8tok,c0)] cat=wrong_payload view=committed_behind_pending layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=seq_id+seq_epoch+page_epoch+write_seq+content_tag+publish_current scenario=5 depth=2 trace=[create(1) ; prefill_to_boundary(slot0,+8tok,c0)] cat=wrong_payload view=committed_behind_pending layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=seq_epoch+content_tag+invalid_status scenario=5 depth=2 trace=[fork_prefix(cap0,seq1) ; scrub_row(slot0,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_id+seq_epoch+content_tag+invalid_status scenario=5 depth=2 trace=[fork_prefix(cap0,seq2) ; scrub_row(slot0,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_epoch+page_epoch+content_tag+invalid_status scenario=5 depth=2 trace=[snapshot_restore(cap0,seq2) ; scrub_row(slot0,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_id+seq_epoch+page_epoch+content_tag+invalid_status scenario=5 depth=2 trace=[snapshot_restore(cap0,seq1) ; scrub_row(slot0,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=owned_storage scenario=4 depth=3 trace=[create(1) ; append2_alias(slot0,c0) ; remap_scratch(overwrite tmp_bf16/attn_idx_batch)] cat=wrong_payload view=local_pending layer=2 diff_index=1 exp=0xbfb0 obs=0x4010
+clause=slot+seq_epoch+page_epoch+write_seq+content_tag+publish_current scenario=5 depth=3 trace=[fork_prefix(cap0,seq1) ; create(2) ; prefill_to_boundary(slot1,+8tok,c0)] cat=wrong_payload view=committed_behind_pending layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=seq_id+slot+seq_epoch+page_epoch+write_seq+content_tag+publish_current scenario=5 depth=3 trace=[fork_prefix(cap0,seq2) ; create(1) ; prefill_to_boundary(slot1,+8tok,c0)] cat=wrong_payload view=committed_behind_pending layer=2 diff_index=1 exp=0xbfb0 obs=0xbf40
+clause=publish_current+valid_commit scenario=3 depth=3 trace=[create(1) ; append2(slot0,c0) ; dist_step(slot0,c0,pattern3)] cat=wrong_payload view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x8000 obs=0x0000
+clause=write_seq+content_tag+publish_current+valid_commit scenario=3 depth=3 trace=[create(1) ; dist_step(slot0,c0,pattern2) ; append2(slot0,c1)] cat=wrong_payload view=committed_behind_pending layer=2 diff_index=1 exp=0xbf40 obs=0xbfb0
+clause=content_tag+invalid_status scenario=2 depth=3 trace=[create(1) ; append2(slot0,c0) ; scrub_row(slot0,gi0)] cat=missed_error view=local_pending layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=slot+seq_epoch+content_tag+invalid_status scenario=5 depth=3 trace=[create(2) ; fork_prefix(cap0,seq1) ; scrub_row(slot1,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_id+slot+seq_epoch+content_tag+invalid_status scenario=5 depth=3 trace=[create(1) ; fork_prefix(cap0,seq2) ; scrub_row(slot1,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=slot+seq_epoch+page_epoch+content_tag+invalid_status scenario=5 depth=3 trace=[fork_prefix(cap0,seq1) ; snapshot_restore(cap0,seq2) ; scrub_row(slot1,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_id+slot+seq_epoch+page_epoch+content_tag+invalid_status scenario=5 depth=3 trace=[fork_prefix(cap0,seq2) ; snapshot_restore(cap0,seq1) ; scrub_row(slot1,gi0)] cat=missed_error view=committed layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=content_tag+publish_current+invalid_status scenario=2 depth=3 trace=[create(1) ; append2(slot0,c0) ; scrub_row(slot0,gi0)] cat=missed_error view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x7fc0 obs=0x0000
+clause=seq_epoch+page_epoch+write_seq+content_tag+publish_current+invalid_status scenario=5 depth=3 trace=[create(2) ; prefill_to_boundary(slot0,+8tok,c0) ; scrub_row(slot0,gi0)] cat=missed_error view=committed_behind_pending layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_id+seq_epoch+page_epoch+write_seq+content_tag+publish_current+invalid_status scenario=5 depth=3 trace=[create(1) ; prefill_to_boundary(slot0,+8tok,c0) ; scrub_row(slot0,gi0)] cat=missed_error view=committed_behind_pending layer=2 diff_index=0 exp=0x7fc0 obs=0x8000
+clause=seq_id+slot+seq_epoch+publish_current scenario=2 depth=4 trace=[create(1) ; prefill_to_boundary(slot0,+8tok,c0) ; capture_prefix(slot0) ; fork_prefix(cap0,seq2)] cat=wrong_payload view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x8000 obs=0x0000
+clause=seq_epoch+publish_current scenario=2 depth=5 trace=[create(1) ; prefill_to_boundary(slot0,+8tok,c0) ; capture_prefix(slot0) ; cancel_reset(slot0) ; fork_prefix(cap0,seq1)] cat=wrong_payload view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x8000 obs=0x0000
+clause=seq_id+seq_epoch+publish_current scenario=2 depth=5 trace=[create(1) ; prefill_to_boundary(slot0,+8tok,c0) ; capture_prefix(slot0) ; cancel_reset(slot0) ; fork_prefix(cap0,seq2)] cat=wrong_payload view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x8000 obs=0x0000
+clause=seq_id+slot+seq_epoch+content_tag+publish_current+invalid_status scenario=2 depth=5 trace=[create(1) ; prefill_to_boundary(slot0,+8tok,c0) ; capture_prefix(slot0) ; scrub_row(slot0,gi0) ; fork_prefix(cap0,seq2)] cat=missed_error view=torn_pending_meta_old_payload layer=2 diff_index=0 exp=0x7fc0 obs=0x0000
+
+=== Single-dimension guard challenge (all scenarios) ===
+guard=seq_only: depth=1 scenario=5 trace=[snapshot_restore(cap0,seq2)] category=wrong_payload view=committed layer=2 qpos_rel=1 gi=0 slot=0 lane=0 false_atoms=seq_epoch+page_epoch+content_tag diff_index=1 exp=0xbfb0 obs=0xbf40 exp_status=0 obs_payload_id=6
+guard=seq_epoch_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+guard=page_epoch_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+guard=write_seq_only: depth=1 scenario=5 trace=[snapshot_restore(cap0,seq2)] category=wrong_payload view=committed layer=2 qpos_rel=1 gi=0 slot=0 lane=0 false_atoms=seq_epoch+page_epoch+content_tag diff_index=1 exp=0xbfb0 obs=0xbf40 exp_status=0 obs_payload_id=6
+guard=kv_gen_only: depth=1 scenario=5 trace=[snapshot_restore(cap0,seq2)] category=wrong_payload view=committed layer=2 qpos_rel=1 gi=0 slot=0 lane=0 false_atoms=seq_epoch+page_epoch+content_tag diff_index=1 exp=0xbfb0 obs=0xbf40 exp_status=0 obs_payload_id=6
+guard=position_only: depth=1 scenario=5 trace=[snapshot_restore(cap0,seq2)] category=wrong_payload view=committed layer=2 qpos_rel=1 gi=0 slot=0 lane=0 false_atoms=seq_epoch+page_epoch+content_tag diff_index=1 exp=0xbfb0 obs=0xbf40 exp_status=0 obs_payload_id=6
+guard=content_tag_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+guard=exact_bytes_only accepted_stale=0 (semantic oracle; cost=rematerialize compare)
+guard=unguarded: depth=1 scenario=5 trace=[snapshot_restore(cap0,seq2)] category=wrong_payload view=committed layer=2 qpos_rel=1 gi=0 slot=0 lane=0 false_atoms=seq_epoch+page_epoch+content_tag diff_index=1 exp=0xbfb0 obs=0xbf40 exp_status=0 obs_payload_id=6
+
+=== Single-dimension challenge excluding seeded snapshot scenario ===
+nosnap guard=seq_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=seq_epoch_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=page_epoch_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=write_seq_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=kv_gen_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=position_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=content_tag_only: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+nosnap guard=unguarded: depth=2 scenario=0 trace=[create(1) ; append2(slot0,lane0,c0)] category=wrong_payload view=torn_pending_meta_old_payload layer=2 qpos_rel=1 gi=0 slot=0 lane=1 false_atoms=publish_current diff_index=0 exp=0x8000 obs=0x0000 exp_status=0 obs_payload_id=0
+
+=== Minimal cheap guard sets (hitting all 28 clauses) ===
+min_guard_size=3 count=3
+  minimal[0] = content_tag+owned_storage+publish_current
+  minimal[1] = seq_epoch+owned_storage+publish_current+invalid_status
+  minimal[2] = page_epoch+owned_storage+publish_current+invalid_status
+
+=== Chosen minimal guard set: content_tag+owned_storage+publish_current ===
+needed_atom=content_tag removal_mutation_shortest_stale_depth=1 trace=[snapshot_restore(cap0,seq2)] view=committed cat=wrong_payload false_atoms=seq_epoch+page_epoch+content_tag
+needed_atom=owned_storage removal_mutation_shortest_stale_depth=3 trace=[create(1) ; append2_alias(slot0,c0) ; remap_scratch(overwrite tmp_bf16/attn_idx_batch)] view=local_pending cat=wrong_payload false_atoms=owned_storage
+needed_atom=publish_current removal_mutation_shortest_stale_depth=2 trace=[create(1) ; append2(slot0,lane0,c0)] view=torn_pending_meta_old_payload cat=wrong_payload false_atoms=publish_current
+stored_metadata_only min_guard_size=4 count=2
+  stored_metadata_minimal[0] = seq_epoch+owned_storage+publish_current+invalid_status
+  stored_metadata_minimal[1] = page_epoch+owned_storage+publish_current+invalid_status
+stored_metadata_needed_atom=seq_epoch removal_mutation_shortest_stale_depth=1 trace=[snapshot_restore(cap0,seq2)] view=committed cat=wrong_payload false_atoms=seq_epoch+page_epoch+content_tag
+stored_metadata_needed_atom=owned_storage removal_mutation_shortest_stale_depth=3 trace=[create(1) ; append2_alias(slot0,c0) ; remap_scratch(overwrite tmp_bf16/attn_idx_batch)] view=local_pending cat=wrong_payload false_atoms=owned_storage
+stored_metadata_needed_atom=publish_current removal_mutation_shortest_stale_depth=2 trace=[create(1) ; append2(slot0,lane0,c0)] view=torn_pending_meta_old_payload cat=wrong_payload false_atoms=publish_current
+stored_metadata_needed_atom=invalid_status removal_mutation_shortest_stale_depth=3 trace=[create(1) ; append2(slot0,c0) ; scrub_row(slot0,gi0)] view=local_pending cat=missed_error false_atoms=content_tag+invalid_status
+check guard seq+epoch = seq_id+slot+seq_epoch -> FAIL(accepts stale)
+check guard seq+epoch+position = seq_id+slot+seq_epoch+group+logical_page+complete/range -> FAIL(accepts stale)
+check guard position+write_seq = group+logical_page+complete/range+write_seq -> FAIL(accepts stale)
+check guard page_epoch+content = page_epoch+content_tag -> FAIL(accepts stale)
+check guard write_seq+publish = write_seq+publish_current -> FAIL(accepts stale)
+
+=== Lifecycle scenario tests (C) ===
+lifecycle tests checked
+
+=== Append vs rematerialize on real positions and statuses ===
+status=cold_complete_409600 positions=409600 groups=204800 odd_carry=0 invalid=0 missing=0 rolled_back=0 cancelled=0 dist_failed=0 prefix_forked=0 V_expansions=277103616..283133952 C19_expansions=72609792..95502336 APPEND_expansions=204800 APPEND_bytes=(58982400 read,209715200 write) remat_row_bytes=1312
+status=odd_carry positions=641 groups=320 carry=1 V_expansions=1969152 C19_expansions=1148332 APPEND_expansions=320 unappended_carry_rows=1 carry_expansion_bytes=0 note=neither route expands the incomplete odd pair
+status=invalid_scale_code_0_127_128_255 rows=1 packed_read=288 expanded_write=1024 marker=0x7fc0..kInvalidScale selected=error unselected=no_consumer bank_store=1024+marker bank_guard_needed=content_tag|invalid_status remat_expansions=1 append_expansions=1
+status=missing_page rows=1 packed_read=0 zero_row_write=1024 idx=-1 no_error=1 bank_lookup_must_miss=1 stale_bank_row_bytes=1024 remat_expansions=0 append_expansions=0
+status=rollback_spec2_keep1 groups_spec=1 groups_live=1 spec_read=288 spec_write=1024 invalidated=1 recompute_read=288 recompute_write=1024 wasted_work=1312 append_expansions=2 must_not_serve_stale_spec_row=1
+status=cancelled_or_dist_failed_step groups_attempted=1 committed=0 packed_read=288 expanded_write=1024 uncommitted_bank=1 retry_groups=1 wasted_work=1312
+status=prefix_fork_bounded_prefix_groups=4 forks=2 shared_rows=4 append_expansions=4 append_bytes=(1152 read,4096 write) fork_reexpansions=0 shared_row_read=1024 naive_per_seq_per_layer_remat_bytes=62976
+status=scrub_live_row rows=1 packed_read=0 expanded_write=0 expected=invalid_scale_error stale_bank_bytes=1024 bank_guard_needed=content_tag|invalid_status
+status=snapshot_dma_live_page rows=1 packed_read_via_dma=288 expanded_write=0 stale_bank_row_bytes=1024 write_seq_preserved=1 bank_guard_needed=seq_epoch|page_epoch|content_tag
+publish_fence: bank_append=1_publish_batch_per_run; cold_4096dual publish_batches=200 existing_dual_cache_boundaries=1200; cold_8192_dual publish_batches=100 boundaries=600; cold_4096_serial publish_batches=100 boundaries=0; fold_bank_publish_into_current_pack_kernel+cache_boundary=0_extra_fences; separate_stream_needs_extra_record+wait_per_lane_boundary; release_before_publish_required=1; acquire/guard_before_use=1; timing_unknown=1
+
+=== Real-position producer comparison (layers 2..7) ===
+a156 cross-check 4096/8192/4096serial V and C18 layers 2..7: OK
+arm=4096 pingpong runs=200 steps=100 V_latent_rows=277103616 V_dense=12862464 V_pick=264241152 V_packed_read=79805841408 V_expanded_write=283754102784 V_remaps=0 C19_latent_rows=95502336 C19_dense=51462144 C19_pick=44040192 C19_remaps=6720 APPEND_rows=204800 APPEND_packed_read=58982400 APPEND_expanded_write=209715200 APPEND_meta=6553600 attention_key_reads_6layers=1286879576064 publish_batches=200 existing_dual_boundaries=1200
+arm=8192 pingpong runs=100 steps=50 V_latent_rows=283133952 V_dense=6309888 V_pick=276824064 V_packed_read=81542578176 V_expanded_write=289929166848 V_remaps=0 C19_latent_rows=72609792 C19_dense=26472448 C19_pick=46137344 C19_remaps=7040 APPEND_rows=204800 APPEND_packed_read=58982400 APPEND_expanded_write=209715200 APPEND_meta=6553600 attention_key_reads_6layers=1286879576064 publish_batches=100 existing_dual_boundaries=600
+arm=4096 serial runs=100 steps=100 V_latent_rows=283133952 V_dense=6309888 V_pick=276824064 V_packed_read=81542578176 V_expanded_write=289929166848 V_remaps=0 C19_latent_rows=72609792 C19_dense=26472448 C19_pick=46137344 C19_remaps=7040 APPEND_rows=204800 APPEND_packed_read=58982400 APPEND_expanded_write=209715200 APPEND_meta=6553600 attention_key_reads_6layers=1286879576064 publish_batches=100 existing_dual_boundaries=0
+C19 layer2 non-dense batch intervals are not split because layer 2 is distributed index source (is_prefill, rows>=4, n_groups>=32768): V/C19 latent rows include those batch pick slots; layers 3..7 use SplitKvRun.
+fixture=c19_fixture_640 p0=327416 cnt=640 win_span=767 n_run=164028 split_layout(usable=1 dense=163233 overflow=795 split=164000 slots=164795) batch_rows=329590 chunks=10 dist_eligible_layer2=1 split_layer2=0 split_layers3_7=1 batch_layers=1 shared_layers=0 groups=320 carry=0 V_latent_rows=1966080 C19_latent_rows=1147820 C19_remaps=50 APPEND_rows=320 APPEND_packed_read=92160 APPEND_expanded_write=327680 attention_latent_reads_per_layer=335544320
+fixture=a156_anchor_4096 p0=405504 cnt=4096 win_span=4223 n_run=204800 split_layout(usable=1 dense=159777 overflow=45023 split=164000 slots=209023) batch_rows=2109376 chunks=64 dist_eligible_layer2=1 split_layer2=0 split_layers3_7=1 batch_layers=1 shared_layers=0 groups=2048 carry=0 V_latent_rows=12582912 C19_latent_rows=3121152 C19_remaps=320 APPEND_rows=2048 APPEND_packed_read=589824 APPEND_expanded_write=2097152 attention_latent_reads_per_layer=2147483648
+fixture=l20_anchor_1024 p0=409600 cnt=1024 win_span=1151 n_run=205312 split_layout(usable=1 dense=162849 overflow=42463 split=164000 slots=206463) batch_rows=527344 chunks=16 dist_eligible_layer2=1 split_layer2=0 split_layers3_7=1 batch_layers=1 shared_layers=0 groups=512 carry=0 V_latent_rows=3145728 C19_latent_rows=1550848 C19_remaps=80 APPEND_rows=512 APPEND_packed_read=147456 APPEND_expanded_write=524288 attention_latent_reads_per_layer=536870912
+fixture=odd_carry_641 p0=327416 cnt=641 win_span=768 n_run=164028 split_layout(usable=1 dense=163232 overflow=796 split=164000 slots=164796) batch_rows=330230 chunks=11 dist_eligible_layer2=1 split_layer2=0 split_layers3_7=1 batch_layers=1 shared_layers=0 groups=320 carry=1 V_latent_rows=1969152 C19_latent_rows=1148332 C19_remaps=55 APPEND_rows=320 APPEND_packed_read=92160 APPEND_expanded_write=327680 attention_latent_reads_per_layer=336068608
+memory: groups_full=204800 logical_bank_with_map=210534400 logical_bank_expanded_only=209715200 (a156_single_source=1) metadata_32B=6553600 page_shadow_live_3200=209715200 page_shadow_full_37701_pool=2470772736 V_attn_kv_budget=335872000 V_solo_lane=167936000 C19_tmp_bf16=67108864 three_sources_with_map=631603200 eight_sequences_three_sources=5052825600 publish_batch_4096dual=200 publish_batch_8192=100 publish_batch_serial=100
+statuses: complete_groups_409600=204800 odd_carry_unappended=1 invalid_scale=error_on_select(128+0/+1) missing_page=zero_row_idx-1 rolled_back=invalidated cancelled=uncommitted dist_failed=uncommitted prefix_shared=reused scrub=invalid_scale publish_required=cross_lane
+
+RESULT checks=2523 fails=0 PASS

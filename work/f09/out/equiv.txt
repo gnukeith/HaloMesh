@@ -1,0 +1,11 @@
+built out/f09_test
+case 0: state=40 block=88  empirical boundary=12  expected>=12  legal=yes  boundary necessary=yes
+  reuse path: live rows=52 cached rows=76  full-output h bitwise equal=yes  qkvg bitwise equal=yes
+  naive cache (no 12-row margin): output equal=no (must be NO)
+case 1: state=24 block=104  empirical boundary=12  expected>=12  legal=yes  boundary necessary=yes
+  reuse path: live rows=36 cached rows=92  full-output h bitwise equal=yes  qkvg bitwise equal=yes
+  naive cache (no 12-row margin): output equal=no (must be NO)
+case 2: state=64 block=64  empirical boundary=12  expected>=12  legal=yes  boundary necessary=yes
+  reuse path: live rows=76 cached rows=52  full-output h bitwise equal=yes  qkvg bitwise equal=yes
+  naive cache (no 12-row margin): output equal=no (must be NO)
+equiv: PASSED (0 failures)

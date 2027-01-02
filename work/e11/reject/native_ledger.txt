@@ -1,0 +1,1 @@
+REJECT: E8M0 scale byte 255 in layers.0.experts.7.w1.weight_scale (offset 2) reaches the GEMM: no supplied source settles 255

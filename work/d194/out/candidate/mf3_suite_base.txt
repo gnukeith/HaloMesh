@@ -1,0 +1,44 @@
+== build generator against /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/f15/candidate/runtime/src
+== generate real v1 frames
+== derive negative histories
+negatives=27
+== verify
+healthy_inline                   producer  verdict=clean   exit=0  err=0 loss=0 gap=0  d90_exit=0  ok
+healthy_split                    producer  verdict=clean   exit=0  err=0 loss=0 gap=0  d90_exit=0  ok
+delivery_refused                 producer  verdict=clean   exit=0  err=0 loss=0 gap=0  d90_exit=0  ok
+cancelled_failed                 producer  verdict=clean   exit=0  err=0 loss=0 gap=0  d90_exit=0  ok
+combined                         producer  verdict=clean   exit=0  err=0 loss=0 gap=0  d90_exit=0  ok
+generation_overflow              producer  verdict=loss    exit=1  err=0 loss=1 gap=1  d90_exit=0  ok
+invalid_census                   producer  verdict=loss    exit=1  err=0 loss=2 gap=1  d90_exit=0  ok
+producer_loss                    producer  verdict=errors  exit=1  err=9 loss=3 gap=1  d90_exit=0  ok
+delivery_overreport              producer  verdict=errors  exit=1  err=1 loss=0 gap=0  d90_exit=0  ok
+producer_loss_stream             producer  verdict=errors  exit=1  err=9 loss=2 gap=1  d90_exit=0  ok
+missing_terminal                 negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+missing_summary_and_terminal     negative  verdict=errors  exit=1  err=3 loss=0 gap=2  d90_exit=0  ok
+missing_summary_disclosed        negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=0  ok
+detail_dropped_disclosed         negative  verdict=errors  exit=1  err=1 loss=1 gap=1  d90_exit=0  ok
+duplicate_slot_detail            negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+duplicate_generation_detail      negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+chunk_regroup                    negative  verdict=errors  exit=1  err=3 loss=0 gap=1  d90_exit=0  ok
+chunk_renumbered                 negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=1  ok
+detail_moved_between_aggregates  negative  verdict=errors  exit=1  err=2 loss=1 gap=1  d90_exit=0  ok
+generation_overflow_disclosed    negative  verdict=loss    exit=1  err=0 loss=1 gap=2  d90_exit=0  ok
+generation_overflow_type         negative  verdict=errors  exit=1  err=2 loss=0 gap=2  d90_exit=0  ok
+oversized_split_frame            negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+step_reordered                   negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+step_duplicated                  negative  verdict=errors  exit=1  err=14 loss=0 gap=1  d90_exit=0  ok
+step_duplicated_raw              negative  verdict=errors  exit=1  err=59 loss=1 gap=2  d90_exit=0  ok
+head_truncated                   negative  verdict=errors  exit=1  err=15 loss=0 gap=1  d90_exit=0  ok
+head_truncated_raw               negative  verdict=loss    exit=1  err=0 loss=2 gap=2  d90_exit=0  ok
+mid_frame_lost                   negative  verdict=errors  exit=1  err=15 loss=0 gap=1  d90_exit=0  ok
+tail_lines_dropped               negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+tail_cut_midline                 negative  verdict=errors  exit=1  err=3 loss=1 gap=2  d90_exit=1  ok
+invalid_json_line                negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=1  ok
+delivery_overreport              negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+step_sum_mismatch                negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+dropped_records_mismatch         negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=0  ok
+ledger_regression                negative  verdict=errors  exit=1  err=2 loss=2 gap=2  d90_exit=0  ok
+unknown_as_zero                  negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+delivery_ok_lie                  negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+cases=37 d90_missed_discriminating=24
+all checks passed

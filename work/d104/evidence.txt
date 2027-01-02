@@ -1,0 +1,40 @@
+== pinned hashes ==
+f491d189044bf96df4ed2fdf4c3b5190dcc5a48b68ff02987ba67d6ee841889f  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/a85/manifest.sha256
+99b7dc6a81707d99ad0dec43b9a656bac58e267814d794a229c43b86a1b8f727  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/a85/candidate.patch
+sha256sum -c rc=0 OK_lines=253 nonOK_lines=0
+== diff file list ==
+Files base/hip/index.hip and candidate/hip/index.hip differ
+Files base/include/halomesh_kernels.h and candidate/include/halomesh_kernels.h differ
+Files base/runtime/src/forward.cpp and candidate/runtime/src/forward.cpp differ
+== source_checks.py ==
+hashes OK manifest=f491d189044bf96df4ed2fdf4c3b5190dcc5a48b68ff02987ba67d6ee841889f patch=99b7dc6a81707d99ad0dec43b9a656bac58e267814d794a229c43b86a1b8f727
+diff scope OK: hip/index.hip, include/halomesh_kernels.h, runtime/src/forward.cpp
+index.hip diff lines OK: 24 lines, only Shared plumbing/locate/overlap; arithmetic untouched
+header/forward diff lines OK
+k_table_fill rows copy src[c] row0 OK
+workspace OK: page_table_dev region shared by lane B, seq_page_table_tmp scratch private
+page_table_dev write/init sites:
+   ('engine.cpp', 888, 'if (hipMemsetAsync(static_cast<void *>(e.page_table_dev + size_t(slot) * kPageTableStride), 0xFF,')
+   ('forward.cpp', 605, 'e.page_table_dev + size_t(seq.slot) * kPageTableStride + logical, phys);')
+   ('forward.cpp', 3269, 'ops::store_u32(e.page_table_dev + size_t(s->slot)*kPageTableStride+p,')
+   ('prefix.cpp', 358, 'scrub_runs(reinterpret_cast<uint8_t *>(e.page_table_dev), size_t(kPageTableStride) * 4,')
+   ('prefix.cpp', 786, 'if (hipMemcpyAsync(e.page_table_dev + size_t(s.slot)*kPageTableStride, s.pages.data(),')
+ordering OK: dual ensure 2023<event 2027; multi 1136<1154; single 1259<1310; prefill (3064) => valid_rows=count skips rollback write 3269
+shared API hits: [('include/halomesh_kernels.h', 380), ('hip/index.hip', 816), ('runtime/src/forward.cpp', 708)]
+shared API has no tracked test coverage (finding/gate)
+header C-compatible declaration inside extern C; ABI structs untouched
+locate/index_stride/immutability/API guard checks OK
+perf accounting: removed table_fill_rows launch(rows=m, threads<=256, words=m*stride) and m*stride*4 B device write; kernel grid/threads/wmmath unchanged; shared locate row0 saves row*stride imul
+ALL SOURCE CHECKS PASS
+== C11 header compile ==
+C11 header check OK
+== gen_extract.py ==
+extracted index.hip 756..819 (1 iu8, 4 tiles); guard forward.cpp 670..671
+wrappers: ['hm_index_iu8', 'hm_index_iu8_with_maxima', 'hm_index_iu8_shared_with_maxima']
+== a85_test compile+run (CPU 11, ulimit -f 16384) ==
+PASS dispatch+validation: all m=1..65535 shared Rows/Shared/grid; negatives rejected
+PASS overlap/alias boundaries: row0 exact / row1 m-dependent / data,q,w,len,logits touch=accept,4B=reject
+PASS locate equivalence: 3589423 address compares, 3382 invalid-page hits, mixed-row diff control=70681
+PASS score bit-exact base(tmp rows) vs shared(row0): 24038 floats, invalid-page rejects=536
+PASS guard truth table (batch/compact/slots/kind, root+laneB) and stride bounds
+ALL PASS (fresh source-bound A85 review)

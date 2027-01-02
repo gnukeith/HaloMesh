@@ -1,0 +1,230 @@
+
+=== scenario S1-fresh-8x409600 ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=70400us prefill=1390us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=0 decode=100000 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=1102.4s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=70400us ema_prefill=250us minimum=76.650ms tool=120.000ms -> REFUSED
+first gate refusal: why=1 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=76.650ms tool=120.000ms ema_decode=70400us ema_prefill=250us
+last gate refusal: step=101 why=1 n_decode=1 minimum=76.650ms tool=120.000ms cold_age=102.400s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    1000    100.00  0.010     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=7 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S1-fresh-8x409600","steps_prefill":100,"steps_mixed":0,"steps_decode":100000,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":7,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":1,"fm_minimum_ns":76650000,"fm_ema_decode_us":70400,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S2-warm-8x409600 ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=10000us prefill=250us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=0 decode=100000 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=1102.4s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=101 why=3 n_decode=1 minimum=16.250ms tool=120.000ms cold_age=102.400s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    1000    100.00  0.010     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=7 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S2-warm-8x409600","steps_prefill":100,"steps_mixed":0,"steps_decode":100000,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":7,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S3-slowjoin-during-mixed ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=10000us prefill=250us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=378 decode=99622 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=1108.1s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=10239 why=3 n_decode=1 minimum=16.267ms tool=120.000ms cold_age=0.000s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    435     99.44   0.025     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   s9862@200.03s  378      19218     0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=6 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S3-slowjoin-during-mixed","steps_prefill":100,"steps_mixed":378,"steps_decode":99622,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":6,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S4-slowjoin-during-pure-decode ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=10000us prefill=250us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=378 decode=99622 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=1108.1s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=20239 why=3 n_decode=1 minimum=16.267ms tool=120.000ms cold_age=0.000s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    435     99.44   0.025     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   s19862@300.02s 378      19218     0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=6 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S4-slowjoin-during-pure-decode","steps_prefill":100,"steps_mixed":378,"steps_decode":99622,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":6,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S5-cancel-midprefill-reentry-cold ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=10000us prefill=250us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=418 decode=99582 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=1108.7s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=11179 why=3 n_decode=1 minimum=16.267ms tool=120.000ms cold_age=0.000s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    435     99.38   0.025     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   s9862@200.03s  40       2040      0         -       0.00    0.000     cancelled
+8    9     409600   s10802@210.03s 378      19218     0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=6 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=1
+JSON {"scenario":"S5-cancel-midprefill-reentry-cold","steps_prefill":100,"steps_mixed":418,"steps_decode":99582,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":6,"starved":0,"completed":1,"cancelled":1,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S6-cancel-midprefill-reentry-parked ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=10000us prefill=250us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=41 decode=110660 cancel=1 | refusals gate=6 deadline=0 | step_cap_hit=0 | final t=1210.0s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=101 why=3 n_decode=1 minimum=16.250ms tool=120.000ms cold_age=102.400s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    940     99.94   0.044     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   s9862@200.03s  40       2040      0         -       0.00    0.000     cancelled
+8    9     128      s10802@210.04s 1        128       100000    1000    100.00  0.010     completed
+tally: refused=6 queued_never_admitted=0 admitted_no_grant=6 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=2 cancelled=1
+JSON {"scenario":"S6-cancel-midprefill-reentry-parked","steps_prefill":100,"steps_mixed":41,"steps_decode":110660,"refusals_gate":6,"refusals_deadline":0,"refused":6,"queued":0,"no_grant":6,"starved":0,"completed":2,"cancelled":1,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S7-impossible-reserve ===
+model: D=5000us R=700us P0=0us k=1 | PRIOR ema decode=5000us prefill=700us tokx100=100
+budget: step=250000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=0 decode=100000 cancel=1 | refusals gate=1 deadline=0 | step_cap_hit=0 | final t=786.7s
+first mixed attempt: step=2757 t=300.000s n_decode=1 ema_decode=5000us ema_prefill=700us minimum=18.900ms tool=250.000ms -> REFUSED
+first gate refusal: why=2 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=18.900ms tool=250.000ms ema_decode=5000us ema_prefill=700us
+last gate refusal: step=2757 why=2 n_decode=1 minimum=18.900ms tool=250.000ms cold_age=0.000s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@2.87s       100      409600    100000    2000    200.00  0.005     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=1 queued_never_admitted=0 admitted_no_grant=1 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S7-impossible-reserve","steps_prefill":100,"steps_mixed":0,"steps_decode":100000,"refusals_gate":1,"refusals_deadline":0,"refused":1,"queued":0,"no_grant":1,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":2,"fm_minimum_ns":18900000,"fm_ema_decode_us":5000,"fm_ema_prefill_us":700,"hit_cap":0}
+
+=== scenario S8-reserve-feasible-control ===
+model: D=5000us R=700us P0=0us k=1 | PRIOR ema decode=5000us prefill=700us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=17046 decode=102656 cancel=1 | refusals gate=0 deadline=0 | step_cap_hit=0 | final t=1218.0s
+first mixed attempt: step=2757 t=300.000s n_decode=1 ema_decode=5000us ema_prefill=700us minimum=18.900ms tool=120.000ms -> granted
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@2.87s       100      409600    100000    408     120.09  0.032     completed
+1    2     409600   s2758@300.02s  17046    409600    100000    2000    200.00  0.005     completed
+tally: refused=0 queued_never_admitted=0 admitted_no_grant=0 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=2 cancelled=0
+JSON {"scenario":"S8-reserve-feasible-control","steps_prefill":100,"steps_mixed":17046,"steps_decode":102656,"refusals_gate":0,"refusals_deadline":0,"refused":0,"queued":0,"no_grant":0,"starved":0,"completed":2,"cancelled":0,"first_mixed_refused":0,"fm_why":0,"fm_minimum_ns":18900000,"fm_ema_decode_us":5000,"fm_ema_prefill_us":700,"hit_cap":0}
+
+=== scenario S9-G-adaptive-k4 ===
+model: D=10000us R=250us P0=0us k=4 | PRIOR ema decode=10000us prefill=250us tokx100=400
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=G(adaptive tokens/step)
+engine steps: prefill=100 mixed=0 decode=25000 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=352.4s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=101 why=3 n_decode=1 minimum=16.250ms tool=120.000ms cold_age=102.400s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    3997    400.02  0.010     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=7 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S9-G-adaptive-k4","steps_prefill":100,"steps_mixed":0,"steps_decode":25000,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":7,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S10-H-fixed-k4 ===
+model: D=10000us R=250us P0=0us k=4 | PRIOR ema decode=10000us prefill=250us tokx100=400
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=0 decode=25000 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=352.4s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=10000us ema_prefill=250us minimum=16.250ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=16.250ms tool=120.000ms ema_decode=10000us ema_prefill=250us
+last gate refusal: step=101 why=3 n_decode=1 minimum=16.250ms tool=120.000ms cold_age=102.400s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    3997    400.02  0.010     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=7 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S10-H-fixed-k4","steps_prefill":100,"steps_mixed":0,"steps_decode":25000,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":7,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":16250000,"fm_ema_decode_us":10000,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S11-mutation-A-no-floor-gate ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=70400us prefill=1390us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=0 decode=100000 cancel=1 | refusals gate=7 deadline=0 | step_cap_hit=0 | final t=1102.4s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=70400us ema_prefill=250us minimum=76.650ms tool=120.000ms -> REFUSED
+first gate refusal: why=3 (1=floor*window 2=gap 3=cap/rows) n_decode=1 minimum=76.650ms tool=120.000ms ema_decode=70400us ema_prefill=250us
+last gate refusal: step=101 why=3 n_decode=1 minimum=76.650ms tool=120.000ms cold_age=102.400s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    1000    100.00  0.010     completed
+1    2     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+2    3     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+3    4     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+4    5     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+5    6     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+6    7     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+7    8     409600   NONE           0        0         0         -       0.00    0.000     REFUSED(mixed-gate)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=7 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S11-mutation-A-no-floor-gate","steps_prefill":100,"steps_mixed":0,"steps_decode":100000,"refusals_gate":7,"refusals_deadline":0,"refused":7,"queued":0,"no_grant":7,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":1,"fm_why":3,"fm_minimum_ns":76650000,"fm_ema_decode_us":70400,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S12-mutation-B-no-floor-no-slack ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=70400us prefill=1390us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=7 decode=99993 cancel=1 | refusals gate=0 deadline=7 | step_cap_hit=0 | final t=1102.7s
+first mixed attempt: step=101 t=102.400s n_decode=1 ema_decode=70400us ema_prefill=250us minimum=76.650ms tool=120.000ms -> granted
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    100000    971     99.97   0.059     completed
+1    2     409600   s102@102.46s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+2    3     409600   s108@102.82s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+3    4     409600   s107@102.76s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+4    5     409600   s106@102.70s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+5    6     409600   s105@102.64s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+6    7     409600   s104@102.58s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+7    8     409600   s103@102.52s   1        189       0         -       0.00    0.000     REFUSED(deadline)
+tally: refused=7 queued_never_admitted=0 admitted_no_grant=0 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=1 cancelled=0
+JSON {"scenario":"S12-mutation-B-no-floor-no-slack","steps_prefill":100,"steps_mixed":7,"steps_decode":99993,"refusals_gate":0,"refusals_deadline":7,"refused":7,"queued":0,"no_grant":0,"starved":0,"completed":1,"cancelled":0,"first_mixed_refused":0,"fm_why":0,"fm_minimum_ns":76650000,"fm_ema_decode_us":70400,"fm_ema_prefill_us":250,"hit_cap":0}
+
+=== scenario S13-capacity-queue ===
+model: D=10000us R=250us P0=0us k=1 | PRIOR ema decode=10000us prefill=250us tokx100=100
+budget: step=120000us min_chunk=16 max_chunk=512 solo=4096 mixed=1 gate=H(fixed 1 token/step)
+engine steps: prefill=100 mixed=0 decode=51 cancel=0 | refusals gate=0 deadline=0 | step_cap_hit=1 | final t=102.9s
+job  seq   total    first_grant    grants   granted   emitted   min10s  tok/s   maxgap_s  outcome
+0    1     409600   s2@1.02s       100      409600    51        -       102.00  0.010     open
+1    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+2    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+3    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+4    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+5    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+6    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+7    0     0        NONE           0        0         0         -       0.00    0.000     [never admitted] [not admitted] open
+tally: refused=0 queued_never_admitted=7 admitted_no_grant=0 starved(0 tokens in a complete rolling 10s of active decode)=0 completed=0 cancelled=0
+JSON {"scenario":"S13-capacity-queue","steps_prefill":100,"steps_mixed":0,"steps_decode":51,"refusals_gate":0,"refusals_deadline":0,"refused":0,"queued":7,"no_grant":0,"starved":0,"completed":0,"cancelled":0,"first_mixed_refused":0,"fm_why":0,"fm_minimum_ns":0,"fm_ema_decode_us":0,"fm_ema_prefill_us":0,"hit_cap":1}

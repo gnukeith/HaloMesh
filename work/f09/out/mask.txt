@@ -1,0 +1,6 @@
+built out/f09_test
+mask enumeration cost (model.cpp:838-841), single core, per attention layer
+ calls        T   window      Full us   Sliding us         nk max
+     1      170      128         13.7         13.4            170
+     8      681      128        212.4        189.4            681
+    16     1365      128       1089.1        739.3           1365

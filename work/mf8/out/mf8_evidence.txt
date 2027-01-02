@@ -1,0 +1,45 @@
+case | mf6 clean | mf6 codes | mf8 clean | mf8 codes | mf8 totals-only | mf8 committed/host
+append_throw0 | False | drain_interrupted_identity,global_a110_identity,interrupted_identity,observed_delivery_identity | False | drain_interrupted_identity,global_a110_identity,interrupted_identity,observed_delivery_identity | False | 0/0
+append_throw5 | False | drain_interrupted_identity,global_a110_identity,interrupted_identity,observed_delivery_identity | False | drain_interrupted_identity,global_a110_identity,interrupted_identity,observed_delivery_identity | False | 5/5
+cancel | True | - | True | - | True | 2/2
+cancel_emit | False | host_prefill_callbacks_mismatch,host_prefill_committed_mismatch,host_step_prefill_callbacks,host_step_prefill_committed | True | - | True | 2/2
+cancel_throw | True | - | True | - | True | 1/1
+dup_slot | False | duplicate_record_identity | True | - | True | 8/8
+dup_slot_throw | False | duplicate_record_identity | True | - | True | 6/6
+malformed_oob | False | interrupted_record_sum_accepted,unattributed_interrupted_committed,unrecorded_interrupted_streams | True | - | True | 8/8
+malformed_plain | False | interrupted_record_sum_accepted,unattributed_interrupted_committed,unrecorded_interrupted_streams | True | - | True | 2/2
+malformed_prefill | False | prefill_slot_unattributed | False | prefill_slot_unattributed | True | 1/1
+malformed_slot | False | interrupted_record_sum_accepted,unattributed_interrupted_committed,unrecorded_interrupted_streams | True | - | True | 8/8
+malformed_slot_throw | False | interrupted_record_sum_accepted,interrupted_record_sum_unknown,unattributed_interrupted_committed,unmatched_not_counted,unrecorded_interrupted_streams | True | - | True | 5/5
+manygens | False | generation_overflow | False | generation_overflow | True | 257/257
+manygens_prefill | False | generation_overflow,v2_without_v2_key | False | generation_overflow | True | 258/258
+mixed | True | - | True | - | True | 13/13
+mixed_decode_throw | True | - | True | - | True | 5/5
+mixed_prefill_throw | True | - | True | - | True | 12/12
+nocb_prefill | True | - | True | - | True | 1/1
+nocb_spec | True | - | True | - | True | 8/8
+normal | True | - | True | - | True | 8/8
+overflow_cap | False | drain_interrupted_committed_vs_steps,drain_interrupted_vs_steps,drain_steps_vs_step_frames,host_step_without_frame,record_dropped,v2_without_v2_key | False | drain_interrupted_committed_vs_steps,drain_interrupted_vs_steps,drain_steps_vs_step_frames,host_step_without_frame,record_dropped | True | 4/4
+plain | True | - | True | - | True | 2/2
+plain3 | True | - | True | - | True | 3/3
+prefill | True | - | True | - | True | 1/1
+prefill_plain | True | - | True | - | True | 1/1
+prefill_throw | True | - | True | - | True | 0/0
+reentry_orphan | False | interrupted_record_sum_accepted,unattributed_interrupted_committed,unrecorded_interrupted_streams | True | - | True | 16/16
+reentry_orphan_split | False | interrupted_record_sum_accepted,unattributed_interrupted_committed,unrecorded_interrupted_streams,v2_without_v2_key | True | - | True | 104/104
+reentry_plain_throw | True | - | True | - | True | 1/1
+reentry_prefill_throw | True | - | True | - | True | 0/0
+reentry_throw | True | - | True | - | True | 6/6
+refuse_plain | True | - | True | - | True | 3/3
+refuse_prefill | True | - | True | - | True | 1/1
+refuse_spec | True | - | True | - | True | 8/8
+spec1 | True | - | True | - | True | 4/4
+spec4 | True | - | True | - | True | 16/16
+split | True | - | True | - | True | 96/96
+split_mixed | False | v2_without_v2_key | True | - | True | 97/97
+split_throw | False | v2_without_v2_key | True | - | True | 93/93
+throw_early | True | - | True | - | True | 0/0
+throw_mid | True | - | True | - | True | 6/6
+tok_throw | True | - | True | - | True | 0/0
+
+failures: 0

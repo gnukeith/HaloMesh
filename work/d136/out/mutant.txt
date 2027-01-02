@@ -1,0 +1,6 @@
+
+== MUTANT negative control ==
+  FAIL [MUTANT negative control] bonus-EOS-mutant contract: commits == accepted + correction + bonus + direct
+  FAIL [MUTANT negative control] bonus-EOS-mutant contract: commits + unused == k + 1
+  FAIL [MUTANT negative control] bonus-EOS-mutant contract: unused == rows - valid_rows
+  FAIL [MUTANT negative control] bonus-EOS-mutant contract: all-accepted commits k + bonus and uses all rows

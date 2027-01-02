@@ -1,0 +1,13 @@
+digest   control-deferred   viol= 0 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+digest   control-eager      viol= 0 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+  birthday search: samples=1048576 collisions=45 a1=6930a9f9 b1=f630a9f8
+    body word 11 differs: 6930a9f9 vs f630a9f8
+    body word 12 differs: 0badf00d vs 9eadf242
+  collision seeds rank0=0badf00d6930a9f9 rank2=9eadf242f630a9f8 digest0=d99aba6a629d3f53 digest2=d99aba6a629d3f53 equal=1
+digest   seedcollision-deferred viol=12 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+  birthday search: samples=1048576 collisions=48 a1=7acd4e10 b1=93cd4e11
+    body word 11 differs: 7acd4e10 vs 93cd4e11
+    body word 12 differs: 0badf00d vs f0adf2be
+  collision seeds rank0=0badf00d7acd4e10 rank2=f0adf2be93cd4e11 digest0=b19d0d8a8977be30 digest2=b19d0d8a8977be30 equal=1
+digest   seedcollision-eager viol=12 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+arm=digest cases=4 checks_failed=0

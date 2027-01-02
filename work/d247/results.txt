@@ -1,0 +1,148 @@
+=== D247 COUNTERFACTUAL PLANNER CENSUS ===
+SOURCE_Y20_FAST_SHA=32d1685fa78009bb1aa58cce11a5be99acf3ba224972db52615ec23366c75c10
+SOURCE_Y20_BASE_SHA=6484628161e11b5bd3a3a088d5879bcc0aed65bb79b8f83731a9fc933b1e0cab
+SOURCE_PLANNER spec=3c6015452226f34a06930da2110dcbd975be32d2e4e0b40410b6f6c37931bf3c runtime_internal=aeea90688448b1ba5e5c7384c640a66b749a0ae18deed24f28e2567748ef6f7c engine=eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8 forward=49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718
+SOURCE_V_W_SPEC_EQUAL=1 H_WIRE_G_WIRE_EQUAL=1
+CONTROL_FACTS H_SPEC_ENABLED_DEFAULT=0 H_TEMP=[0,2] H_TOPK_MAX=129280 H_TOPP_MAX=1 H_MAX_BATCH_SEQS_DEFAULT=64 H_MAX_BATCH_SEQS_MAX=256 H_SUFFIX_MAX_K_DEFAULT=128 H_SUFFIX_MAX_K_MAX=512
+SOURCE_LINE_CITES h_spec_default=292 h_seed_call=3385 h_flags=2820 h_temp_default=237 h_topk=246 h_active_decodes=3865 y20_fast_guard=775 y20_pass1_call=1987
+FAST_SHAPE_CONTRACT dedup=0 ordered=0 k_per_rank=1024 k_out=1024 rows=8*bs bs=1..16 fast_requires_normal_finite_rows=1
+
+=== CENSUS ROWS ===
+clean_stock_default_H users=8 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_REJECTED_AS_CLAIM_NOT_REACHABLE note=y20_fast_absent_and_spec_off
+default_H_spec_off_8decode users=8 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_REJECTED_AS_CLAIM_NOT_REACHABLE note=spec_flags_bit0_clear
+H_spec_on_default_8decode_15 users=8 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_AT_ACTIVE_8_GT_3 note=default_spec_max_active_3
+H_spec_on_default_8decode_51 users=8 steps=51 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_AT_ACTIVE_8_GT_3 note=default_spec_max_active_3
+H_spec_on_default_bs3_15 users=3 steps=15 measured_calls=14 measured_steps_with_call=14 fast_eligible_calls=14 max_bs=3 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_PER_RANK_BS_LE_3 note=active=3_no_suffix_cold_step1_no_prior_offer
+TRACE H_spec_on_default_bs3_15
+TRACE_ROW H_spec_on_default_bs3_15 step=1 decode_bs=3 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=2 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=3 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=4 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=5 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=6 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=7 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=8 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=9 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=10 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=11 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=12 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=13 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=14 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW H_spec_on_default_bs3_15 step=15 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+H_spec_on_default_bs4_15 users=4 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_AT_ACTIVE_4_GT_3 note=boundary
+warm_prefix_8users_mixed_default_spec users=8 steps=9 measured_calls=3 measured_steps_with_call=3 fast_eligible_calls=3 max_bs=3 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_ONLY_BS_1_TO_3_BEFORE_8_DECODE_READY note=eight_active_users_per_rank_batches_1_2_3_then_blocked
+TRACE warm_prefix_8users_mixed_default_spec
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=1 decode_bs=0 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=1
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=2 decode_bs=1 per_rank_calls=1 groups=1 depths=8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=3 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=3
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=4 decode_bs=3 per_rank_calls=1 groups=3 depths=2;2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=4
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=5 decode_bs=4 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=5
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=6 decode_bs=5 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=6
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=7 decode_bs=6 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=7
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=8 decode_bs=7 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=8
+TRACE_ROW warm_prefix_8users_mixed_default_spec step=9 decode_bs=8 per_rank_calls=0 groups=- depths=- suffix_hits=0 suffix_in_dspine2=0 next_active=8
+warm_prefix_8users_mixed_temp_bs3 users=8 steps=8 measured_calls=5 measured_steps_with_call=3 fast_eligible_calls=5 max_bs=2 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_SPLIT_INTO_2_PER_RANK_GROUPS note=greedy_and_sampled_groups_sum_to_non_suffix_sessions
+explicit_multi_k3_only_8decode users=8 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_MAX_ACTIVE_3_STILL_BINDS note=multi_k=3_alone
+explicit_dspine2_k3_only_8decode users=8 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_MAX_ACTIVE_3_STILL_BINDS note=dspine2_k=3_alone
+explicit_multi_k3_max_active8_8decode users=8 steps=15 measured_calls=14 measured_steps_with_call=14 fast_eligible_calls=14 max_bs=8 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_DEPTH_3_PER_RANK_BS8 note=K3_requires_max_active_ge_8_or_adaptive_off_cold_step1_no_offer
+nonadaptive_8decode_15 users=8 steps=15 measured_calls=14 measured_steps_with_call=14 fast_eligible_calls=14 max_bs=8 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_DEPTH_8_PER_RANK_BS8 note=HALOMESH_BATCH_SPEC_ADAPTIVE=0_cold_step1_no_offer
+nonadaptive_dspine2_k3_8decode_15 users=8 steps=15 measured_calls=14 measured_steps_with_call=14 fast_eligible_calls=14 max_bs=8 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_DEPTH_3_PER_RANK_BS8 note=adaptive_off_plus_dspine2_k3_cold_step1_no_offer
+trace15_default_history_2lanes users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_ACTIVE_2_LE_3 note=history=222231122321212
+TRACE trace15_default_history_2lanes
+TRACE_ROW trace15_default_history_2lanes step=2 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=3 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=4 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=5 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=6 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=7 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=8 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=9 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=10 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=11 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=12 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=13 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=14 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=15 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_default_history_2lanes step=16 decode_bs=2 per_rank_calls=1 groups=2 depths=1;1 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+valid_greedy_temp0_topk0 users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=VALID_SAMPLING_CONTROL note=temperature_and_top_k_do_not_change_planner
+valid_greedy_temp0_topkmax users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=VALID_SAMPLING_CONTROL note=temperature_and_top_k_do_not_change_planner
+valid_sampled_temp2_topk40 users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=VALID_SAMPLING_CONTROL note=temperature_and_top_k_do_not_change_planner
+valid_sampled_temp2_topkmax users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=VALID_SAMPLING_CONTROL note=temperature_and_top_k_do_not_change_planner
+valid_mixed_temp0_temp1_topk_max users=2 steps=15 measured_calls=30 measured_steps_with_call=15 fast_eligible_calls=30 max_bs=1 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=VALID_SAMPLING_CONTROL note=greedy/sampled_split
+trace15_suffix_seed_lane0 users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=1 expected_reachable=1 observed_reachable=1 disposition=SUFFIX_HIT_EXCLUDED_THEN_RECOVERS note=one_lane_seeded_step5_recovers_step6
+TRACE trace15_suffix_seed_lane0
+TRACE_ROW trace15_suffix_seed_lane0 step=2 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=3 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=4 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=5 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=6 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=7 decode_bs=2 per_rank_calls=1 groups=1 depths=2 suffix_hits=1 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=8 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=9 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=10 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=11 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=12 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=13 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=14 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=15 decode_bs=2 per_rank_calls=1 groups=2 depths=2;2 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_suffix_seed_lane0 step=16 decode_bs=2 per_rank_calls=1 groups=2 depths=1;1 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+trace15_suffix_seed_all_lanes users=2 steps=15 measured_calls=14 measured_steps_with_call=14 fast_eligible_calls=14 max_bs=2 suffix_hits=2 expected_reachable=1 observed_reachable=1 disposition=ALL_SUFFIX_HIT_STEP_ZERO_DSPINE2_THEN_RECOVERS note=two_lanes_seeded_step5_recovers_step6
+trace15_runtime_ngram_suffix_recovery users=2 steps=15 measured_calls=15 measured_steps_with_call=15 fast_eligible_calls=15 max_bs=2 suffix_hits=1 expected_reachable=1 observed_reachable=1 disposition=NGRAM_SUFFIX_HIT_EXCLUDED_THEN_RECOVERS note=forced_pattern_step6_divergent_step7_recovers_step8
+TRACE trace15_runtime_ngram_suffix_recovery
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=2 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=3 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=4 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=5 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=6 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=7 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=8 decode_bs=2 per_rank_calls=1 groups=1 depths=8 suffix_hits=1 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=9 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=10 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=11 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=12 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=13 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=14 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=15 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+TRACE_ROW trace15_runtime_ngram_suffix_recovery step=16 decode_bs=2 per_rank_calls=1 groups=2 depths=8;8 suffix_hits=0 suffix_in_dspine2=0 next_active=2
+trace51_default_8lanes users=8 steps=51 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_AT_ACTIVE_8_GT_3 note=all_51_steps_zero
+trace51_nonadaptive_8lanes_suffix_recovery users=8 steps=51 measured_calls=50 measured_steps_with_call=50 fast_eligible_calls=50 max_bs=8 suffix_hits=9 expected_reachable=1 observed_reachable=1 disposition=SUFFIX_HIT_EXCLUDED_AND_RECOVERED_OVER_51_STEPS note=single_lane_bs7_all_lanes_0_then_bs8
+trace51_K3_maxactive8_8lanes users=8 steps=51 measured_calls=50 measured_steps_with_call=50 fast_eligible_calls=50 max_bs=8 suffix_hits=0 expected_reachable=1 observed_reachable=1 disposition=REACHABLE_DEPTH_3_PER_RANK_BS8 note=explicit_K3_with_lifted_active_cap_cold_step1_no_offer
+no_drafting_dfly_only_8decode users=8 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_DFLY_ONLY note=no_dspine2_batch
+no_drafting_multi_k0_2decode users=2 steps=15 measured_calls=0 measured_steps_with_call=0 fast_eligible_calls=0 max_bs=0 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=UNREACHABLE_MULTI_K_ZERO note=adaptive_limit_zero
+clean_stock_spec_on_nonadaptive_no_fast_impl users=8 steps=5 measured_calls=4 measured_steps_with_call=4 fast_eligible_calls=0 max_bs=8 suffix_hits=0 expected_reachable=0 observed_reachable=0 disposition=CLEAN_STOCK_HAS_NO_Y20_FAST_PATH note=planner_passes_to_generic_only
+GRAPH_COMBO valid=hip1_cp0_zc1_mr0 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip0_cp0_zc1_mr0 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip0_cp0_zc0_mr0 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip1_cp1_zc1_mr0 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip1_cp1_zc1_mr1 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip1_cp1_zc1_mr2 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip1_cp0_zc1_mr1 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip1_cp0_zc1_mr2 signature=5008189 calls=5 max_bs=8
+GRAPH_COMBO valid=hip1_cp0_zc0_mr0 signature=5008189 calls=5 max_bs=8
+NEGATIVE_REJECTED graph=cp1_hip0 reason=source_graph_constraint
+NEGATIVE_REJECTED graph=cp1_zc0 reason=source_graph_constraint
+NEGATIVE_REJECTED graph=multi_k9 reason=source_graph_constraint
+NEGATIVE_REJECTED graph=dspine2_k9 reason=source_graph_constraint
+NEGATIVE_REJECTED graph=suffix_limit513 reason=source_graph_constraint
+NEGATIVE_REJECTED graph=mr_ffn3 reason=source_graph_constraint
+NEGATIVE_REJECTED sampling=temperature=-0.01 reason=H_wire_range
+NEGATIVE_REJECTED sampling=temperature=2.01 reason=H_wire_range
+NEGATIVE_REJECTED sampling=temperature=NaN reason=H_wire_range
+NEGATIVE_REJECTED sampling=temperature=inf reason=H_wire_range
+NEGATIVE_REJECTED sampling=top_p=0 reason=H_wire_range
+NEGATIVE_REJECTED sampling=top_p=1.01 reason=H_wire_range
+NEGATIVE_REJECTED sampling=top_k=129281 reason=H_wire_range
+UNREACHABLE_CLAIM_REJECTED claim=default_H_8decode_reaches_fast_pass1 reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=default_adaptive_8decode_reaches_fast_pass1 reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=multi_k3_alone_8decode_reaches_pass1 reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=dspine2_k3_alone_8decode_reaches_pass1 reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=narrow_k_out_128_reaches_y20_fast reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=ordered_spine_enters_y20_fast reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=unordered_rows_7bs reason=actual_planner_census
+UNREACHABLE_CLAIM_REJECTED claim=head_rows_lt_1024_fast_all_rows reason=actual_planner_census
+
+=== EXPOSURE SUMMARY ===
+WORLD_RANKS=3 PER_RANK_CALLS_MULTIPLY_BY_WORLD_IF_PLANS_MATCH; no live configuration inferred
+DEFAULT_H_SPEC_OFF=0_PASS1_CALLS; DEFAULT_SPEC_ON_8_DECODE_READY=0; DEFAULT_SPEC_ON_BS_1_TO_3_REACHABLE; WARM_PREFIX_8_USERS=BS1_2_3_ONLY; K3_ALONE=0; K3+MAX_ACTIVE8=REACHABLE_DS3; NONADAPTIVE=REACHABLE_DS8; SUFFIX_HIT_EXCLUDED_AND_RECOVERS; VALID_GRAPHS_INVARIANT
+NEGATIVE_CONTROLS_REJECTED=21 FAILURES=0
+CHECKS failures=0; RESULT: PASS

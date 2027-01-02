@@ -1,0 +1,591 @@
+{"case":"nominal","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":236301,"events":516,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+  op  0 embed   rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=0 t_arrive=2319 t_visible=2319 pend_sq=2 digest=c7f3be5798692bdb
+  op  1 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=2319 t_arrive=4638 t_visible=4638 pend_sq=2 digest=e13603498bd2be76
+  op  2 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=4638 t_arrive=7776 t_visible=7776 pend_sq=2 digest=b80bac153ad7d847
+  op  3 engram  rows=1 mode=3 rounds=2 bytes=[51200,51200] wrs=4 sig=2 gate=0 t_post=7776 t_arrive=12010 t_visible=14874 pend_sq=4 digest=f5b9c8f6de2a0cf8
+  op  4 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=14874 t_arrive=17196 t_visible=17196 pend_sq=2 digest=1f442623189f20e0
+  op  5 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=17196 t_arrive=20334 t_visible=20334 pend_sq=2 digest=ad6ce0e395811020
+  op  6 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=20334 t_arrive=22653 t_visible=22653 pend_sq=2 digest=5d53ea7e7bf9c288
+  op  7 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=22653 t_arrive=25791 t_visible=25791 pend_sq=2 digest=00fb2e060db674c5
+  op  8 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=25791 t_arrive=28110 t_visible=28110 pend_sq=2 digest=ab24c2fe5aa17a56
+  op  9 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=28110 t_arrive=31248 t_visible=31248 pend_sq=2 digest=966b825df92c7e9f
+  op 10 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=31248 t_arrive=33567 t_visible=33567 pend_sq=2 digest=c8607dc9213da89f
+  op 11 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=33567 t_arrive=36705 t_visible=36705 pend_sq=2 digest=bcc41f74fa9a2e68
+  op 12 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=36705 t_arrive=39024 t_visible=39024 pend_sq=2 digest=9215b2dbfbc18a02
+  op 13 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=39024 t_arrive=42162 t_visible=42162 pend_sq=2 digest=0363694dbe8132eb
+  op 14 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=42162 t_arrive=44481 t_visible=44481 pend_sq=2 digest=37d84817c29673b0
+  op 15 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=44481 t_arrive=47619 t_visible=47619 pend_sq=2 digest=812496a36da2235a
+  op 16 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=47619 t_arrive=49938 t_visible=49938 pend_sq=2 digest=5014d94241e7c34b
+  op 17 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=49938 t_arrive=53076 t_visible=53076 pend_sq=2 digest=b29ef903326fe0b8
+  op 18 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=53076 t_arrive=55395 t_visible=55395 pend_sq=2 digest=443080f538ec3bea
+  op 19 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=55395 t_arrive=58533 t_visible=58533 pend_sq=2 digest=fe2d636f4abf0eb8
+  op 20 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=58533 t_arrive=60852 t_visible=60852 pend_sq=2 digest=5e59308ea0fd9fdc
+  op 21 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=60852 t_arrive=63990 t_visible=63990 pend_sq=2 digest=b83641fa87c380ef
+  op 22 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=63990 t_arrive=66309 t_visible=66309 pend_sq=2 digest=23162c5821e561d2
+  op 23 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=66309 t_arrive=69447 t_visible=69447 pend_sq=2 digest=935d55a8beec37a7
+  op 24 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=69447 t_arrive=71766 t_visible=71766 pend_sq=2 digest=41127fe4d6b2f3a7
+  op 25 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=71766 t_arrive=74904 t_visible=74904 pend_sq=2 digest=98b6f3cc3c040e14
+  op 26 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=74904 t_arrive=77223 t_visible=77223 pend_sq=2 digest=3c80fab12c120dc8
+  op 27 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=77223 t_arrive=80361 t_visible=80361 pend_sq=2 digest=91892a019ef763a5
+  op 28 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=80361 t_arrive=82680 t_visible=82680 pend_sq=2 digest=1cdbb4e822a1c290
+  op 29 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=82680 t_arrive=85818 t_visible=85818 pend_sq=2 digest=1646ecf26a5c9c0e
+  op 30 engram  rows=1 mode=3 rounds=2 bytes=[51200,51200] wrs=4 sig=2 gate=0 t_post=85818 t_arrive=90052 t_visible=92916 pend_sq=4 digest=26d3387cdcdd3e6e
+  op 31 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=92916 t_arrive=95238 t_visible=95238 pend_sq=2 digest=acd0bd98994202d3
+  op 32 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=95238 t_arrive=98376 t_visible=98376 pend_sq=2 digest=6b6f22fef192fda7
+  op 33 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=98376 t_arrive=100695 t_visible=100695 pend_sq=2 digest=2a752b7add74e3e4
+  op 34 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=100695 t_arrive=103833 t_visible=103833 pend_sq=2 digest=c5fb67369379662a
+  op 35 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=103833 t_arrive=106152 t_visible=106152 pend_sq=2 digest=1bbda0bec23452d4
+  op 36 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=106152 t_arrive=109290 t_visible=109290 pend_sq=2 digest=dbc891b74f3f9064
+  op 37 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=109290 t_arrive=111609 t_visible=111609 pend_sq=2 digest=f421b2af99e7bf11
+  op 38 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=111609 t_arrive=114747 t_visible=114747 pend_sq=2 digest=51ff8a16430d9744
+  op 39 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=114747 t_arrive=117066 t_visible=117066 pend_sq=2 digest=c004454de8ff40b7
+  op 40 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=117066 t_arrive=120204 t_visible=120204 pend_sq=2 digest=3cc938e79ba3eb72
+  op 41 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=120204 t_arrive=122523 t_visible=122523 pend_sq=2 digest=fc04e8e44c8de23d
+  op 42 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=122523 t_arrive=125661 t_visible=125661 pend_sq=2 digest=3d9ddaaf4f0ef512
+  op 43 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=125661 t_arrive=127980 t_visible=127980 pend_sq=2 digest=5b8026400ab7eff8
+  op 44 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=127980 t_arrive=131118 t_visible=131118 pend_sq=2 digest=73d55ec2edae4c8c
+  op 45 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=131118 t_arrive=133437 t_visible=133437 pend_sq=2 digest=ae61669705677b37
+  op 46 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=133437 t_arrive=136575 t_visible=136575 pend_sq=2 digest=74bd2057bcbed7f0
+  op 47 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=136575 t_arrive=138894 t_visible=138894 pend_sq=2 digest=2344ab4ddbf20626
+  op 48 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=138894 t_arrive=142032 t_visible=142032 pend_sq=2 digest=1a93718f27ddfa59
+  op 49 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=142032 t_arrive=144351 t_visible=144351 pend_sq=2 digest=eb47683218bfe74f
+  op 50 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=144351 t_arrive=147489 t_visible=147489 pend_sq=2 digest=ac56605a9aceef1d
+  op 51 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=147489 t_arrive=149808 t_visible=149808 pend_sq=2 digest=43466336ad78a7d0
+  op 52 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=149808 t_arrive=152946 t_visible=152946 pend_sq=2 digest=3a56f495c84b795a
+  op 53 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=152946 t_arrive=155265 t_visible=155265 pend_sq=2 digest=3098057506277e38
+  op 54 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=155265 t_arrive=158403 t_visible=158403 pend_sq=2 digest=7b71421654f640d6
+  op 55 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=158403 t_arrive=160722 t_visible=160722 pend_sq=2 digest=b2feee92e920424e
+  op 56 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=160722 t_arrive=163860 t_visible=163860 pend_sq=2 digest=4f8853a091b8c2af
+  op 57 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=163860 t_arrive=166179 t_visible=166179 pend_sq=2 digest=786a94d8f827775b
+  op 58 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=166179 t_arrive=169317 t_visible=169317 pend_sq=2 digest=4f011632e68cb08b
+  op 59 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=169317 t_arrive=171636 t_visible=171636 pend_sq=2 digest=4a66a412636d1899
+  op 60 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=171636 t_arrive=174774 t_visible=174774 pend_sq=2 digest=6ea1493ad396ed09
+  op 61 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=174774 t_arrive=177093 t_visible=177093 pend_sq=2 digest=3f11bea26c6d61d3
+  op 62 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=177093 t_arrive=180231 t_visible=180231 pend_sq=2 digest=19873b58ee48dcae
+  op 63 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=180231 t_arrive=182550 t_visible=182550 pend_sq=2 digest=c1ff4158a47c0531
+  op 64 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=182550 t_arrive=185688 t_visible=185688 pend_sq=2 digest=1ed603a0b3e8de4d
+  op 65 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=185688 t_arrive=188007 t_visible=188007 pend_sq=2 digest=8395d93b4f447064
+  op 66 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=188007 t_arrive=191145 t_visible=191145 pend_sq=2 digest=475db8bd5a09b0ef
+  op 67 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=191145 t_arrive=193464 t_visible=193464 pend_sq=2 digest=abc8de4db0b9bd20
+  op 68 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=193464 t_arrive=196602 t_visible=196602 pend_sq=2 digest=4a25add29db1b5ef
+  op 69 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=196602 t_arrive=198921 t_visible=198921 pend_sq=2 digest=11fecd3e735dca34
+  op 70 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=198921 t_arrive=202059 t_visible=202059 pend_sq=2 digest=05ac3985222fb9f2
+  op 71 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=202059 t_arrive=204378 t_visible=204378 pend_sq=2 digest=ce1a49c4ab0d43b0
+  op 72 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=204378 t_arrive=207516 t_visible=207516 pend_sq=2 digest=2da4ceb2d2c9431c
+  op 73 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=207516 t_arrive=209835 t_visible=209835 pend_sq=2 digest=f9652544116f33da
+  op 74 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=209835 t_arrive=212973 t_visible=212973 pend_sq=2 digest=84e6c6c3bf4765c5
+  op 75 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=212973 t_arrive=215292 t_visible=215292 pend_sq=2 digest=9763410c287d40e2
+  op 76 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=215292 t_arrive=218430 t_visible=218430 pend_sq=2 digest=cbcae41f94bd3fe0
+  op 77 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=218430 t_arrive=220749 t_visible=220749 pend_sq=2 digest=be9de5360ba43f95
+  op 78 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=220749 t_arrive=223887 t_visible=223887 pend_sq=2 digest=c9ff8dcc0a17d060
+  op 79 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=223887 t_arrive=226206 t_visible=226206 pend_sq=2 digest=9821a4516f4998aa
+  op 80 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=226206 t_arrive=229344 t_visible=229344 pend_sq=2 digest=88072915c608567d
+  op 81 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=229344 t_arrive=231663 t_visible=231663 pend_sq=2 digest=d54a169d4b26f237
+  op 82 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=231663 t_arrive=234801 t_visible=234801 pend_sq=2 digest=76b896eb20c3565a
+  op 83 head    rows=1 mode=0 rounds=1 bytes=[6,6] wrs=2 sig=2 gate=0 t_post=234801 t_arrive=236301 t_visible=236301 pend_sq=0 digest=516442878400fb80
+{"case":"nominal","one_round":1,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":1443846,"bytes_link1":1443846,"wrs":168,"signaled":168,"gate_blocks":0,"t_end_ns":241483,"events":504,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+  op  0 embed   rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=0 t_arrive=2319 t_visible=2319 pend_sq=2 digest=c7f3be5798692bdb
+  op  1 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=2319 t_arrive=4638 t_visible=4638 pend_sq=2 digest=e13603498bd2be76
+  op  2 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=4638 t_arrive=7776 t_visible=7776 pend_sq=2 digest=b80bac153ad7d847
+  op  3 engram  rows=1 mode=6 rounds=1 bytes=[102400,102400] wrs=2 sig=2 gate=0 t_post=7776 t_arrive=17468 t_visible=17468 pend_sq=2 digest=f5b9c8f6de2a0cf8
+  op  4 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=17468 t_arrive=19787 t_visible=19787 pend_sq=2 digest=1f442623189f20e0
+  op  5 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=19787 t_arrive=22925 t_visible=22925 pend_sq=2 digest=ad6ce0e395811020
+  op  6 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=22925 t_arrive=25244 t_visible=25244 pend_sq=2 digest=5d53ea7e7bf9c288
+  op  7 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=25244 t_arrive=28382 t_visible=28382 pend_sq=2 digest=00fb2e060db674c5
+  op  8 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=28382 t_arrive=30701 t_visible=30701 pend_sq=2 digest=ab24c2fe5aa17a56
+  op  9 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=30701 t_arrive=33839 t_visible=33839 pend_sq=2 digest=966b825df92c7e9f
+  op 10 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=33839 t_arrive=36158 t_visible=36158 pend_sq=2 digest=c8607dc9213da89f
+  op 11 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=36158 t_arrive=39296 t_visible=39296 pend_sq=2 digest=bcc41f74fa9a2e68
+  op 12 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=39296 t_arrive=41615 t_visible=41615 pend_sq=2 digest=9215b2dbfbc18a02
+  op 13 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=41615 t_arrive=44753 t_visible=44753 pend_sq=2 digest=0363694dbe8132eb
+  op 14 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=44753 t_arrive=47072 t_visible=47072 pend_sq=2 digest=37d84817c29673b0
+  op 15 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=47072 t_arrive=50210 t_visible=50210 pend_sq=2 digest=812496a36da2235a
+  op 16 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=50210 t_arrive=52529 t_visible=52529 pend_sq=2 digest=5014d94241e7c34b
+  op 17 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=52529 t_arrive=55667 t_visible=55667 pend_sq=2 digest=b29ef903326fe0b8
+  op 18 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=55667 t_arrive=57986 t_visible=57986 pend_sq=2 digest=443080f538ec3bea
+  op 19 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=57986 t_arrive=61124 t_visible=61124 pend_sq=2 digest=fe2d636f4abf0eb8
+  op 20 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=61124 t_arrive=63443 t_visible=63443 pend_sq=2 digest=5e59308ea0fd9fdc
+  op 21 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=63443 t_arrive=66581 t_visible=66581 pend_sq=2 digest=b83641fa87c380ef
+  op 22 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=66581 t_arrive=68900 t_visible=68900 pend_sq=2 digest=23162c5821e561d2
+  op 23 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=68900 t_arrive=72038 t_visible=72038 pend_sq=2 digest=935d55a8beec37a7
+  op 24 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=72038 t_arrive=74357 t_visible=74357 pend_sq=2 digest=41127fe4d6b2f3a7
+  op 25 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=74357 t_arrive=77495 t_visible=77495 pend_sq=2 digest=98b6f3cc3c040e14
+  op 26 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=77495 t_arrive=79814 t_visible=79814 pend_sq=2 digest=3c80fab12c120dc8
+  op 27 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=79814 t_arrive=82952 t_visible=82952 pend_sq=2 digest=91892a019ef763a5
+  op 28 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=82952 t_arrive=85271 t_visible=85271 pend_sq=2 digest=1cdbb4e822a1c290
+  op 29 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=85271 t_arrive=88409 t_visible=88409 pend_sq=2 digest=1646ecf26a5c9c0e
+  op 30 engram  rows=1 mode=6 rounds=1 bytes=[102400,102400] wrs=2 sig=2 gate=0 t_post=88409 t_arrive=98101 t_visible=98101 pend_sq=2 digest=26d3387cdcdd3e6e
+  op 31 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=98101 t_arrive=100420 t_visible=100420 pend_sq=2 digest=acd0bd98994202d3
+  op 32 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=100420 t_arrive=103558 t_visible=103558 pend_sq=2 digest=6b6f22fef192fda7
+  op 33 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=103558 t_arrive=105877 t_visible=105877 pend_sq=2 digest=2a752b7add74e3e4
+  op 34 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=105877 t_arrive=109015 t_visible=109015 pend_sq=2 digest=c5fb67369379662a
+  op 35 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=109015 t_arrive=111334 t_visible=111334 pend_sq=2 digest=1bbda0bec23452d4
+  op 36 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=111334 t_arrive=114472 t_visible=114472 pend_sq=2 digest=dbc891b74f3f9064
+  op 37 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=114472 t_arrive=116791 t_visible=116791 pend_sq=2 digest=f421b2af99e7bf11
+  op 38 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=116791 t_arrive=119929 t_visible=119929 pend_sq=2 digest=51ff8a16430d9744
+  op 39 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=119929 t_arrive=122248 t_visible=122248 pend_sq=2 digest=c004454de8ff40b7
+  op 40 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=122248 t_arrive=125386 t_visible=125386 pend_sq=2 digest=3cc938e79ba3eb72
+  op 41 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=125386 t_arrive=127705 t_visible=127705 pend_sq=2 digest=fc04e8e44c8de23d
+  op 42 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=127705 t_arrive=130843 t_visible=130843 pend_sq=2 digest=3d9ddaaf4f0ef512
+  op 43 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=130843 t_arrive=133162 t_visible=133162 pend_sq=2 digest=5b8026400ab7eff8
+  op 44 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=133162 t_arrive=136300 t_visible=136300 pend_sq=2 digest=73d55ec2edae4c8c
+  op 45 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=136300 t_arrive=138619 t_visible=138619 pend_sq=2 digest=ae61669705677b37
+  op 46 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=138619 t_arrive=141757 t_visible=141757 pend_sq=2 digest=74bd2057bcbed7f0
+  op 47 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=141757 t_arrive=144076 t_visible=144076 pend_sq=2 digest=2344ab4ddbf20626
+  op 48 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=144076 t_arrive=147214 t_visible=147214 pend_sq=2 digest=1a93718f27ddfa59
+  op 49 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=147214 t_arrive=149533 t_visible=149533 pend_sq=2 digest=eb47683218bfe74f
+  op 50 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=149533 t_arrive=152671 t_visible=152671 pend_sq=2 digest=ac56605a9aceef1d
+  op 51 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=152671 t_arrive=154990 t_visible=154990 pend_sq=2 digest=43466336ad78a7d0
+  op 52 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=154990 t_arrive=158128 t_visible=158128 pend_sq=2 digest=3a56f495c84b795a
+  op 53 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=158128 t_arrive=160447 t_visible=160447 pend_sq=2 digest=3098057506277e38
+  op 54 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=160447 t_arrive=163585 t_visible=163585 pend_sq=2 digest=7b71421654f640d6
+  op 55 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=163585 t_arrive=165904 t_visible=165904 pend_sq=2 digest=b2feee92e920424e
+  op 56 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=165904 t_arrive=169042 t_visible=169042 pend_sq=2 digest=4f8853a091b8c2af
+  op 57 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=169042 t_arrive=171361 t_visible=171361 pend_sq=2 digest=786a94d8f827775b
+  op 58 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=171361 t_arrive=174499 t_visible=174499 pend_sq=2 digest=4f011632e68cb08b
+  op 59 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=174499 t_arrive=176818 t_visible=176818 pend_sq=2 digest=4a66a412636d1899
+  op 60 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=176818 t_arrive=179956 t_visible=179956 pend_sq=2 digest=6ea1493ad396ed09
+  op 61 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=179956 t_arrive=182275 t_visible=182275 pend_sq=2 digest=3f11bea26c6d61d3
+  op 62 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=182275 t_arrive=185413 t_visible=185413 pend_sq=2 digest=19873b58ee48dcae
+  op 63 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=185413 t_arrive=187732 t_visible=187732 pend_sq=2 digest=c1ff4158a47c0531
+  op 64 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=187732 t_arrive=190870 t_visible=190870 pend_sq=2 digest=1ed603a0b3e8de4d
+  op 65 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=190870 t_arrive=193189 t_visible=193189 pend_sq=2 digest=8395d93b4f447064
+  op 66 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=193189 t_arrive=196327 t_visible=196327 pend_sq=2 digest=475db8bd5a09b0ef
+  op 67 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=196327 t_arrive=198646 t_visible=198646 pend_sq=2 digest=abc8de4db0b9bd20
+  op 68 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=198646 t_arrive=201784 t_visible=201784 pend_sq=2 digest=4a25add29db1b5ef
+  op 69 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=201784 t_arrive=204103 t_visible=204103 pend_sq=2 digest=11fecd3e735dca34
+  op 70 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=204103 t_arrive=207241 t_visible=207241 pend_sq=2 digest=05ac3985222fb9f2
+  op 71 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=207241 t_arrive=209560 t_visible=209560 pend_sq=2 digest=ce1a49c4ab0d43b0
+  op 72 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=209560 t_arrive=212698 t_visible=212698 pend_sq=2 digest=2da4ceb2d2c9431c
+  op 73 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=212698 t_arrive=215017 t_visible=215017 pend_sq=2 digest=f9652544116f33da
+  op 74 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=215017 t_arrive=218155 t_visible=218155 pend_sq=2 digest=84e6c6c3bf4765c5
+  op 75 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=218155 t_arrive=220474 t_visible=220474 pend_sq=2 digest=9763410c287d40e2
+  op 76 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=220474 t_arrive=223612 t_visible=223612 pend_sq=2 digest=cbcae41f94bd3fe0
+  op 77 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=223612 t_arrive=225931 t_visible=225931 pend_sq=2 digest=be9de5360ba43f95
+  op 78 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=225931 t_arrive=229069 t_visible=229069 pend_sq=2 digest=c9ff8dcc0a17d060
+  op 79 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=229069 t_arrive=231388 t_visible=231388 pend_sq=2 digest=9821a4516f4998aa
+  op 80 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=231388 t_arrive=234526 t_visible=234526 pend_sq=2 digest=88072915c608567d
+  op 81 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=234526 t_arrive=236845 t_visible=236845 pend_sq=2 digest=d54a169d4b26f237
+  op 82 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=236845 t_arrive=239983 t_visible=239983 pend_sq=2 digest=76b896eb20c3565a
+  op 83 head    rows=1 mode=0 rounds=1 bytes=[6,6] wrs=2 sig=2 gate=0 t_post=239983 t_arrive=241483 t_visible=241483 pend_sq=0 digest=516442878400fb80
+{"case":"nominal","one_round":0,"embed_local":1,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":85,"bytes_link0":1331206,"bytes_link1":1331206,"wrs":170,"signaled":166,"gate_blocks":0,"t_end_ns":233982,"events":510,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+  op  0 embed   rows=1 mode=5 rounds=0 bytes=[0,0] wrs=0 sig=0 gate=0 t_post=0 t_arrive=0 t_visible=0 pend_sq=0 digest=c7f3be5798692bdb
+  op  1 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=0 t_arrive=2319 t_visible=2319 pend_sq=2 digest=e13603498bd2be76
+  op  2 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=2319 t_arrive=5457 t_visible=5457 pend_sq=2 digest=b80bac153ad7d847
+  op  3 engram  rows=1 mode=3 rounds=2 bytes=[51200,51200] wrs=4 sig=2 gate=0 t_post=5457 t_arrive=9691 t_visible=12555 pend_sq=4 digest=f5b9c8f6de2a0cf8
+  op  4 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=12555 t_arrive=14877 t_visible=14877 pend_sq=2 digest=1f442623189f20e0
+  op  5 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=14877 t_arrive=18015 t_visible=18015 pend_sq=2 digest=ad6ce0e395811020
+  op  6 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=18015 t_arrive=20334 t_visible=20334 pend_sq=2 digest=5d53ea7e7bf9c288
+  op  7 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=20334 t_arrive=23472 t_visible=23472 pend_sq=2 digest=00fb2e060db674c5
+  op  8 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=23472 t_arrive=25791 t_visible=25791 pend_sq=2 digest=ab24c2fe5aa17a56
+  op  9 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=25791 t_arrive=28929 t_visible=28929 pend_sq=2 digest=966b825df92c7e9f
+  op 10 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=28929 t_arrive=31248 t_visible=31248 pend_sq=2 digest=c8607dc9213da89f
+  op 11 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=31248 t_arrive=34386 t_visible=34386 pend_sq=2 digest=bcc41f74fa9a2e68
+  op 12 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=34386 t_arrive=36705 t_visible=36705 pend_sq=2 digest=9215b2dbfbc18a02
+  op 13 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=36705 t_arrive=39843 t_visible=39843 pend_sq=2 digest=0363694dbe8132eb
+  op 14 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=39843 t_arrive=42162 t_visible=42162 pend_sq=2 digest=37d84817c29673b0
+  op 15 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=42162 t_arrive=45300 t_visible=45300 pend_sq=2 digest=812496a36da2235a
+  op 16 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=45300 t_arrive=47619 t_visible=47619 pend_sq=2 digest=5014d94241e7c34b
+  op 17 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=47619 t_arrive=50757 t_visible=50757 pend_sq=2 digest=b29ef903326fe0b8
+  op 18 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=50757 t_arrive=53076 t_visible=53076 pend_sq=2 digest=443080f538ec3bea
+  op 19 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=53076 t_arrive=56214 t_visible=56214 pend_sq=2 digest=fe2d636f4abf0eb8
+  op 20 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=56214 t_arrive=58533 t_visible=58533 pend_sq=2 digest=5e59308ea0fd9fdc
+  op 21 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=58533 t_arrive=61671 t_visible=61671 pend_sq=2 digest=b83641fa87c380ef
+  op 22 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=61671 t_arrive=63990 t_visible=63990 pend_sq=2 digest=23162c5821e561d2
+  op 23 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=63990 t_arrive=67128 t_visible=67128 pend_sq=2 digest=935d55a8beec37a7
+  op 24 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=67128 t_arrive=69447 t_visible=69447 pend_sq=2 digest=41127fe4d6b2f3a7
+  op 25 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=69447 t_arrive=72585 t_visible=72585 pend_sq=2 digest=98b6f3cc3c040e14
+  op 26 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=72585 t_arrive=74904 t_visible=74904 pend_sq=2 digest=3c80fab12c120dc8
+  op 27 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=74904 t_arrive=78042 t_visible=78042 pend_sq=2 digest=91892a019ef763a5
+  op 28 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=78042 t_arrive=80361 t_visible=80361 pend_sq=2 digest=1cdbb4e822a1c290
+  op 29 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=80361 t_arrive=83499 t_visible=83499 pend_sq=2 digest=1646ecf26a5c9c0e
+  op 30 engram  rows=1 mode=3 rounds=2 bytes=[51200,51200] wrs=4 sig=2 gate=0 t_post=83499 t_arrive=87733 t_visible=90597 pend_sq=4 digest=26d3387cdcdd3e6e
+  op 31 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=90597 t_arrive=92919 t_visible=92919 pend_sq=2 digest=acd0bd98994202d3
+  op 32 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=92919 t_arrive=96057 t_visible=96057 pend_sq=2 digest=6b6f22fef192fda7
+  op 33 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=96057 t_arrive=98376 t_visible=98376 pend_sq=2 digest=2a752b7add74e3e4
+  op 34 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=98376 t_arrive=101514 t_visible=101514 pend_sq=2 digest=c5fb67369379662a
+  op 35 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=101514 t_arrive=103833 t_visible=103833 pend_sq=2 digest=1bbda0bec23452d4
+  op 36 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=103833 t_arrive=106971 t_visible=106971 pend_sq=2 digest=dbc891b74f3f9064
+  op 37 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=106971 t_arrive=109290 t_visible=109290 pend_sq=2 digest=f421b2af99e7bf11
+  op 38 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=109290 t_arrive=112428 t_visible=112428 pend_sq=2 digest=51ff8a16430d9744
+  op 39 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=112428 t_arrive=114747 t_visible=114747 pend_sq=2 digest=c004454de8ff40b7
+  op 40 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=114747 t_arrive=117885 t_visible=117885 pend_sq=2 digest=3cc938e79ba3eb72
+  op 41 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=117885 t_arrive=120204 t_visible=120204 pend_sq=2 digest=fc04e8e44c8de23d
+  op 42 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=120204 t_arrive=123342 t_visible=123342 pend_sq=2 digest=3d9ddaaf4f0ef512
+  op 43 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=123342 t_arrive=125661 t_visible=125661 pend_sq=2 digest=5b8026400ab7eff8
+  op 44 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=125661 t_arrive=128799 t_visible=128799 pend_sq=2 digest=73d55ec2edae4c8c
+  op 45 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=128799 t_arrive=131118 t_visible=131118 pend_sq=2 digest=ae61669705677b37
+  op 46 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=131118 t_arrive=134256 t_visible=134256 pend_sq=2 digest=74bd2057bcbed7f0
+  op 47 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=134256 t_arrive=136575 t_visible=136575 pend_sq=2 digest=2344ab4ddbf20626
+  op 48 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=136575 t_arrive=139713 t_visible=139713 pend_sq=2 digest=1a93718f27ddfa59
+  op 49 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=139713 t_arrive=142032 t_visible=142032 pend_sq=2 digest=eb47683218bfe74f
+  op 50 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=142032 t_arrive=145170 t_visible=145170 pend_sq=2 digest=ac56605a9aceef1d
+  op 51 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=145170 t_arrive=147489 t_visible=147489 pend_sq=2 digest=43466336ad78a7d0
+  op 52 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=147489 t_arrive=150627 t_visible=150627 pend_sq=2 digest=3a56f495c84b795a
+  op 53 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=150627 t_arrive=152946 t_visible=152946 pend_sq=2 digest=3098057506277e38
+  op 54 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=152946 t_arrive=156084 t_visible=156084 pend_sq=2 digest=7b71421654f640d6
+  op 55 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=156084 t_arrive=158403 t_visible=158403 pend_sq=2 digest=b2feee92e920424e
+  op 56 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=158403 t_arrive=161541 t_visible=161541 pend_sq=2 digest=4f8853a091b8c2af
+  op 57 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=161541 t_arrive=163860 t_visible=163860 pend_sq=2 digest=786a94d8f827775b
+  op 58 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=163860 t_arrive=166998 t_visible=166998 pend_sq=2 digest=4f011632e68cb08b
+  op 59 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=166998 t_arrive=169317 t_visible=169317 pend_sq=2 digest=4a66a412636d1899
+  op 60 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=169317 t_arrive=172455 t_visible=172455 pend_sq=2 digest=6ea1493ad396ed09
+  op 61 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=172455 t_arrive=174774 t_visible=174774 pend_sq=2 digest=3f11bea26c6d61d3
+  op 62 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=174774 t_arrive=177912 t_visible=177912 pend_sq=2 digest=19873b58ee48dcae
+  op 63 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=177912 t_arrive=180231 t_visible=180231 pend_sq=2 digest=c1ff4158a47c0531
+  op 64 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=180231 t_arrive=183369 t_visible=183369 pend_sq=2 digest=1ed603a0b3e8de4d
+  op 65 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=183369 t_arrive=185688 t_visible=185688 pend_sq=2 digest=8395d93b4f447064
+  op 66 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=185688 t_arrive=188826 t_visible=188826 pend_sq=2 digest=475db8bd5a09b0ef
+  op 67 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=188826 t_arrive=191145 t_visible=191145 pend_sq=2 digest=abc8de4db0b9bd20
+  op 68 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=191145 t_arrive=194283 t_visible=194283 pend_sq=2 digest=4a25add29db1b5ef
+  op 69 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=194283 t_arrive=196602 t_visible=196602 pend_sq=2 digest=11fecd3e735dca34
+  op 70 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=196602 t_arrive=199740 t_visible=199740 pend_sq=2 digest=05ac3985222fb9f2
+  op 71 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=199740 t_arrive=202059 t_visible=202059 pend_sq=2 digest=ce1a49c4ab0d43b0
+  op 72 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=202059 t_arrive=205197 t_visible=205197 pend_sq=2 digest=2da4ceb2d2c9431c
+  op 73 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=205197 t_arrive=207516 t_visible=207516 pend_sq=2 digest=f9652544116f33da
+  op 74 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=207516 t_arrive=210654 t_visible=210654 pend_sq=2 digest=84e6c6c3bf4765c5
+  op 75 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=210654 t_arrive=212973 t_visible=212973 pend_sq=2 digest=9763410c287d40e2
+  op 76 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=212973 t_arrive=216111 t_visible=216111 pend_sq=2 digest=cbcae41f94bd3fe0
+  op 77 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=216111 t_arrive=218430 t_visible=218430 pend_sq=2 digest=be9de5360ba43f95
+  op 78 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=218430 t_arrive=221568 t_visible=221568 pend_sq=2 digest=c9ff8dcc0a17d060
+  op 79 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=221568 t_arrive=223887 t_visible=223887 pend_sq=2 digest=9821a4516f4998aa
+  op 80 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=223887 t_arrive=227025 t_visible=227025 pend_sq=2 digest=88072915c608567d
+  op 81 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=227025 t_arrive=229344 t_visible=229344 pend_sq=2 digest=d54a169d4b26f237
+  op 82 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=229344 t_arrive=232482 t_visible=232482 pend_sq=2 digest=76b896eb20c3565a
+  op 83 head    rows=1 mode=0 rounds=1 bytes=[6,6] wrs=2 sig=2 gate=0 t_post=232482 t_arrive=233982 t_visible=233982 pend_sq=0 digest=516442878400fb80
+{"case":"nominal","one_round":1,"embed_local":1,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":1433606,"bytes_link1":1433606,"wrs":166,"signaled":166,"gate_blocks":0,"t_end_ns":239164,"events":498,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+  op  0 embed   rows=1 mode=5 rounds=0 bytes=[0,0] wrs=0 sig=0 gate=0 t_post=0 t_arrive=0 t_visible=0 pend_sq=0 digest=c7f3be5798692bdb
+  op  1 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=0 t_arrive=2319 t_visible=2319 pend_sq=2 digest=e13603498bd2be76
+  op  2 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=2319 t_arrive=5457 t_visible=5457 pend_sq=2 digest=b80bac153ad7d847
+  op  3 engram  rows=1 mode=6 rounds=1 bytes=[102400,102400] wrs=2 sig=2 gate=0 t_post=5457 t_arrive=15149 t_visible=15149 pend_sq=2 digest=f5b9c8f6de2a0cf8
+  op  4 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=15149 t_arrive=17468 t_visible=17468 pend_sq=2 digest=1f442623189f20e0
+  op  5 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=17468 t_arrive=20606 t_visible=20606 pend_sq=2 digest=ad6ce0e395811020
+  op  6 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=20606 t_arrive=22925 t_visible=22925 pend_sq=2 digest=5d53ea7e7bf9c288
+  op  7 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=22925 t_arrive=26063 t_visible=26063 pend_sq=2 digest=00fb2e060db674c5
+  op  8 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=26063 t_arrive=28382 t_visible=28382 pend_sq=2 digest=ab24c2fe5aa17a56
+  op  9 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=28382 t_arrive=31520 t_visible=31520 pend_sq=2 digest=966b825df92c7e9f
+  op 10 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=31520 t_arrive=33839 t_visible=33839 pend_sq=2 digest=c8607dc9213da89f
+  op 11 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=33839 t_arrive=36977 t_visible=36977 pend_sq=2 digest=bcc41f74fa9a2e68
+  op 12 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=36977 t_arrive=39296 t_visible=39296 pend_sq=2 digest=9215b2dbfbc18a02
+  op 13 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=39296 t_arrive=42434 t_visible=42434 pend_sq=2 digest=0363694dbe8132eb
+  op 14 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=42434 t_arrive=44753 t_visible=44753 pend_sq=2 digest=37d84817c29673b0
+  op 15 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=44753 t_arrive=47891 t_visible=47891 pend_sq=2 digest=812496a36da2235a
+  op 16 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=47891 t_arrive=50210 t_visible=50210 pend_sq=2 digest=5014d94241e7c34b
+  op 17 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=50210 t_arrive=53348 t_visible=53348 pend_sq=2 digest=b29ef903326fe0b8
+  op 18 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=53348 t_arrive=55667 t_visible=55667 pend_sq=2 digest=443080f538ec3bea
+  op 19 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=55667 t_arrive=58805 t_visible=58805 pend_sq=2 digest=fe2d636f4abf0eb8
+  op 20 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=58805 t_arrive=61124 t_visible=61124 pend_sq=2 digest=5e59308ea0fd9fdc
+  op 21 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=61124 t_arrive=64262 t_visible=64262 pend_sq=2 digest=b83641fa87c380ef
+  op 22 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=64262 t_arrive=66581 t_visible=66581 pend_sq=2 digest=23162c5821e561d2
+  op 23 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=66581 t_arrive=69719 t_visible=69719 pend_sq=2 digest=935d55a8beec37a7
+  op 24 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=69719 t_arrive=72038 t_visible=72038 pend_sq=2 digest=41127fe4d6b2f3a7
+  op 25 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=72038 t_arrive=75176 t_visible=75176 pend_sq=2 digest=98b6f3cc3c040e14
+  op 26 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=75176 t_arrive=77495 t_visible=77495 pend_sq=2 digest=3c80fab12c120dc8
+  op 27 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=77495 t_arrive=80633 t_visible=80633 pend_sq=2 digest=91892a019ef763a5
+  op 28 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=80633 t_arrive=82952 t_visible=82952 pend_sq=2 digest=1cdbb4e822a1c290
+  op 29 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=82952 t_arrive=86090 t_visible=86090 pend_sq=2 digest=1646ecf26a5c9c0e
+  op 30 engram  rows=1 mode=6 rounds=1 bytes=[102400,102400] wrs=2 sig=2 gate=0 t_post=86090 t_arrive=95782 t_visible=95782 pend_sq=2 digest=26d3387cdcdd3e6e
+  op 31 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=95782 t_arrive=98101 t_visible=98101 pend_sq=2 digest=acd0bd98994202d3
+  op 32 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=98101 t_arrive=101239 t_visible=101239 pend_sq=2 digest=6b6f22fef192fda7
+  op 33 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=101239 t_arrive=103558 t_visible=103558 pend_sq=2 digest=2a752b7add74e3e4
+  op 34 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=103558 t_arrive=106696 t_visible=106696 pend_sq=2 digest=c5fb67369379662a
+  op 35 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=106696 t_arrive=109015 t_visible=109015 pend_sq=2 digest=1bbda0bec23452d4
+  op 36 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=109015 t_arrive=112153 t_visible=112153 pend_sq=2 digest=dbc891b74f3f9064
+  op 37 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=112153 t_arrive=114472 t_visible=114472 pend_sq=2 digest=f421b2af99e7bf11
+  op 38 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=114472 t_arrive=117610 t_visible=117610 pend_sq=2 digest=51ff8a16430d9744
+  op 39 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=117610 t_arrive=119929 t_visible=119929 pend_sq=2 digest=c004454de8ff40b7
+  op 40 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=119929 t_arrive=123067 t_visible=123067 pend_sq=2 digest=3cc938e79ba3eb72
+  op 41 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=123067 t_arrive=125386 t_visible=125386 pend_sq=2 digest=fc04e8e44c8de23d
+  op 42 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=125386 t_arrive=128524 t_visible=128524 pend_sq=2 digest=3d9ddaaf4f0ef512
+  op 43 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=128524 t_arrive=130843 t_visible=130843 pend_sq=2 digest=5b8026400ab7eff8
+  op 44 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=130843 t_arrive=133981 t_visible=133981 pend_sq=2 digest=73d55ec2edae4c8c
+  op 45 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=133981 t_arrive=136300 t_visible=136300 pend_sq=2 digest=ae61669705677b37
+  op 46 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=136300 t_arrive=139438 t_visible=139438 pend_sq=2 digest=74bd2057bcbed7f0
+  op 47 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=139438 t_arrive=141757 t_visible=141757 pend_sq=2 digest=2344ab4ddbf20626
+  op 48 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=141757 t_arrive=144895 t_visible=144895 pend_sq=2 digest=1a93718f27ddfa59
+  op 49 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=144895 t_arrive=147214 t_visible=147214 pend_sq=2 digest=eb47683218bfe74f
+  op 50 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=147214 t_arrive=150352 t_visible=150352 pend_sq=2 digest=ac56605a9aceef1d
+  op 51 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=150352 t_arrive=152671 t_visible=152671 pend_sq=2 digest=43466336ad78a7d0
+  op 52 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=152671 t_arrive=155809 t_visible=155809 pend_sq=2 digest=3a56f495c84b795a
+  op 53 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=155809 t_arrive=158128 t_visible=158128 pend_sq=2 digest=3098057506277e38
+  op 54 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=158128 t_arrive=161266 t_visible=161266 pend_sq=2 digest=7b71421654f640d6
+  op 55 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=161266 t_arrive=163585 t_visible=163585 pend_sq=2 digest=b2feee92e920424e
+  op 56 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=163585 t_arrive=166723 t_visible=166723 pend_sq=2 digest=4f8853a091b8c2af
+  op 57 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=166723 t_arrive=169042 t_visible=169042 pend_sq=2 digest=786a94d8f827775b
+  op 58 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=169042 t_arrive=172180 t_visible=172180 pend_sq=2 digest=4f011632e68cb08b
+  op 59 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=172180 t_arrive=174499 t_visible=174499 pend_sq=2 digest=4a66a412636d1899
+  op 60 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=174499 t_arrive=177637 t_visible=177637 pend_sq=2 digest=6ea1493ad396ed09
+  op 61 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=177637 t_arrive=179956 t_visible=179956 pend_sq=2 digest=3f11bea26c6d61d3
+  op 62 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=179956 t_arrive=183094 t_visible=183094 pend_sq=2 digest=19873b58ee48dcae
+  op 63 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=183094 t_arrive=185413 t_visible=185413 pend_sq=2 digest=c1ff4158a47c0531
+  op 64 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=185413 t_arrive=188551 t_visible=188551 pend_sq=2 digest=1ed603a0b3e8de4d
+  op 65 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=188551 t_arrive=190870 t_visible=190870 pend_sq=2 digest=8395d93b4f447064
+  op 66 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=190870 t_arrive=194008 t_visible=194008 pend_sq=2 digest=475db8bd5a09b0ef
+  op 67 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=194008 t_arrive=196327 t_visible=196327 pend_sq=2 digest=abc8de4db0b9bd20
+  op 68 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=196327 t_arrive=199465 t_visible=199465 pend_sq=2 digest=4a25add29db1b5ef
+  op 69 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=199465 t_arrive=201784 t_visible=201784 pend_sq=2 digest=11fecd3e735dca34
+  op 70 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=201784 t_arrive=204922 t_visible=204922 pend_sq=2 digest=05ac3985222fb9f2
+  op 71 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=204922 t_arrive=207241 t_visible=207241 pend_sq=2 digest=ce1a49c4ab0d43b0
+  op 72 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=207241 t_arrive=210379 t_visible=210379 pend_sq=2 digest=2da4ceb2d2c9431c
+  op 73 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=210379 t_arrive=212698 t_visible=212698 pend_sq=2 digest=f9652544116f33da
+  op 74 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=212698 t_arrive=215836 t_visible=215836 pend_sq=2 digest=84e6c6c3bf4765c5
+  op 75 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=215836 t_arrive=218155 t_visible=218155 pend_sq=2 digest=9763410c287d40e2
+  op 76 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=218155 t_arrive=221293 t_visible=221293 pend_sq=2 digest=cbcae41f94bd3fe0
+  op 77 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=221293 t_arrive=223612 t_visible=223612 pend_sq=2 digest=be9de5360ba43f95
+  op 78 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=223612 t_arrive=226750 t_visible=226750 pend_sq=2 digest=c9ff8dcc0a17d060
+  op 79 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=226750 t_arrive=229069 t_visible=229069 pend_sq=2 digest=9821a4516f4998aa
+  op 80 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=229069 t_arrive=232207 t_visible=232207 pend_sq=2 digest=88072915c608567d
+  op 81 attn    rows=1 mode=5 rounds=1 bytes=[10240,10240] wrs=2 sig=2 gate=0 t_post=232207 t_arrive=234526 t_visible=234526 pend_sq=2 digest=d54a169d4b26f237
+  op 82 ffn     rows=1 mode=6 rounds=1 bytes=[20480,20480] wrs=2 sig=2 gate=0 t_post=234526 t_arrive=237664 t_visible=237664 pend_sq=2 digest=76b896eb20c3565a
+  op 83 head    rows=1 mode=0 rounds=1 bytes=[6,6] wrs=2 sig=2 gate=0 t_post=237664 t_arrive=239164 t_visible=239164 pend_sq=0 digest=516442878400fb80
+{"case":"nominal","one_round":0,"embed_local":0,"rows":2,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":2682956,"bytes_link1":2682828,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":343586,"events":516,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":0,"rows":2,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":2887692,"bytes_link1":2887692,"wrs":168,"signaled":168,"gate_blocks":0,"t_end_ns":356966,"events":504,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":1,"rows":2,"layers":40,"slots":8,"ops":84,"rounds":85,"bytes_link0":2662476,"bytes_link1":2662348,"wrs":170,"signaled":166,"gate_blocks":0,"t_end_ns":340448,"events":510,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":1,"rows":2,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":2867212,"bytes_link1":2867212,"wrs":166,"signaled":166,"gate_blocks":0,"t_end_ns":353828,"events":498,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":0,"rows":4,"layers":40,"slots":8,"ops":84,"rounds":126,"bytes_link0":3728664,"bytes_link1":3726104,"wrs":252,"signaled":168,"gate_blocks":0,"t_end_ns":487255,"events":756,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":0,"rows":4,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":5775384,"bytes_link1":5775384,"wrs":180,"signaled":180,"gate_blocks":0,"t_end_ns":538821,"events":540,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":1,"rows":4,"layers":40,"slots":8,"ops":84,"rounds":125,"bytes_link0":3687704,"bytes_link1":3685144,"wrs":250,"signaled":166,"gate_blocks":0,"t_end_ns":482479,"events":750,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":1,"rows":4,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":5734424,"bytes_link1":5734424,"wrs":178,"signaled":178,"gate_blocks":0,"t_end_ns":534045,"events":534,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":167,"bytes_link0":6337008,"bytes_link1":6334256,"wrs":346,"signaled":184,"gate_blocks":0,"t_end_ns":724847,"events":1038,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":11550768,"bytes_link1":11550768,"wrs":180,"signaled":180,"gate_blocks":0,"t_end_ns":951724,"events":540,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":1,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":165,"bytes_link0":6282352,"bytes_link1":6279664,"wrs":342,"signaled":182,"gate_blocks":0,"t_end_ns":717475,"events":1026,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":1,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":11468848,"bytes_link1":11468848,"wrs":178,"signaled":178,"gate_blocks":0,"t_end_ns":943671,"events":534,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":0,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":21,"bytes_link0":2021024,"bytes_link1":2020768,"wrs":54,"signaled":28,"gate_blocks":0,"t_end_ns":144048,"events":162,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":0,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":11,"bytes_link0":3768416,"bytes_link1":3768416,"wrs":52,"signaled":52,"gate_blocks":0,"t_end_ns":141022,"events":156,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":1,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":19,"bytes_link0":1911776,"bytes_link1":1911520,"wrs":50,"signaled":26,"gate_blocks":0,"t_end_ns":132304,"events":150,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":1,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":10,"bytes_link0":3604576,"bytes_link1":3604576,"wrs":50,"signaled":50,"gate_blocks":0,"t_end_ns":126415,"events":150,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":0,"rows":64,"layers":1,"slots":4,"ops":4,"rounds":10,"bytes_link0":1529632,"bytes_link1":1529568,"wrs":26,"signaled":22,"gate_blocks":0,"t_end_ns":111160,"events":78,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":0,"rows":64,"layers":1,"slots":4,"ops":4,"rounds":7,"bytes_link0":2621824,"bytes_link1":2621824,"wrs":32,"signaled":32,"gate_blocks":0,"t_end_ns":62956,"events":96,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":0,"embed_local":1,"rows":64,"layers":1,"slots":4,"ops":4,"rounds":8,"bytes_link0":1092704,"bytes_link1":1092640,"wrs":22,"signaled":20,"gate_blocks":0,"t_end_ns":73202,"events":66,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"nominal","one_round":1,"embed_local":1,"rows":64,"layers":1,"slots":4,"ops":4,"rounds":6,"bytes_link0":1966464,"bytes_link1":1966464,"wrs":24,"signaled":24,"gate_blocks":0,"t_end_ns":48349,"events":72,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"asym","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":167,"bytes_link0":6337008,"bytes_link1":6334256,"wrs":346,"signaled":184,"gate_blocks":0,"t_end_ns":5797310,"events":1038,"max_skew":1,"errors":0,"ok":1}
+  early_data=122 early_validated=122
+{"case":"asym","one_round":1,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":11550768,"bytes_link1":11550768,"wrs":180,"signaled":180,"gate_blocks":0,"t_end_ns":7614002,"events":540,"max_skew":1,"errors":0,"ok":1}
+  early_data=122 early_validated=122
+{"case":"asym","one_round":0,"embed_local":1,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":165,"bytes_link0":6282352,"bytes_link1":6279664,"wrs":342,"signaled":182,"gate_blocks":0,"t_end_ns":5738332,"events":1026,"max_skew":1,"errors":0,"ok":1}
+  early_data=120 early_validated=120
+{"case":"asym","one_round":1,"embed_local":1,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":11468848,"bytes_link1":11468848,"wrs":178,"signaled":178,"gate_blocks":0,"t_end_ns":7549574,"events":534,"max_skew":1,"errors":0,"ok":1}
+  early_data=120 early_validated=120
+{"case":"asym","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":1890490,"events":516,"max_skew":1,"errors":0,"ok":1}
+  early_data=122 early_validated=122
+{"case":"asym","one_round":1,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":1443846,"bytes_link1":1443846,"wrs":168,"signaled":168,"gate_blocks":0,"t_end_ns":1932028,"events":504,"max_skew":1,"errors":0,"ok":1}
+  early_data=122 early_validated=122
+{"case":"asym","one_round":0,"embed_local":1,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":85,"bytes_link0":1331206,"bytes_link1":1331206,"wrs":170,"signaled":166,"gate_blocks":0,"t_end_ns":1871937,"events":510,"max_skew":1,"errors":0,"ok":1}
+  early_data=120 early_validated=120
+{"case":"asym","one_round":1,"embed_local":1,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":1433606,"bytes_link1":1433606,"wrs":166,"signaled":166,"gate_blocks":0,"t_end_ns":1913475,"events":498,"max_skew":1,"errors":0,"ok":1}
+  early_data=120 early_validated=120
+{"case":"adversarial","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":3357187,"events":516,"max_skew":1,"errors":0,"ok":1}
+  early_data=12 early_validated=12
+{"case":"adversarial","one_round":1,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":1443846,"bytes_link1":1443846,"wrs":168,"signaled":168,"gate_blocks":0,"t_end_ns":3253664,"events":504,"max_skew":1,"errors":0,"ok":1}
+  early_data=15 early_validated=15
+{"case":"adversarial","one_round":0,"embed_local":1,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":85,"bytes_link0":1331206,"bytes_link1":1331206,"wrs":170,"signaled":166,"gate_blocks":0,"t_end_ns":3184003,"events":510,"max_skew":1,"errors":0,"ok":1}
+  early_data=11 early_validated=11
+{"case":"adversarial","one_round":1,"embed_local":1,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":1433606,"bytes_link1":1433606,"wrs":166,"signaled":166,"gate_blocks":0,"t_end_ns":3184033,"events":498,"max_skew":1,"errors":0,"ok":1}
+  early_data=10 early_validated=10
+{"case":"adversarial","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":167,"bytes_link0":6337008,"bytes_link1":6334256,"wrs":346,"signaled":184,"gate_blocks":0,"t_end_ns":6598323,"events":1038,"max_skew":1,"errors":0,"ok":1}
+  early_data=9 early_validated=9
+{"case":"adversarial","one_round":1,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":84,"bytes_link0":11550768,"bytes_link1":11550768,"wrs":180,"signaled":180,"gate_blocks":0,"t_end_ns":3986408,"events":540,"max_skew":1,"errors":0,"ok":1}
+  early_data=3 early_validated=3
+{"case":"adversarial","one_round":0,"embed_local":1,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":165,"bytes_link0":6282352,"bytes_link1":6279664,"wrs":342,"signaled":182,"gate_blocks":0,"t_end_ns":6575994,"events":1026,"max_skew":1,"errors":0,"ok":1}
+  early_data=15 early_validated=15
+{"case":"adversarial","one_round":1,"embed_local":1,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":83,"bytes_link0":11468848,"bytes_link1":11468848,"wrs":178,"signaled":178,"gate_blocks":0,"t_end_ns":3893237,"events":534,"max_skew":1,"errors":0,"ok":1}
+  early_data=3 early_validated=3
+{"case":"adversarial","one_round":0,"embed_local":0,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":21,"bytes_link0":2021024,"bytes_link1":2020768,"wrs":54,"signaled":28,"gate_blocks":0,"t_end_ns":923923,"events":162,"max_skew":1,"errors":0,"ok":1}
+  early_data=1 early_validated=1
+{"case":"adversarial","one_round":1,"embed_local":0,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":11,"bytes_link0":3768416,"bytes_link1":3768416,"wrs":52,"signaled":52,"gate_blocks":0,"t_end_ns":540542,"events":156,"max_skew":1,"errors":0,"ok":1}
+  early_data=0 early_validated=0
+{"case":"adversarial","one_round":0,"embed_local":1,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":19,"bytes_link0":1911776,"bytes_link1":1911520,"wrs":50,"signaled":26,"gate_blocks":0,"t_end_ns":865751,"events":150,"max_skew":1,"errors":0,"ok":1}
+  early_data=1 early_validated=1
+{"case":"adversarial","one_round":1,"embed_local":1,"rows":16,"layers":4,"slots":4,"ops":11,"rounds":10,"bytes_link0":3604576,"bytes_link1":3604576,"wrs":50,"signaled":50,"gate_blocks":0,"t_end_ns":517584,"events":150,"max_skew":1,"errors":0,"ok":1}
+  early_data=1 early_validated=1
+{"case":"credit","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":2,"ops":84,"rounds":167,"bytes_link0":6337008,"bytes_link1":6334256,"wrs":346,"signaled":184,"gate_blocks":0,"t_end_ns":14493540,"events":1038,"max_skew":1,"errors":0,"ok":1}
+  early_data=82 early_validated=82
+{"case":"credit","one_round":1,"embed_local":0,"rows":8,"layers":40,"slots":2,"ops":84,"rounds":84,"bytes_link0":11550768,"bytes_link1":11550768,"wrs":180,"signaled":180,"gate_blocks":567,"t_end_ns":19035148,"events":540,"max_skew":1,"errors":0,"ok":1}
+  early_data=163 early_validated=163
+{"case":"credit","one_round":0,"embed_local":1,"rows":8,"layers":40,"slots":2,"ops":84,"rounds":165,"bytes_link0":6282352,"bytes_link1":6279664,"wrs":342,"signaled":182,"gate_blocks":0,"t_end_ns":14346092,"events":1026,"max_skew":1,"errors":0,"ok":1}
+  early_data=81 early_validated=81
+{"case":"credit","one_round":1,"embed_local":1,"rows":8,"layers":40,"slots":2,"ops":84,"rounds":83,"bytes_link0":11468848,"bytes_link1":11468848,"wrs":178,"signaled":178,"gate_blocks":560,"t_end_ns":18874076,"events":534,"max_skew":1,"errors":0,"ok":1}
+  early_data=161 early_validated=161
+{"case":"credit","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":2,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":783,"t_end_ns":4726311,"events":516,"max_skew":1,"errors":0,"ok":1}
+  early_data=161 early_validated=161
+{"case":"credit","one_round":1,"embed_local":0,"rows":1,"layers":40,"slots":2,"ops":84,"rounds":84,"bytes_link0":1443846,"bytes_link1":1443846,"wrs":168,"signaled":168,"gate_blocks":801,"t_end_ns":4830153,"events":504,"max_skew":1,"errors":0,"ok":1}
+  early_data=163 early_validated=163
+{"case":"credit","one_round":0,"embed_local":1,"rows":1,"layers":40,"slots":2,"ops":84,"rounds":85,"bytes_link0":1331206,"bytes_link1":1331206,"wrs":170,"signaled":166,"gate_blocks":773,"t_end_ns":4679927,"events":510,"max_skew":1,"errors":0,"ok":1}
+  early_data=159 early_validated=159
+{"case":"credit","one_round":1,"embed_local":1,"rows":1,"layers":40,"slots":2,"ops":84,"rounds":83,"bytes_link0":1433606,"bytes_link1":1433606,"wrs":166,"signaled":166,"gate_blocks":791,"t_end_ns":4783769,"events":498,"max_skew":1,"errors":0,"ok":1}
+  early_data=161 early_validated=161
+{"case":"early","one_round":0,"embed_local":0,"rows":1,"layers":1,"slots":4,"ops":6,"rounds":7,"bytes_link0":706598,"bytes_link1":706534,"wrs":20,"signaled":20,"gate_blocks":0,"t_end_ns":371271,"events":60,"max_skew":1,"errors":0,"ok":1}
+  early_data=3 early_validated=3
+{"case":"early","one_round":1,"embed_local":0,"rows":1,"layers":1,"slots":4,"ops":6,"rounds":6,"bytes_link0":1361926,"bytes_link1":1361926,"wrs":18,"signaled":18,"gate_blocks":0,"t_end_ns":336687,"events":54,"max_skew":1,"errors":0,"ok":1}
+  early_data=2 early_validated=2
+{"case":"early","one_round":0,"embed_local":1,"rows":1,"layers":1,"slots":4,"ops":6,"rounds":7,"bytes_link0":706598,"bytes_link1":706534,"wrs":20,"signaled":20,"gate_blocks":0,"t_end_ns":371271,"events":60,"max_skew":1,"errors":0,"ok":1}
+  early_data=3 early_validated=3
+{"case":"early","one_round":1,"embed_local":1,"rows":1,"layers":1,"slots":4,"ops":6,"rounds":6,"bytes_link0":1361926,"bytes_link1":1361926,"wrs":18,"signaled":18,"gate_blocks":0,"t_end_ns":336687,"events":54,"max_skew":1,"errors":0,"ok":1}
+  early_data=2 early_validated=2
+
+# break-even: one-round instead of two-round, per link, extra bytes and the
+# round latency L below which the extra wire time would cost more than the round
+rows op      mode_actual rounds bytes_actual bytes_1round extra_bytes L*@12.5GB/s L*@25GB/s L*@50GB/s
+1    engram  3           2      51200        102400        51200       4096.00    2048.00   1024.00
+2    engram  3           2      102432       204800        102368      8189.44    4094.72   2047.36
+3    engram  3           2      153600       307200        153600      12288.00   6144.00   3072.00
+4    engram  3           2      204800       409600        204800      16384.00   8192.00   4096.00
+4    ffn     3           2      40992        81920         40928       3274.24    1637.12   818.56
+6    engram  3           2      307200       614400        307200      24576.00   12288.00  6144.00
+6    ffn     3           2      61440        122880        61440       4915.20    2457.60   1228.80
+7    embed   7           2      47808        71680         23872       1909.76    954.88    477.44
+7    engram  3           2      358400       716800        358400      28672.00   14336.00  7168.00
+7    attn    7           2      47808        71680         23872       1909.76    954.88    477.44
+7    ffn     3           2      71712        143360        71648       5731.84    2865.92   1432.96
+8    embed   7           2      54656        81920         27264       2181.12    1090.56   545.28
+8    engram  3           2      409632       819200        409568      32765.44   16382.72  8191.36
+8    attn    7           2      54656        81920         27264       2181.12    1090.56   545.28
+8    ffn     3           2      81920        163840        81920       6553.60    3276.80   1638.40
+16   embed   7           2      109248       163840        54592       4367.36    2183.68   1091.84
+16   engram  3           2      819200       1638400       819200      65536.00   32768.00  16384.00
+16   attn    7           2      109248       163840        54592       4367.36    2183.68   1091.84
+16   ffn     3           2      163872       327680        163808      13104.64   6552.32   3276.16
+{"case":"control-wire","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":236301,"events":516,"max_skew":1,"errors":3,"ok":0}
+  early_data=0 early_validated=0
+  ERROR rx bytes differ from the peer's partial (rank 1 op 0 link 0)
+  ERROR published bytes differ from the canonical reference (rank 1 op 0 embed)
+  ERROR ranks published different bytes
+CONTROL wire       rows=1  slots=8 detected=3 expected=1 verdict=PASS
+{"case":"control-order","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":236301,"events":516,"max_skew":1,"errors":3,"ok":0}
+  early_data=0 early_validated=0
+  ERROR published bytes differ from the canonical reference (rank 0 op 2 ffn)
+  ERROR ranks published different bytes
+  ERROR ranks published different bytes
+CONTROL order      rows=1  slots=8 detected=3 expected=1 verdict=PASS
+{"case":"control-bf16wire","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":8,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":236301,"events":516,"max_skew":1,"errors":5,"ok":0}
+  early_data=0 early_validated=0
+  ERROR rx bytes differ from the peer's partial (rank 0 op 2 link 0)
+  ERROR published bytes differ from the canonical reference (rank 0 op 2 ffn)
+  ERROR published bytes differ from the canonical reference (rank 1 op 2 ffn)
+  ERROR rx bytes differ from the peer's partial (rank 2 op 2 link 1)
+  ERROR published bytes differ from the canonical reference (rank 2 op 2 ffn)
+CONTROL bf16wire   rows=1  slots=8 detected=5 expected=1 verdict=PASS
+{"case":"control-skip","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":21,"bytes_link0":1037920,"bytes_link1":1037472,"wrs":48,"signaled":28,"gate_blocks":0,"t_end_ns":100350,"events":144,"max_skew":1,"errors":20,"ok":0}
+  early_data=0 early_validated=0
+  ERROR rx/inline accept status 14 rank 2 lane 0
+  ERROR rx/inline accept status 14 rank 2 lane 0
+  ERROR rx/inline accept status 14 rank 1 lane 0
+  ERROR rx/inline accept status 14 rank 0 lane 0
+  ERROR deadlock: ranks blocked with no wire or completion event pending: [rank 0 op 10 phase 2 seq 10 slot 2] L0{seq 10 dmask 1 dbytes 27328 done 1 p2mask 0 p2done 0} L1{seq 10 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} [rank 1 op 10 phase 2 seq 10 slot 2] L0{seq 10 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} L1{seq 10 dmask 2 dbytes 27328 done 1 p2mask 0 p2done 0} [rank 2 op 11 phase 2 seq 10 slot 2] L0{seq 10 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} L1{seq 10 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0}
+  ERROR rank did not finish the program
+  ERROR sequence count mismatch
+  ERROR inline sequence count mismatch
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR mode mismatch
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR mode mismatch
+  ERROR per-link bytes differ from the v8 shard model
+CONTROL skip       rows=8  slots=8 detected=20 expected=1 verdict=PASS
+{"case":"control-earlypub","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":8,"ops":84,"rounds":167,"bytes_link0":6337008,"bytes_link1":6334256,"wrs":346,"signaled":184,"gate_blocks":0,"t_end_ns":724835,"events":1038,"max_skew":1,"errors":20,"ok":0}
+  early_data=0 early_validated=0
+  ERROR published bytes differ from the canonical reference (rank 2 op 0 embed)
+  ERROR published bytes differ from the canonical reference (rank 1 op 0 embed)
+  ERROR published bytes differ from the canonical reference (rank 0 op 0 embed)
+  ERROR rx/inline accept status 15 rank 1 lane 0
+  ERROR rx/inline accept status 15 rank 0 lane 0
+  ERROR rx/inline accept status 15 rank 1 lane 0
+  ERROR rx/inline accept status 15 rank 2 lane 0
+  ERROR rx/inline accept status 15 rank 2 lane 0
+  ERROR rx/inline accept status 15 rank 0 lane 0
+  ERROR published bytes differ from the canonical reference (rank 2 op 1 attn)
+  ERROR published bytes differ from the canonical reference (rank 0 op 1 attn)
+  ERROR published bytes differ from the canonical reference (rank 1 op 1 attn)
+  ERROR rx/inline accept status 15 rank 0 lane 0
+  ERROR rx/inline accept status 15 rank 1 lane 0
+  ERROR rx/inline accept status 15 rank 2 lane 0
+  ERROR rx/inline accept status 15 rank 2 lane 0
+  ERROR rx/inline accept status 15 rank 0 lane 0
+  ERROR rx/inline accept status 15 rank 1 lane 0
+  ERROR published bytes differ from the canonical reference (rank 1 op 2 ffn)
+  ERROR published bytes differ from the canonical reference (rank 2 op 2 ffn)
+CONTROL earlypub   rows=8  slots=8 detected=20 expected=1 verdict=PASS
+{"case":"control-nogate","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":1,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":4726311,"events":516,"max_skew":1,"errors":20,"ok":0}
+  early_data=82 early_validated=82
+  ERROR source slot overwritten while a WR was in flight (rank 0 seq 0)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 0 link 0)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 0 link 1)
+  ERROR published bytes differ from the canonical reference (rank 1 op 0 embed)
+  ERROR source slot overwritten while a WR was in flight (rank 0 seq 1)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 1 link 0)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 1 link 1)
+  ERROR published bytes differ from the canonical reference (rank 1 op 1 attn)
+  ERROR source slot overwritten while a WR was in flight (rank 0 seq 2)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 2 link 1)
+  ERROR published bytes differ from the canonical reference (rank 1 op 2 ffn)
+  ERROR source slot overwritten while a WR was in flight (rank 0 seq 4)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 4 link 0)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 4 link 1)
+  ERROR published bytes differ from the canonical reference (rank 1 op 4 attn)
+  ERROR source slot overwritten while a WR was in flight (rank 0 seq 5)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 5 link 0)
+  ERROR rx bytes differ from the peer's partial (rank 1 op 5 link 1)
+  ERROR published bytes differ from the canonical reference (rank 1 op 5 ffn)
+  ERROR source slot overwritten while a WR was in flight (rank 0 seq 6)
+CONTROL nogate     rows=1  slots=1 detected=20 expected=1 verdict=PASS
+{"case":"control-none","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":1,"ops":84,"rounds":0,"bytes_link0":0,"bytes_link1":0,"wrs":0,"signaled":0,"gate_blocks":1,"t_end_ns":0,"events":0,"max_skew":0,"errors":20,"ok":0}
+  early_data=0 early_validated=0
+  ERROR deadlock: ranks blocked with no wire or completion event pending: [rank 0 op 0 phase 0 seq 0 slot 0] L0{seq 18446744073709551615 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} L1{seq 18446744073709551615 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} [rank 1 op 0 phase 0 seq 0 slot 0] L0{seq 18446744073709551615 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} L1{seq 18446744073709551615 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} [rank 2 op 0 phase 0 seq 0 slot 0] L0{seq 18446744073709551615 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0} L1{seq 18446744073709551615 dmask 0 dbytes 0 done 0 p2mask 0 p2done 0}
+  ERROR rank did not finish the program
+  ERROR sequence count mismatch
+  ERROR inline sequence count mismatch
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR mode mismatch
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR mode mismatch
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR mode mismatch
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR per-link bytes differ from the v8 shard model
+  ERROR round count differs from the protocol
+  ERROR mode mismatch
+CONTROL none       rows=1  slots=1 detected=20 expected=1 verdict=PASS
+{"case":"control-nogate","one_round":0,"embed_local":0,"rows":8,"layers":40,"slots":2,"ops":84,"rounds":167,"bytes_link0":6337008,"bytes_link1":6334256,"wrs":346,"signaled":184,"gate_blocks":0,"t_end_ns":14493540,"events":1038,"max_skew":1,"errors":0,"ok":1}
+  early_data=82 early_validated=82
+CONTROL nogate     rows=8  slots=2 detected=0 expected=0 verdict=PASS
+{"case":"control-nogate","one_round":0,"embed_local":0,"rows":1,"layers":40,"slots":2,"ops":84,"rounds":86,"bytes_link0":1341446,"bytes_link1":1341446,"wrs":172,"signaled":168,"gate_blocks":0,"t_end_ns":4726311,"events":516,"max_skew":1,"errors":0,"ok":1}
+  early_data=82 early_validated=82
+CONTROL nogate     rows=1  slots=2 detected=0 expected=0 verdict=PASS
+
+PASS (0 failing checks)

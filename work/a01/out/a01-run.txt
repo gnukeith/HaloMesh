@@ -1,0 +1,515 @@
+A01 continuation prototype. ALL ACCEPTANCE DATA IS SYNTHETIC.
+No real drafter/target acceptance measurement exists in this lane.
+
+== self tests ==
+test_greedy_exactness
+  [PASS] greedy committed stream identical across all 8 policies
+  [PASS] sampled stream identical when the verify key omits step_id
+  [PASS] sampled stream DIVERGES when the key includes step_id (reference behaviour)
+test_rule_vs_bruteforce
+  [PASS] joint threshold rule attains the brute-force optimum at 5 lambda values
+test_censoring_unbiased
+    true hazard 0.2000 | censored-EKF 0.1988 | naive 1-A/J 0.4806
+    emitted-length estimate 3.340 vs uncensored truth 5.000 (bias -33.2%)
+  [PASS] censored EKF recovers the true hazard
+  [PASS] naive 1-accepted/used hazard is badly wrong
+  [PASS] emitted-length summary is biased low by censoring
+failures: 0
+
+# ALL ACCEPTANCE DATA IS SYNTHETIC. Rates are tokens per cost unit,
+# not tok/s. cost unit = one solo target verify row.
+# columns: tag,streams,policy,rate,tok/round,offered/round,used/round,rejected/round,tailsteps/round,trunk%,tail%,verify%,waste%,alarms,oracle_gap%
+
+# SECTION main: 5 synthetic domains x streams, central cost point
+coding_unfamiliar,1,bestFixedK,1.24653,1.8851,2.00,2.00,1.11,1.00,6.0,6.6,19.8,1.47,0,5.591097
+coding_unfamiliar,1,engine_rule,1.01468,2.0464,8.00,3.76,2.72,2.76,10.4,13.7,23.6,6.90,0,23.150788
+coding_unfamiliar,1,k_star,1.22993,2.0410,2.63,2.63,1.59,1.63,6.2,9.8,21.9,1.91,0,6.848711
+coding_unfamiliar,1,learned_theta0.30,1.21144,1.9555,8.00,1.92,0.97,0.92,13.0,5.7,18.1,8.73,66,8.248920
+coding_unfamiliar,1,learned_costaware_K8,1.21172,1.9511,8.00,1.91,0.95,0.91,13.0,5.6,18.0,8.76,69,8.227775
+coding_unfamiliar,1,learned_full,1.28472,1.9518,3.44,1.91,0.95,0.91,7.8,6.0,19.1,3.28,67,2.698559
+coding_unfamiliar,1,oracle_cal,1.31165,1.9558,3.00,1.82,0.86,0.82,7.4,5.5,18.9,2.74,0,0.659396
+coding_unfamiliar,1,oracle_matchedcap,1.32035,1.9521,3.00,1.76,0.81,0.76,7.4,5.2,18.7,2.77,0,0.000000
+coding_unfamiliar,1,oracle,1.32035,1.9521,3.00,1.76,0.81,0.76,7.4,5.2,18.7,2.77,0,0.000000
+#   coding_unfamiliar S=1 | bestFixedK=2 | oracle best cap=3 | learned mean offer=3.44
+#   vs bestFixedK: engine_rule -18.6%  k_star -1.3%  learned_theta0.30 -2.8%  learned_costaware -2.8%  learned_full +3.1%  | stop-gap at matched cap -2.7%
+coding_unfamiliar,2,bestFixedK,1.97091,3.0907,2.00,2.00,0.91,0.00,5.7,0.0,29.3,1.16,0,3.321058
+coding_unfamiliar,2,engine_rule,1.48956,3.9556,16.00,6.16,4.21,2.63,13.9,9.9,35.4,10.58,0,26.932594
+coding_unfamiliar,2,k_star,1.80550,4.0671,5.23,5.23,3.16,2.03,6.9,9.0,36.9,2.81,0,11.434977
+coding_unfamiliar,2,learned_theta0.30,1.79860,3.9561,16.00,3.87,1.91,1.17,16.8,5.3,30.7,12.77,93,11.773208
+coding_unfamiliar,2,learned_costaware_K8,1.80412,3.7115,16.00,3.18,1.47,0.63,18.0,3.0,28.9,13.89,78,11.502581
+coding_unfamiliar,2,learned_full,1.99007,3.6426,5.24,3.11,1.47,0.59,8.5,3.2,32.1,3.94,72,2.381266
+coding_unfamiliar,2,oracle_cal,2.03219,3.6174,4.00,2.97,1.35,0.52,7.3,2.9,32.1,2.68,0,0.315099
+coding_unfamiliar,2,oracle_matchedcap,2.02281,3.7812,6.00,3.22,1.44,0.70,9.1,3.7,32.1,4.51,0,0.775065
+coding_unfamiliar,2,oracle,2.03861,3.6070,4.00,2.90,1.29,0.50,7.3,2.8,31.9,2.70,0,0.000000
+#   coding_unfamiliar S=2 | bestFixedK=1 | oracle best cap=2 | learned mean offer=2.62
+#   vs bestFixedK: engine_rule -24.4%  k_star -8.4%  learned_theta0.30 -8.7%  learned_costaware -8.5%  learned_full +1.0%  | stop-gap at matched cap -1.6%
+coding_unfamiliar,4,bestFixedK,2.65850,6.1845,4.00,4.00,1.82,0.00,5.6,0.0,49.9,1.56,0,0.000000
+coding_unfamiliar,4,engine_rule,1.79798,7.5994,32.00,10.70,7.10,2.63,16.3,6.2,50.4,13.44,0,32.368781
+coding_unfamiliar,4,k_star,2.19351,8.1883,10.52,10.52,6.33,2.40,7.0,6.4,56.4,3.39,0,17.490902
+coding_unfamiliar,4,learned_theta0.30,2.19100,7.7831,32.00,7.46,3.68,1.27,19.4,3.6,46.8,15.89,122,17.584994
+coding_unfamiliar,4,learned_costaware_K8,2.20746,6.7806,32.00,5.01,2.23,0.31,22.5,1.0,42.5,19.03,142,16.965866
+coding_unfamiliar,4,learned_full,2.63886,6.8635,7.80,5.09,2.22,0.33,7.9,1.3,50.7,3.80,123,0.738770
+coding_unfamiliar,4,oracle_cal,2.65850,6.1845,4.00,4.00,1.82,0.00,5.6,0.0,49.9,1.56,0,0.000000
+coding_unfamiliar,4,oracle_matchedcap,2.65209,7.0095,8.00,5.27,2.26,0.44,7.9,1.7,50.8,3.78,0,0.241127
+coding_unfamiliar,4,oracle,2.65850,6.1845,4.00,4.00,1.82,0.00,5.6,0.0,49.9,1.56,0,0.000000
+#   coding_unfamiliar S=4 | bestFixedK=1 | oracle best cap=1 | learned mean offer=1.95
+#   vs bestFixedK: engine_rule -32.4%  k_star -17.5%  learned_theta0.30 -17.6%  learned_costaware -17.0%  learned_full -0.7%  | stop-gap at matched cap -0.5%
+coding_unfamiliar,8,bestFixedK,2.70572,12.3464,8.00,8.00,3.65,0.00,4.6,0.0,71.9,1.60,0,0.000000
+coding_unfamiliar,8,engine_rule,1.72299,15.1090,64.00,20.68,13.57,2.89,15.2,3.3,67.0,12.98,0,36.320276
+coding_unfamiliar,8,k_star,2.05815,16.3122,20.94,20.94,12.63,2.72,5.9,3.4,74.9,3.19,0,23.933238
+coding_unfamiliar,8,learned_theta0.30,2.13332,15.6684,64.00,15.05,7.38,1.42,18.1,1.9,64.3,15.34,260,21.154893
+coding_unfamiliar,8,learned_costaware_K8,2.17956,12.4505,64.00,8.13,3.68,0.03,23.3,0.0,57.9,20.85,255,19.446005
+coding_unfamiliar,8,learned_full,2.67131,12.4935,11.54,8.19,3.69,0.04,6.0,0.1,70.9,3.01,241,1.271616
+coding_unfamiliar,8,oracle_cal,2.70572,12.3464,8.00,8.00,3.65,0.00,4.6,0.0,71.9,1.60,0,0.000000
+coding_unfamiliar,8,oracle_matchedcap,2.70572,12.3464,8.00,8.00,3.65,0.00,4.6,0.0,71.9,1.60,0,0.000000
+coding_unfamiliar,8,oracle,2.70572,12.3464,8.00,8.00,3.65,0.00,4.6,0.0,71.9,1.60,0,0.000000
+#   coding_unfamiliar S=8 | bestFixedK=1 | oracle best cap=1 | learned mean offer=1.44
+#   vs bestFixedK: engine_rule -36.3%  k_star -23.9%  learned_theta0.30 -21.2%  learned_costaware -19.4%  learned_full -1.3%  | stop-gap at matched cap -1.3%
+reasoning,1,bestFixedK,1.24494,1.5913,1.00,1.00,0.41,0.00,5.5,0.0,15.6,0.64,0,4.769090
+reasoning,1,engine_rule,1.19601,1.8924,8.00,1.77,0.88,0.77,13.3,4.9,17.5,8.98,0,8.511885
+reasoning,1,k_star,1.19036,1.9703,2.60,2.60,1.63,1.60,6.2,9.7,21.8,1.97,0,8.943725
+reasoning,1,learned_theta0.30,1.20567,1.8886,8.00,1.70,0.81,0.70,13.4,4.5,17.2,9.08,56,7.772650
+reasoning,1,learned_costaware_K8,1.20164,1.8780,8.00,1.68,0.81,0.68,13.4,4.4,17.2,9.11,58,8.081281
+reasoning,1,learned_full,1.28371,1.8710,3.03,1.66,0.78,0.66,7.6,4.5,18.2,2.97,31,1.803209
+reasoning,1,oracle_cal,1.29966,1.8180,2.00,1.48,0.66,0.48,6.4,3.4,17.7,1.69,0,0.583251
+reasoning,1,oracle_matchedcap,1.30470,1.8784,3.00,1.58,0.70,0.58,7.6,4.0,17.9,2.95,0,0.197969
+reasoning,1,oracle,1.30728,1.8193,2.00,1.45,0.63,0.45,6.5,3.2,17.6,1.70,0,0.000000
+#   reasoning S=1 | bestFixedK=1 | oracle best cap=2 | learned mean offer=3.03
+#   vs bestFixedK: engine_rule -3.9%  k_star -4.4%  learned_theta0.30 -3.2%  learned_costaware -3.5%  learned_full +3.1%  | stop-gap at matched cap -1.6%
+reasoning,2,bestFixedK,2.03163,3.1822,2.00,2.00,0.82,0.00,5.7,0.0,29.4,1.04,0,1.755598
+reasoning,2,engine_rule,1.77172,3.6353,16.00,3.01,1.37,0.78,18.0,3.8,28.1,14.00,0,14.323904
+reasoning,2,k_star,1.74114,3.9124,5.17,5.17,3.26,2.03,6.8,9.0,36.7,2.90,0,15.802853
+reasoning,2,learned_theta0.30,1.78880,3.7323,16.00,3.25,1.52,0.82,17.7,3.9,29.0,13.68,36,13.498016
+reasoning,2,learned_costaware_K8,1.79697,3.5758,16.00,2.80,1.23,0.43,18.6,2.2,27.7,14.50,30,13.103107
+reasoning,2,learned_full,2.02169,3.5596,4.81,2.77,1.21,0.42,8.3,2.4,31.2,3.69,39,2.235979
+reasoning,2,oracle_cal,2.05524,3.5826,4.00,2.76,1.18,0.42,7.5,2.4,31.4,2.77,0,0.613546
+reasoning,2,oracle_matchedcap,2.06793,3.5891,4.00,2.71,1.12,0.41,7.5,2.4,31.2,2.78,0,0.000000
+reasoning,2,oracle,2.06793,3.5891,4.00,2.71,1.12,0.41,7.5,2.4,31.2,2.78,0,0.000000
+#   reasoning S=2 | bestFixedK=1 | oracle best cap=2 | learned mean offer=2.40
+#   vs bestFixedK: engine_rule -12.8%  k_star -14.3%  learned_theta0.30 -12.0%  learned_costaware -11.6%  learned_full -0.5%  | stop-gap at matched cap -2.2%
+reasoning,4,bestFixedK,2.73938,6.3629,4.00,4.00,1.64,0.00,5.6,0.0,49.9,1.41,0,0.000000
+reasoning,4,engine_rule,2.20784,7.0607,32.00,5.47,2.41,0.86,21.6,2.7,43.0,18.10,0,19.403617
+reasoning,4,k_star,2.11103,7.8409,10.38,10.38,6.54,2.41,6.9,6.5,56.1,3.52,0,22.937820
+reasoning,4,learned_theta0.30,2.22257,7.4268,32.00,6.36,2.94,0.90,20.6,2.7,45.0,17.10,33,18.866073
+reasoning,4,learned_costaware_K8,2.24035,6.6910,32.00,4.56,1.87,0.17,23.1,0.6,41.6,19.63,30,18.216800
+reasoning,4,learned_full,2.69344,6.6675,6.71,4.53,1.86,0.17,7.4,0.7,50.0,3.27,42,1.677150
+reasoning,4,oracle_cal,2.73938,6.3629,4.00,4.00,1.64,0.00,5.6,0.0,49.9,1.41,0,0.000000
+reasoning,4,oracle_matchedcap,2.69441,6.9455,8.00,4.92,1.98,0.34,8.1,1.3,50.2,3.92,0,1.641626
+reasoning,4,oracle,2.73938,6.3629,4.00,4.00,1.64,0.00,5.6,0.0,49.9,1.41,0,0.000000
+#   reasoning S=4 | bestFixedK=1 | oracle best cap=1 | learned mean offer=1.68
+#   vs bestFixedK: engine_rule -19.4%  k_star -22.9%  learned_theta0.30 -18.9%  learned_costaware -18.2%  learned_full -1.7%  | stop-gap at matched cap -0.0%
+reasoning,8,bestFixedK,2.79049,12.7127,8.00,8.00,3.29,0.00,4.6,0.0,72.0,1.44,0,0.000000
+reasoning,8,engine_rule,2.21897,14.1133,64.00,10.69,4.57,1.08,20.9,1.7,60.2,18.20,0,20.481101
+reasoning,8,k_star,1.99250,15.7790,20.87,20.87,13.09,2.72,5.9,3.4,74.7,3.31,0,28.596651
+reasoning,8,learned_theta0.30,2.19183,15.0090,64.00,12.94,5.93,1.06,19.4,1.6,62.7,16.65,42,21.453497
+reasoning,8,learned_costaware_K8,2.24873,12.8271,64.00,8.12,3.30,0.03,23.3,0.1,57.9,20.75,44,19.414349
+reasoning,8,learned_full,2.75524,12.7865,11.01,8.11,3.32,0.03,5.8,0.1,71.1,2.68,53,1.263019
+reasoning,8,oracle_cal,2.79049,12.7127,8.00,8.00,3.29,0.00,4.6,0.0,72.0,1.44,0,0.000000
+reasoning,8,oracle_matchedcap,2.79049,12.7127,8.00,8.00,3.29,0.00,4.6,0.0,72.0,1.44,0,0.000000
+reasoning,8,oracle,2.79049,12.7127,8.00,8.00,3.29,0.00,4.6,0.0,72.0,1.44,0,0.000000
+#   reasoning S=8 | bestFixedK=1 | oracle best cap=1 | learned mean offer=1.38
+#   vs bestFixedK: engine_rule -20.5%  k_star -28.6%  learned_theta0.30 -21.5%  learned_costaware -19.4%  learned_full -1.3%  | stop-gap at matched cap -1.3%
+tools,1,bestFixedK,2.15242,6.1701,8.00,8.00,2.83,7.00,7.3,24.4,31.4,1.97,0,17.715174
+tools,1,engine_rule,2.57542,6.1591,8.00,5.84,0.68,4.84,8.8,20.2,28.6,2.38,0,1.544546
+tools,1,k_star,2.49216,5.4505,5.11,5.11,0.66,4.11,7.0,18.8,27.9,0.60,0,4.727370
+tools,1,learned_theta0.30,2.59365,6.0989,8.00,5.65,0.55,4.65,8.9,19.8,28.3,2.47,100,0.847382
+tools,1,learned_costaware_K8,2.59608,6.0909,8.00,5.63,0.54,4.63,9.0,19.7,28.2,2.48,104,0.754384
+tools,1,learned_full,2.61935,6.0911,6.89,5.63,0.54,4.63,8.1,19.9,28.5,1.54,91,-0.135196
+tools,1,oracle_cal,2.61577,6.1404,8.00,5.64,0.50,4.64,8.9,19.8,28.3,2.44,0,0.001741
+tools,1,oracle_matchedcap,2.53166,5.5535,7.00,4.98,0.42,3.98,8.7,18.1,27.2,2.23,0,3.217376
+tools,1,oracle,2.61582,6.1407,8.00,5.64,0.50,4.64,8.9,19.8,28.3,2.44,0,0.000000
+#   tools S=1 | bestFixedK=8 | oracle best cap=8 | learned mean offer=6.89
+#   vs bestFixedK: engine_rule +19.7%  k_star +15.8%  learned_theta0.30 +20.5%  learned_costaware +20.6%  learned_full +21.7%  | stop-gap at matched cap +3.5%
+tools,2,bestFixedK,2.89646,12.3204,16.00,16.00,5.68,7.00,8.7,16.5,48.7,2.67,0,20.136608
+tools,2,engine_rule,3.57742,12.2858,16.00,11.52,1.24,4.84,10.8,14.1,45.3,3.33,0,1.360725
+tools,2,k_star,3.49915,10.9266,10.24,10.24,1.32,4.33,8.2,13.9,45.1,0.84,0,3.518799
+tools,2,learned_theta0.30,3.59552,12.1936,16.00,11.31,1.12,4.68,10.9,13.8,45.1,3.42,144,0.861758
+tools,2,learned_costaware_K8,3.60990,12.1019,16.00,11.10,1.00,4.55,11.0,13.6,45.0,3.52,137,0.465299
+tools,2,learned_full,3.65782,11.9066,12.78,10.91,1.00,4.45,9.4,13.7,45.6,1.77,146,-0.856168
+tools,2,oracle_cal,3.62677,12.2609,16.00,11.28,1.01,4.64,10.9,13.7,45.2,3.40,0,0.000000
+tools,2,oracle_matchedcap,3.44618,9.8513,12.00,8.62,0.77,3.31,10.1,11.6,42.7,2.90,0,4.979424
+tools,2,oracle,3.62677,12.2609,16.00,11.28,1.01,4.64,10.9,13.7,45.2,3.40,0,0.000000
+#   tools S=2 | bestFixedK=8 | oracle best cap=8 | learned mean offer=6.39
+#   vs bestFixedK: engine_rule +23.5%  k_star +20.8%  learned_theta0.30 +24.1%  learned_costaware +24.6%  learned_full +26.3%  | stop-gap at matched cap +6.1%
+tools,4,bestFixedK,3.18353,17.3891,20.00,20.00,6.61,4.00,8.2,7.3,63.7,2.42,0,21.320088
+tools,4,engine_rule,3.99990,24.4961,32.00,22.89,2.40,4.86,11.3,7.9,63.7,3.76,0,1.143620
+tools,4,k_star,3.95825,21.7690,20.42,20.42,2.65,4.47,8.3,8.1,64.4,0.97,0,2.172997
+tools,4,learned_theta0.30,4.02383,24.3115,32.00,22.50,2.18,4.66,11.4,7.7,63.6,3.87,343,0.552301
+tools,4,learned_costaware_K8,3.93634,21.5355,32.00,19.22,1.68,3.81,12.6,7.0,61.5,5.29,309,2.714529
+tools,4,learned_full,4.03902,20.8226,23.13,18.42,1.59,3.61,9.9,7.0,63.0,2.45,301,0.176882
+tools,4,oracle_cal,4.04616,24.4602,32.00,22.55,2.09,4.64,11.4,7.7,63.7,3.82,0,0.000341
+tools,4,oracle_matchedcap,3.96668,19.7261,24.00,17.25,1.52,3.31,10.7,6.7,62.0,3.33,0,1.964761
+tools,4,oracle,4.04618,24.4602,32.00,22.55,2.09,4.64,11.4,7.7,63.7,3.82,0,0.000000
+#   tools S=4 | bestFixedK=5 | oracle best cap=8 | learned mean offer=5.78
+#   vs bestFixedK: engine_rule +25.6%  k_star +24.3%  learned_theta0.30 +26.4%  learned_costaware +23.6%  learned_full +26.9%  | stop-gap at matched cap +1.8%
+tools,8,bestFixedK,3.11375,14.0991,8.00,8.00,1.90,0.00,4.6,0.0,72.4,0.84,0,12.650004
+tools,8,engine_rule,3.52179,49.0395,64.00,45.70,4.66,4.92,9.6,3.5,79.1,3.30,0,1.203242
+tools,8,k_star,3.49189,43.4714,40.86,40.86,5.39,4.58,7.0,3.7,80.5,0.87,0,2.042109
+tools,8,learned_theta0.30,3.54733,48.8079,64.00,45.06,4.25,4.67,9.7,3.4,79.1,3.37,592,0.486864
+tools,8,learned_costaware_K8,3.35825,34.2339,64.00,28.83,2.59,2.62,13.0,2.6,74.1,7.41,486,5.791094
+tools,8,learned_full,3.47809,30.6477,35.95,25.07,2.42,2.15,8.7,2.4,76.9,3.02,464,2.429344
+tools,8,oracle_cal,3.56477,44.3295,56.00,39.80,3.47,3.98,9.4,3.2,78.8,3.16,0,-0.002257
+tools,8,oracle_matchedcap,3.48467,29.5344,32.00,23.90,2.37,1.99,8.1,2.3,77.2,2.47,0,2.244554
+tools,8,oracle,3.56469,44.3070,56.00,39.77,3.46,3.97,9.4,3.2,78.8,3.17,0,0.000000
+#   tools S=8 | bestFixedK=1 | oracle best cap=7 | learned mean offer=4.49
+#   vs bestFixedK: engine_rule +13.1%  k_star +12.1%  learned_theta0.30 +13.9%  learned_costaware +7.9%  learned_full +11.7%  | stop-gap at matched cap -0.2%
+repetitive,1,bestFixedK,2.80516,7.9419,8.00,8.00,1.06,7.00,7.4,24.7,31.8,0.75,0,2.013369
+repetitive,1,engine_rule,2.83656,7.8646,8.00,7.73,0.86,6.73,7.6,24.3,31.5,0.82,0,0.916680
+repetitive,1,k_star,2.78475,6.9791,6.57,6.57,0.59,5.57,7.2,22.2,30.2,0.47,0,2.726563
+repetitive,1,learned_theta0.30,2.81700,7.9235,8.00,7.91,0.99,6.91,7.5,24.6,31.7,0.77,67,1.600047
+repetitive,1,learned_costaware_K8,2.85326,7.7364,8.00,7.44,0.70,6.44,7.7,23.7,31.1,0.93,61,0.333204
+repetitive,1,learned_full,2.85371,7.7363,8.00,7.43,0.70,6.43,7.7,23.7,31.1,0.93,60,0.317720
+repetitive,1,oracle_cal,2.85984,7.6196,8.00,7.21,0.59,6.21,7.9,23.3,30.8,1.04,0,0.103637
+repetitive,1,oracle_matchedcap,2.86280,7.5961,8.00,7.16,0.56,6.16,7.9,23.2,30.8,1.06,0,0.000000
+repetitive,1,oracle,2.86280,7.5961,8.00,7.16,0.56,6.16,7.9,23.2,30.8,1.06,0,0.000000
+#   repetitive S=1 | bestFixedK=8 | oracle best cap=8 | learned mean offer=8.00
+#   vs bestFixedK: engine_rule +1.1%  k_star -0.7%  learned_theta0.30 +0.4%  learned_costaware +1.7%  learned_full +1.7%  | stop-gap at matched cap -0.3%
+repetitive,2,bestFixedK,3.79601,14.4301,14.00,14.00,1.57,6.00,8.7,15.8,48.4,0.83,0,2.666445
+repetitive,2,engine_rule,3.85497,15.4480,16.00,14.89,1.45,6.66,9.2,16.6,48.5,1.27,0,1.154649
+repetitive,2,k_star,3.81041,13.9211,13.13,13.13,1.20,5.77,8.6,15.8,47.6,0.66,0,2.296981
+repetitive,2,learned_theta0.30,3.80403,15.7989,16.00,15.80,2.00,6.97,8.9,16.8,49.3,1.06,55,2.460792
+repetitive,2,learned_costaware_K8,3.87875,15.0426,16.00,14.26,1.22,6.13,9.5,15.8,48.2,1.53,34,0.544761
+repetitive,2,learned_full,3.85279,14.7387,15.85,13.96,1.22,5.98,9.6,15.6,48.0,1.63,5,1.210422
+repetitive,2,oracle_cal,3.89924,14.9214,16.00,13.97,1.05,5.99,9.7,15.6,48.0,1.61,0,0.019450
+repetitive,2,oracle_matchedcap,3.90000,14.8673,16.00,13.89,1.02,5.95,9.7,15.6,47.9,1.64,0,0.000000
+repetitive,2,oracle,3.90000,14.8673,16.00,13.89,1.02,5.95,9.7,15.6,47.9,1.64,0,0.000000
+#   repetitive S=2 | bestFixedK=7 | oracle best cap=8 | learned mean offer=7.92
+#   vs bestFixedK: engine_rule +1.6%  k_star +0.4%  learned_theta0.30 +0.2%  learned_costaware +2.2%  learned_full +1.5%  | stop-gap at matched cap -1.2%
+repetitive,4,bestFixedK,4.21572,25.8546,24.00,24.00,2.15,5.00,8.6,8.2,66.2,0.70,0,1.847406
+repetitive,4,engine_rule,4.24443,30.5316,32.00,29.03,2.50,6.64,9.6,9.2,66.6,1.52,0,1.178948
+repetitive,4,k_star,4.21952,27.8285,26.24,26.24,2.41,5.88,8.7,8.9,66.5,0.73,0,1.758936
+repetitive,4,learned_theta0.30,4.14975,31.6054,32.00,31.51,3.90,6.99,9.1,9.2,67.6,1.15,214,3.383450
+repetitive,4,learned_costaware_K8,4.16543,25.0093,32.00,22.38,1.37,4.61,11.5,7.7,63.7,3.66,131,3.018288
+repetitive,4,learned_full,4.20007,25.0926,29.56,22.49,1.40,4.64,10.7,7.8,64.3,2.84,122,2.211743
+repetitive,4,oracle_cal,4.29353,29.1995,32.00,27.02,1.82,5.77,10.1,8.5,66.1,2.00,0,0.035885
+repetitive,4,oracle_matchedcap,4.28380,26.5987,28.00,24.04,1.45,5.04,9.8,8.1,65.5,1.74,0,0.262273
+repetitive,4,oracle,4.29507,29.0654,32.00,26.82,1.75,5.73,10.2,8.5,66.0,2.05,0,0.000000
+#   repetitive S=4 | bestFixedK=6 | oracle best cap=8 | learned mean offer=7.39
+#   vs bestFixedK: engine_rule +0.7%  k_star +0.1%  learned_theta0.30 -1.6%  learned_costaware -1.2%  learned_full -0.4%  | stop-gap at matched cap -2.0%
+repetitive,8,bestFixedK,3.73407,38.1856,32.00,32.00,1.81,3.00,6.7,2.9,80.2,0.35,0,0.850107
+repetitive,8,engine_rule,3.67233,60.8073,64.00,57.66,4.85,6.72,8.0,4.1,81.3,1.35,0,2.489260
+repetitive,8,k_star,3.66561,55.6915,52.49,52.49,4.80,5.96,7.2,3.9,81.6,0.63,0,2.667703
+repetitive,8,learned_theta0.30,3.56159,63.1630,64.00,62.97,7.80,7.00,7.5,3.9,82.0,1.00,489,5.429682
+repetitive,8,learned_costaware_K8,3.51922,36.2405,64.00,29.42,1.18,2.72,12.9,2.6,74.5,6.95,293,6.554728
+repetitive,8,learned_full,3.65279,36.2623,45.39,29.43,1.17,2.73,9.6,2.7,77.3,3.45,280,3.008305
+repetitive,8,oracle_cal,3.76455,41.4605,40.00,34.90,1.44,3.41,7.7,3.1,79.8,1.19,0,0.040719
+repetitive,8,oracle_matchedcap,3.76349,46.4396,48.00,40.22,1.78,4.10,8.2,3.3,80.1,1.55,0,0.068696
+repetitive,8,oracle,3.76608,41.2702,40.00,34.64,1.37,3.40,7.8,3.1,79.8,1.23,0,0.000000
+#   repetitive S=8 | bestFixedK=4 | oracle best cap=5 | learned mean offer=5.67
+#   vs bestFixedK: engine_rule -1.7%  k_star -1.8%  learned_theta0.30 -4.6%  learned_costaware -5.8%  learned_full -2.2%  | stop-gap at matched cap -2.9%
+adversarial,1,bestFixedK,1.07013,1.3725,1.00,1.00,0.63,0.00,5.5,0.0,15.6,0.98,0,6.804794
+adversarial,1,engine_rule,0.82088,1.6513,8.00,3.70,3.05,2.70,10.4,13.4,23.4,7.31,0,28.511368
+adversarial,1,k_star,1.10514,1.7001,2.09,2.09,1.39,1.09,6.0,7.1,20.1,1.81,0,3.756045
+adversarial,1,learned_theta0.30,1.04293,1.6030,8.00,1.54,0.94,0.54,13.7,3.5,16.5,9.63,66,9.173842
+adversarial,1,learned_costaware_K8,1.04195,1.6042,8.00,1.55,0.95,0.55,13.6,3.6,16.6,9.61,69,9.259023
+adversarial,1,learned_full,1.11523,1.5960,2.72,1.54,0.94,0.54,7.3,3.8,17.7,2.97,78,2.877818
+adversarial,1,oracle_cal,1.13752,1.6465,3.00,1.59,0.95,0.59,7.6,4.1,17.9,3.25,0,0.936324
+adversarial,1,oracle_matchedcap,1.14827,1.6511,3.00,1.55,0.90,0.55,7.6,3.8,17.7,3.27,0,0.000000
+adversarial,1,oracle,1.14827,1.6511,3.00,1.55,0.90,0.55,7.6,3.8,17.7,3.27,0,0.000000
+#   adversarial S=1 | bestFixedK=1 | oracle best cap=3 | learned mean offer=2.72
+#   vs bestFixedK: engine_rule -23.3%  k_star +3.3%  learned_theta0.30 -2.5%  learned_costaware -2.6%  learned_full +4.2%  | stop-gap at matched cap -2.9%
+adversarial,2,bestFixedK,1.74398,2.7469,2.00,2.00,1.25,0.00,5.7,0.0,29.2,1.59,0,2.520706
+adversarial,2,engine_rule,1.19984,3.1997,16.00,6.17,4.97,2.58,13.9,9.7,35.2,11.10,0,32.935122
+adversarial,2,k_star,1.67528,3.4301,4.23,4.23,2.80,1.40,6.6,6.8,35.0,2.74,0,6.360826
+adversarial,2,learned_theta0.30,1.56469,3.2350,16.00,3.14,1.90,0.69,17.9,3.3,28.6,14.28,296,12.542085
+adversarial,2,learned_costaware_K8,1.56109,3.1011,16.00,2.74,1.64,0.38,18.6,1.9,27.5,15.00,298,12.743236
+adversarial,2,learned_full,1.75565,3.0802,4.80,2.70,1.62,0.36,8.3,2.0,30.8,4.24,276,1.868170
+adversarial,2,oracle_cal,1.78076,3.0577,4.00,2.58,1.53,0.29,7.6,1.7,30.7,3.43,0,0.464615
+adversarial,2,oracle_matchedcap,1.78908,3.0930,4.00,2.63,1.54,0.35,7.5,2.0,30.8,3.36,0,0.000000
+adversarial,2,oracle,1.78908,3.0930,4.00,2.63,1.54,0.35,7.5,2.0,30.8,3.36,0,0.000000
+#   adversarial S=2 | bestFixedK=1 | oracle best cap=2 | learned mean offer=2.40
+#   vs bestFixedK: engine_rule -31.2%  k_star -3.9%  learned_theta0.30 -10.3%  learned_costaware -10.5%  learned_full +0.7%  | stop-gap at matched cap -1.9%
+adversarial,4,bestFixedK,2.34500,5.4879,4.00,4.00,2.51,0.00,5.6,0.0,49.6,2.15,0,0.000000
+adversarial,4,engine_rule,1.47433,6.2750,32.00,10.76,8.49,2.56,16.2,6.0,50.3,13.97,0,37.129033
+adversarial,4,k_star,2.06930,6.8214,8.42,8.42,5.60,1.65,6.6,5.0,54.6,3.40,0,11.757166
+adversarial,4,learned_theta0.30,1.95889,6.4619,32.00,6.09,3.63,0.73,20.9,2.2,44.4,17.91,488,16.465293
+adversarial,4,learned_costaware_K8,1.95001,5.8984,32.00,4.68,2.79,0.20,22.8,0.7,41.6,19.90,490,16.844166
+adversarial,4,learned_full,2.31971,5.9370,8.39,4.72,2.79,0.21,8.5,0.8,49.4,5.04,497,1.078757
+adversarial,4,oracle_cal,2.34500,5.4879,4.00,4.00,2.51,0.00,5.6,0.0,49.6,2.15,0,0.000000
+adversarial,4,oracle_matchedcap,2.34173,6.0656,8.00,4.92,2.85,0.30,8.1,1.2,49.9,4.58,0,0.139491
+adversarial,4,oracle,2.34500,5.4879,4.00,4.00,2.51,0.00,5.6,0.0,49.6,2.15,0,0.000000
+#   adversarial S=4 | bestFixedK=1 | oracle best cap=1 | learned mean offer=2.10
+#   vs bestFixedK: engine_rule -37.1%  k_star -11.8%  learned_theta0.30 -16.5%  learned_costaware -16.8%  learned_full -1.1%  | stop-gap at matched cap -0.9%
+adversarial,8,bestFixedK,2.39124,10.9769,8.00,8.00,5.02,0.00,4.6,0.0,71.5,2.19,0,0.000000
+adversarial,8,engine_rule,1.40885,12.4595,64.00,20.80,16.34,2.82,15.0,3.2,66.8,13.47,0,41.082646
+adversarial,8,k_star,1.98075,13.6342,16.81,16.81,11.18,1.87,5.6,2.7,73.9,3.25,0,17.166079
+adversarial,8,learned_theta0.30,1.93593,12.8939,64.00,12.05,7.16,0.76,20.0,1.1,61.7,17.75,720,19.040663
+adversarial,8,learned_costaware_K8,1.92985,11.0699,64.00,8.11,5.04,0.02,23.2,0.0,57.6,21.24,720,19.294864
+adversarial,8,learned_full,2.36598,11.0877,10.96,8.16,5.07,0.03,5.7,0.1,70.7,3.36,723,1.056137
+adversarial,8,oracle_cal,2.39124,10.9769,8.00,8.00,5.02,0.00,4.6,0.0,71.5,2.19,0,0.000000
+adversarial,8,oracle_matchedcap,2.39124,10.9769,8.00,8.00,5.02,0.00,4.6,0.0,71.5,2.19,0,0.000000
+adversarial,8,oracle,2.39124,10.9769,8.00,8.00,5.02,0.00,4.6,0.0,71.5,2.19,0,0.000000
+#   adversarial S=8 | bestFixedK=1 | oracle best cap=1 | learned mean offer=1.37
+#   vs bestFixedK: engine_rule -41.1%  k_star -17.2%  learned_theta0.30 -19.0%  learned_costaware -19.3%  learned_full -1.1%  | stop-gap at matched cap -1.1%
+
+# SECTION costgrid: one-at-a-time around the central cost point
+# (domain=tools, streams as given)
+cost_tail,1,bestFixedK,2.67499,6.1701,8.00,8.00,2.83,7.00,9.1,6.1,39.0,2.45,0,13.906459
+cost_tail,1,engine_rule,3.07288,6.1591,8.00,5.84,0.68,4.84,10.5,4.8,34.1,2.83,0,1.100425
+cost_tail,1,learned_full,3.09846,6.0782,6.67,5.71,0.64,4.71,9.3,4.8,34.2,1.62,122,0.277090
+cost_tail,1,oracle,3.10707,6.1422,8.00,5.64,0.50,4.64,10.6,4.7,33.6,2.89,0,0.000000
+#   c_tail=0.02 bestFixedK=8
+cost_tail,1,bestFixedK,2.45177,6.1701,8.00,8.00,2.83,7.00,8.3,13.9,35.8,2.25,0,15.530545
+cost_tail,1,engine_rule,2.86533,6.1591,8.00,5.84,0.68,4.84,9.8,11.3,31.8,2.64,0,1.282422
+cost_tail,1,learned_full,2.89597,6.0759,6.72,5.68,0.60,4.68,8.8,11.1,31.8,1.57,116,0.226946
+cost_tail,1,oracle,2.90256,6.1411,8.00,5.64,0.50,4.64,9.9,11.0,31.4,2.70,0,0.000000
+#   c_tail=0.05 bestFixedK=8
+cost_tail,1,bestFixedK,2.15242,6.1701,8.00,8.00,2.83,7.00,7.3,24.4,31.4,1.97,0,17.715174
+cost_tail,1,engine_rule,2.57542,6.1591,8.00,5.84,0.68,4.84,8.8,20.2,28.6,2.38,0,1.544546
+cost_tail,1,learned_full,2.61935,6.0911,6.89,5.63,0.54,4.63,8.1,19.9,28.5,1.54,91,-0.135196
+cost_tail,1,oracle,2.61582,6.1407,8.00,5.64,0.50,4.64,8.9,19.8,28.3,2.44,0,0.000000
+#   c_tail=0.10 bestFixedK=8
+cost_tail,1,bestFixedK,1.57830,5.5845,7.00,7.00,2.42,6.00,5.4,42.4,22.6,1.37,0,21.774739
+cost_tail,1,engine_rule,1.97570,6.1591,8.00,5.84,0.68,4.84,6.7,38.8,21.9,1.82,0,2.077935
+cost_tail,1,learned_full,1.97569,5.4246,6.98,4.85,0.43,3.85,6.9,35.1,21.3,1.86,106,2.078644
+cost_tail,1,oracle,2.01763,6.1355,8.00,5.63,0.50,4.63,6.9,38.1,21.8,1.88,0,0.000000
+#   c_tail=0.25 bestFixedK=7
+cost_tail,1,bestFixedK,1.38383,1.7640,1.00,1.00,0.24,0.00,5.5,0.0,15.7,0.37,0,0.000000
+cost_tail,1,engine_rule,1.28015,6.1591,8.00,5.84,0.68,4.84,4.4,60.4,14.2,1.18,0,7.492566
+cost_tail,1,learned_full,1.30342,1.8210,4.83,1.07,0.24,0.07,10.5,2.8,14.8,5.73,72,5.810823
+cost_tail,1,oracle,1.38383,1.7640,1.00,1.00,0.24,0.00,5.5,0.0,15.7,0.37,0,0.000000
+#   c_tail=0.60 bestFixedK=1
+cost_trunk,1,bestFixedK,2.24646,6.1701,8.00,8.00,2.83,7.00,3.3,25.5,32.8,2.06,0,18.511064
+cost_trunk,1,learned_full,2.72894,6.0525,7.15,5.61,0.55,4.61,3.9,20.8,29.8,0.85,109,1.009415
+cost_trunk,1,oracle,2.75677,6.1407,8.00,5.64,0.50,4.64,4.0,20.8,29.8,0.98,0,0.000000
+#   c_tr=0.01 bestFixedK=8
+cost_trunk,1,bestFixedK,2.15242,6.1701,8.00,8.00,2.83,7.00,7.3,24.4,31.4,1.97,0,17.715174
+cost_trunk,1,learned_full,2.61935,6.0911,6.89,5.63,0.54,4.63,8.1,19.9,28.5,1.54,91,-0.135196
+cost_trunk,1,oracle,2.61582,6.1407,8.00,5.64,0.50,4.64,8.9,19.8,28.3,2.44,0,0.000000
+#   c_tr=0.02 bestFixedK=8
+cost_trunk,1,bestFixedK,1.75958,6.1701,8.00,8.00,2.83,7.00,24.2,20.0,25.7,1.61,0,14.398885
+cost_trunk,1,learned_full,2.14120,6.0377,6.32,5.63,0.59,4.63,24.2,16.4,23.5,2.86,115,-4.166808
+cost_trunk,1,oracle,2.05555,6.1418,8.00,5.64,0.50,4.64,28.4,15.5,22.2,8.23,0,0.000000
+#   c_tr=0.10 bestFixedK=8
+cost_trunk,1,bestFixedK,1.08020,2.4425,2.00,2.00,0.56,1.00,37.6,4.4,13.3,0.49,0,5.643598
+cost_trunk,1,learned_full,1.32466,5.7224,5.49,5.30,0.58,4.30,52.0,10.0,14.6,2.05,116,-15.709507
+cost_trunk,1,oracle,1.14481,5.5610,7.00,4.99,0.43,3.99,58.7,8.2,12.3,16.69,0,0.000000
+#   c_tr=0.40 bestFixedK=2
+cost_kappa,1,bestFixedK,1.24653,1.8851,2.00,2.00,1.11,1.00,6.0,6.6,19.8,1.47,0,5.591097
+cost_kappa,1,engine_rule,1.01468,2.0464,8.00,3.76,2.72,2.76,10.4,13.7,23.6,6.90,0,23.150788
+cost_kappa,1,learned_full,1.28472,1.9518,3.44,1.91,0.95,0.91,7.8,6.0,19.1,3.28,67,2.698559
+cost_kappa,1,oracle,1.32035,1.9521,3.00,1.76,0.81,0.76,7.4,5.2,18.7,2.77,0,0.000000
+#   kappa=0.00 bestFixedK=2
+cost_kappa,1,bestFixedK,1.24653,1.8851,2.00,2.00,1.11,1.00,6.0,6.6,19.8,1.47,0,5.591097
+cost_kappa,1,engine_rule,1.01468,2.0464,8.00,3.76,2.72,2.76,10.4,13.7,23.6,6.90,0,23.150788
+cost_kappa,1,learned_full,1.28472,1.9518,3.44,1.91,0.95,0.91,7.8,6.0,19.1,3.28,67,2.698559
+cost_kappa,1,oracle,1.32035,1.9521,3.00,1.76,0.81,0.76,7.4,5.2,18.7,2.77,0,0.000000
+#   kappa=0.15 bestFixedK=2
+cost_kappa,1,bestFixedK,1.24653,1.8851,2.00,2.00,1.11,1.00,6.0,6.6,19.8,1.47,0,5.591097
+cost_kappa,1,engine_rule,1.01468,2.0464,8.00,3.76,2.72,2.76,10.4,13.7,23.6,6.90,0,23.150788
+cost_kappa,1,learned_full,1.28472,1.9518,3.44,1.91,0.95,0.91,7.8,6.0,19.1,3.28,67,2.698559
+cost_kappa,1,oracle,1.32035,1.9521,3.00,1.76,0.81,0.76,7.4,5.2,18.7,2.77,0,0.000000
+#   kappa=0.40 bestFixedK=2
+cost_kappa,1,bestFixedK,1.24653,1.8851,2.00,2.00,1.11,1.00,6.0,6.6,19.8,1.47,0,5.591097
+cost_kappa,1,engine_rule,1.01468,2.0464,8.00,3.76,2.72,2.76,10.4,13.7,23.6,6.90,0,23.150788
+cost_kappa,1,learned_full,1.28472,1.9518,3.44,1.91,0.95,0.91,7.8,6.0,19.1,3.28,67,2.698559
+cost_kappa,1,oracle,1.32035,1.9521,3.00,1.76,0.81,0.76,7.4,5.2,18.7,2.77,0,0.000000
+#   kappa=1.00 bestFixedK=2
+cost_tail,4,bestFixedK,3.39177,19.8519,24.00,24.00,8.15,5.00,9.1,1.7,69.4,2.78,0,21.316889
+cost_tail,4,engine_rule,4.27135,24.4961,32.00,22.89,2.40,4.86,12.0,1.7,68.0,4.01,0,0.912105
+cost_tail,4,learned_full,4.32822,21.7680,22.93,19.50,1.73,3.93,10.1,1.6,67.8,2.05,318,-0.407319
+cost_tail,4,oracle,4.31066,24.4591,32.00,22.55,2.09,4.64,12.2,1.6,67.8,4.07,0,0.000000
+#   c_tail=0.02 bestFixedK=6
+cost_tail,4,bestFixedK,3.30701,19.8519,24.00,24.00,8.15,5.00,8.8,4.2,67.6,2.71,0,21.402988
+cost_tail,4,engine_rule,4.16535,24.4961,32.00,22.89,2.40,4.86,11.7,4.1,66.3,3.91,0,1.003192
+cost_tail,4,learned_full,4.22288,21.5225,23.14,19.18,1.65,3.80,10.1,3.7,65.9,2.20,320,-0.364153
+cost_tail,4,oracle,4.20756,24.4601,32.00,22.55,2.09,4.64,11.9,4.0,66.2,3.97,0,0.000000
+#   c_tail=0.05 bestFixedK=6
+cost_tail,4,bestFixedK,3.18353,17.3891,20.00,20.00,6.61,4.00,8.2,7.3,63.7,2.42,0,21.320088
+cost_tail,4,engine_rule,3.99990,24.4961,32.00,22.89,2.40,4.86,11.3,7.9,63.7,3.76,0,1.143620
+cost_tail,4,learned_full,4.03902,20.8226,23.13,18.42,1.59,3.61,9.9,7.0,63.0,2.45,301,0.176882
+cost_tail,4,oracle,4.04618,24.4602,32.00,22.55,2.09,4.64,11.4,7.7,63.7,3.82,0,0.000000
+#   c_tail=0.10 bestFixedK=5
+cost_tail,4,bestFixedK,3.05752,7.0592,4.00,4.00,0.94,0.00,5.6,0.0,50.2,0.81,0,15.731649
+cost_tail,4,engine_rule,3.57404,24.4961,32.00,22.89,2.40,4.86,10.1,17.7,56.9,3.36,0,1.495947
+cost_tail,4,learned_full,3.55868,18.0505,23.38,15.41,1.36,2.85,10.2,14.1,55.5,3.68,273,1.919108
+cost_tail,4,oracle,3.62831,24.4360,32.00,22.52,2.08,4.63,10.2,17.2,57.1,3.43,0,0.000000
+#   c_tail=0.25 bestFixedK=1
+cost_tail,4,bestFixedK,3.05752,7.0592,4.00,4.00,0.94,0.00,5.6,0.0,50.2,0.81,0,0.000000
+cost_tail,4,engine_rule,2.86283,24.4961,32.00,22.89,2.40,4.86,8.1,34.1,45.6,2.69,0,6.367647
+cost_tail,4,learned_full,2.85760,7.3400,12.79,4.28,0.94,0.07,11.9,1.7,46.8,7.36,130,6.538603
+cost_tail,4,oracle,3.05752,7.0592,4.00,4.00,0.94,0.00,5.6,0.0,50.2,0.81,0,0.000000
+#   c_tail=0.60 bestFixedK=1
+cost_trunk,4,bestFixedK,3.36874,19.8519,24.00,24.00,8.15,5.00,2.9,8.5,68.9,2.77,0,23.347305
+cost_trunk,4,learned_full,4.24025,18.8606,24.12,16.29,1.43,3.07,3.8,6.9,66.1,1.52,269,3.516847
+cost_trunk,4,oracle,4.39481,24.4399,32.00,22.53,2.09,4.63,3.8,8.3,69.2,1.60,0,0.000000
+#   c_tr=0.01 bestFixedK=6
+cost_trunk,4,bestFixedK,3.18353,17.3891,20.00,20.00,6.61,4.00,8.2,7.3,63.7,2.42,0,21.320088
+cost_trunk,4,learned_full,4.03902,20.8226,23.13,18.42,1.59,3.61,9.9,7.0,63.0,2.45,301,0.176882
+cost_trunk,4,oracle,4.04618,24.4602,32.00,22.55,2.09,4.64,11.4,7.7,63.7,3.82,0,0.000000
+#   c_tr=0.02 bestFixedK=5
+cost_trunk,4,bestFixedK,2.68534,7.0592,4.00,4.00,0.94,0.00,17.1,0.0,44.1,0.72,0,6.165446
+cost_trunk,4,learned_full,3.14311,22.0867,20.57,20.01,1.92,4.01,30.0,5.7,49.5,1.34,310,-9.830674
+cost_trunk,4,oracle,2.86178,19.7263,24.00,17.25,1.52,3.31,35.5,4.8,44.7,10.23,0,0.000000
+#   c_tr=0.10 bestFixedK=1
+cost_trunk,4,bestFixedK,1.84372,7.0592,4.00,4.00,0.94,0.00,43.1,0.0,30.3,0.49,0,0.000000
+cost_trunk,4,learned_full,1.84372,7.0592,4.00,4.00,0.94,0.00,43.1,0.0,30.3,0.49,117,0.000000
+cost_trunk,4,oracle,1.84372,7.0592,4.00,4.00,0.94,0.00,43.1,0.0,30.3,0.49,0,0.000000
+#   c_tr=0.40 bestFixedK=1
+cost_kappa,4,bestFixedK,3.14523,6.1845,4.00,4.00,1.82,0.00,6.6,0.0,40.7,1.85,0,0.265685
+cost_kappa,4,engine_rule,2.13166,7.5994,32.00,10.70,7.10,2.63,19.4,7.4,41.2,15.93,0,32.405563
+cost_kappa,4,learned_full,3.11473,7.0259,8.68,5.43,2.41,0.41,9.9,1.8,41.8,5.02,139,1.232849
+cost_kappa,4,oracle,3.15361,7.1269,8.00,5.53,2.40,0.49,9.3,2.2,42.2,4.31,0,0.000000
+#   kappa=0.00 bestFixedK=1
+cost_kappa,4,bestFixedK,2.65850,6.1845,4.00,4.00,1.82,0.00,5.6,0.0,49.9,1.56,0,0.000000
+cost_kappa,4,engine_rule,1.79798,7.5994,32.00,10.70,7.10,2.63,16.3,6.2,50.4,13.44,0,32.368781
+cost_kappa,4,learned_full,2.63886,6.8635,7.80,5.09,2.22,0.33,7.9,1.3,50.7,3.80,123,0.738770
+cost_kappa,4,oracle,2.65850,6.1845,4.00,4.00,1.82,0.00,5.6,0.0,49.9,1.56,0,0.000000
+#   kappa=0.15 bestFixedK=1
+cost_kappa,4,bestFixedK,2.11341,6.1845,4.00,4.00,1.82,0.00,4.4,0.0,60.1,1.24,0,0.000000
+cost_kappa,4,engine_rule,1.42595,7.5994,32.00,10.70,7.10,2.63,12.9,4.9,60.7,10.66,0,32.528528
+cost_kappa,4,learned_full,2.08959,6.5425,7.02,4.55,2.01,0.19,6.1,0.6,60.1,2.86,137,1.126983
+cost_kappa,4,oracle,2.11341,6.1845,4.00,4.00,1.82,0.00,4.4,0.0,60.1,1.24,0,0.000000
+#   kappa=0.40 bestFixedK=1
+cost_kappa,4,bestFixedK,1.41641,6.1845,4.00,4.00,1.82,0.00,3.0,0.0,73.3,0.83,0,0.000000
+cost_kappa,4,engine_rule,0.95280,7.5994,32.00,10.70,7.10,2.63,8.7,3.3,73.7,7.12,0,32.731698
+cost_kappa,4,learned_full,1.40375,6.2782,6.39,4.13,1.85,0.06,4.0,0.1,72.7,1.84,128,0.894115
+cost_kappa,4,oracle,1.41641,6.1845,4.00,4.00,1.82,0.00,3.0,0.0,73.3,0.83,0,0.000000
+#   kappa=1.00 bestFixedK=1
+
+# SECTION predictiveness: confidence-acceptance link slope swept
+# (domain=reasoning, noise fixed at 0.45, link forced)
+link,1,bestFixedK,1.08836,1.3954,1.00,1.00,0.60,0.00,5.5,0.0,15.6,0.94,0,0.269284
+link,1,engine_rule,0.94103,1.4936,8.00,1.76,1.27,0.76,13.2,4.8,17.4,9.46,0,13.769185
+link,1,learned_full,1.06692,1.4252,2.27,1.13,0.71,0.13,7.1,1.0,16.0,2.77,13,2.234087
+link,1,oracle_cal,1.08836,1.3954,1.00,1.00,0.60,0.00,5.5,0.0,15.6,0.94,0,0.269284
+link,1,oracle,1.09130,1.4685,2.00,1.20,0.74,0.20,6.7,1.5,16.4,2.28,0,0.000000
+#   link_slope=-0.50 bestFixedK=1
+link,1,bestFixedK,1.14960,1.4721,1.00,1.00,0.53,0.00,5.5,0.0,15.6,0.82,0,1.125454
+link,1,engine_rule,1.02871,1.6318,8.00,1.77,1.14,0.77,13.2,4.8,17.4,9.29,0,11.522984
+link,1,learned_full,1.11839,1.5713,2.84,1.41,0.84,0.41,7.6,2.9,17.1,3.24,57,3.809238
+link,1,oracle_cal,1.14960,1.4721,1.00,1.00,0.53,0.00,5.5,0.0,15.6,0.82,0,1.125454
+link,1,oracle,1.16268,1.5919,2.00,1.32,0.73,0.32,6.6,2.4,17.0,2.06,0,0.000000
+#   link_slope=0.00 bestFixedK=1
+link,1,bestFixedK,1.18417,1.5154,1.00,1.00,0.48,0.00,5.5,0.0,15.6,0.76,0,1.374793
+link,1,engine_rule,1.08812,1.7239,8.00,1.77,1.04,0.77,13.3,4.8,17.5,9.19,0,9.374156
+link,1,learned_full,1.17428,1.6606,2.71,1.47,0.81,0.47,7.4,3.3,17.5,2.89,18,2.198980
+link,1,oracle_cal,1.18721,1.6652,2.00,1.48,0.82,0.48,6.4,3.4,17.7,1.90,0,1.121292
+link,1,oracle,1.20068,1.6592,2.00,1.39,0.73,0.39,6.5,2.8,17.3,1.94,0,0.000000
+#   link_slope=0.25 bestFixedK=1
+link,1,bestFixedK,1.21339,1.5519,1.00,1.00,0.45,0.00,5.5,0.0,15.6,0.70,0,2.910587
+link,1,engine_rule,1.12416,1.7830,8.00,1.78,1.00,0.78,13.2,4.9,17.5,9.10,0,10.050265
+link,1,learned_full,1.22274,1.7432,2.73,1.53,0.78,0.53,7.3,3.7,17.7,2.79,32,2.161839
+link,1,oracle_cal,1.23999,1.7383,2.00,1.48,0.75,0.48,6.4,3.5,17.7,1.80,0,0.781790
+link,1,oracle,1.24976,1.7339,2.00,1.42,0.68,0.42,6.5,3.0,17.4,1.83,0,0.000000
+#   link_slope=0.50 bestFixedK=1
+link,1,bestFixedK,1.26409,1.6151,1.00,1.00,0.38,0.00,5.5,0.0,15.7,0.60,0,5.102215
+link,1,engine_rule,1.22617,1.9411,8.00,1.78,0.84,0.78,13.3,4.9,17.6,8.92,0,7.948977
+link,1,learned_full,1.31305,1.9111,2.97,1.66,0.75,0.66,7.5,4.5,18.2,2.82,40,1.426521
+link,1,oracle_cal,1.32530,1.8542,2.00,1.48,0.63,0.48,6.4,3.5,17.7,1.64,0,0.507280
+link,1,oracle,1.33205,1.9254,3.00,1.61,0.68,0.61,7.6,4.2,18.0,2.87,0,0.000000
+#   link_slope=1.00 bestFixedK=1
+link,4,bestFixedK,2.39521,5.6000,4.00,4.00,2.40,0.00,5.6,0.0,49.6,2.05,0,0.000000
+link,4,engine_rule,1.79040,5.7709,32.00,5.47,3.70,0.85,21.4,2.6,42.6,18.76,0,25.250647
+link,4,learned_full,2.33664,5.6104,7.08,4.01,2.40,0.00,8.0,0.0,48.4,4.56,47,2.445075
+link,4,oracle_cal,2.39521,5.6000,4.00,4.00,2.40,0.00,5.6,0.0,49.6,2.05,0,0.000000
+link,4,oracle,2.39521,5.6000,4.00,4.00,2.40,0.00,5.6,0.0,49.6,2.05,0,0.000000
+#   link_slope=-0.50 bestFixedK=1
+link,4,bestFixedK,2.53464,5.9102,4.00,4.00,2.09,0.00,5.6,0.0,49.7,1.79,0,0.000000
+link,4,engine_rule,1.94196,6.2349,32.00,5.45,3.22,0.85,21.5,2.7,42.7,18.54,0,23.383240
+link,4,learned_full,2.45921,5.8969,7.21,4.01,2.11,0.00,8.1,0.0,48.4,4.43,20,2.975788
+link,4,oracle_cal,2.53464,5.9102,4.00,4.00,2.09,0.00,5.6,0.0,49.7,1.79,0,0.000000
+link,4,oracle,2.53464,5.9102,4.00,4.00,2.09,0.00,5.6,0.0,49.7,1.79,0,0.000000
+#   link_slope=0.00 bestFixedK=1
+link,4,bestFixedK,2.60180,6.0591,4.00,4.00,1.94,0.00,5.6,0.0,49.8,1.67,0,0.000000
+link,4,engine_rule,2.02986,6.5083,32.00,5.46,2.95,0.86,21.5,2.7,42.8,18.40,0,21.982618
+link,4,learned_full,2.54179,6.0788,6.84,4.03,1.95,0.01,7.8,0.0,48.7,3.99,48,2.306545
+link,4,oracle_cal,2.60180,6.0591,4.00,4.00,1.94,0.00,5.6,0.0,49.8,1.67,0,0.000000
+link,4,oracle,2.60180,6.0591,4.00,4.00,1.94,0.00,5.6,0.0,49.8,1.67,0,0.000000
+#   link_slope=0.25 bestFixedK=1
+link,4,bestFixedK,2.66427,6.1973,4.00,4.00,1.80,0.00,5.6,0.0,49.9,1.55,0,0.000000
+link,4,engine_rule,2.11343,6.7683,32.00,5.46,2.69,0.86,21.5,2.7,42.8,18.26,0,20.675248
+link,4,learned_full,2.61169,6.2737,6.63,4.13,1.86,0.04,7.6,0.2,49.1,3.63,49,1.973646
+link,4,oracle_cal,2.66427,6.1973,4.00,4.00,1.80,0.00,5.6,0.0,49.9,1.55,0,0.000000
+link,4,oracle,2.66427,6.1973,4.00,4.00,1.80,0.00,5.6,0.0,49.9,1.55,0,0.000000
+#   link_slope=0.50 bestFixedK=1
+link,4,bestFixedK,2.77761,6.4470,4.00,4.00,1.55,0.00,5.6,0.0,50.0,1.34,0,0.000000
+link,4,engine_rule,2.25447,7.2014,32.00,5.47,2.27,0.86,21.6,2.7,43.0,18.03,0,18.834212
+link,4,learned_full,2.73148,6.8649,7.33,4.67,1.81,0.23,7.8,0.9,50.0,3.55,38,1.660838
+link,4,oracle_cal,2.77761,6.4470,4.00,4.00,1.55,0.00,5.6,0.0,50.0,1.34,0,0.000000
+link,4,oracle,2.77761,6.4470,4.00,4.00,1.55,0.00,5.6,0.0,50.0,1.34,0,0.000000
+#   link_slope=1.00 bestFixedK=1
+
+# SECTION transfer: hazard weights frozen on source, evaluated on target
+# rate measured after a 30% warmup; frozen = no learning at all
+transfer,1,coding_unfamiliar->coding_unfamiliar,frozen=1.15877,cold_adapt=1.28635,bestFixedK=1.24560(K=2)
+transfer,1,coding_unfamiliar->reasoning,frozen=1.26108,cold_adapt=1.27689,bestFixedK=1.24265(K=1)
+transfer,1,coding_unfamiliar->tools,frozen=2.07506,cold_adapt=2.59226,bestFixedK=2.10512(K=8)
+transfer,1,coding_unfamiliar->repetitive,frozen=2.46048,cold_adapt=2.85028,bestFixedK=2.80020(K=8)
+transfer,1,coding_unfamiliar->adversarial,frozen=0.92847,cold_adapt=1.10196,bestFixedK=1.06430(K=1)
+transfer,1,reasoning->coding_unfamiliar,frozen=1.20978,cold_adapt=1.28635,bestFixedK=1.24560(K=2)
+transfer,1,reasoning->reasoning,frozen=1.22253,cold_adapt=1.27689,bestFixedK=1.24265(K=1)
+transfer,1,reasoning->tools,frozen=1.67513,cold_adapt=2.59226,bestFixedK=2.10512(K=8)
+transfer,1,reasoning->repetitive,frozen=1.96583,cold_adapt=2.85028,bestFixedK=2.80020(K=8)
+transfer,1,reasoning->adversarial,frozen=1.02303,cold_adapt=1.10196,bestFixedK=1.06430(K=1)
+transfer,1,tools->coding_unfamiliar,frozen=1.08437,cold_adapt=1.28635,bestFixedK=1.24560(K=2)
+transfer,1,tools->reasoning,frozen=1.12310,cold_adapt=1.27689,bestFixedK=1.24265(K=1)
+transfer,1,tools->tools,frozen=2.56505,cold_adapt=2.59226,bestFixedK=2.10512(K=8)
+transfer,1,tools->repetitive,frozen=2.77194,cold_adapt=2.85028,bestFixedK=2.80020(K=8)
+transfer,1,tools->adversarial,frozen=0.92970,cold_adapt=1.10196,bestFixedK=1.06430(K=1)
+transfer,1,repetitive->coding_unfamiliar,frozen=1.07374,cold_adapt=1.28635,bestFixedK=1.24560(K=2)
+transfer,1,repetitive->reasoning,frozen=1.18496,cold_adapt=1.27689,bestFixedK=1.24265(K=1)
+transfer,1,repetitive->tools,frozen=2.56330,cold_adapt=2.59226,bestFixedK=2.10512(K=8)
+transfer,1,repetitive->repetitive,frozen=2.85574,cold_adapt=2.85028,bestFixedK=2.80020(K=8)
+transfer,1,repetitive->adversarial,frozen=0.86120,cold_adapt=1.10196,bestFixedK=1.06430(K=1)
+transfer,1,adversarial->coding_unfamiliar,frozen=1.20329,cold_adapt=1.28635,bestFixedK=1.24560(K=2)
+transfer,1,adversarial->reasoning,frozen=1.22936,cold_adapt=1.27689,bestFixedK=1.24265(K=1)
+transfer,1,adversarial->tools,frozen=1.64917,cold_adapt=2.59226,bestFixedK=2.10512(K=8)
+transfer,1,adversarial->repetitive,frozen=1.94201,cold_adapt=2.85028,bestFixedK=2.80020(K=8)
+transfer,1,adversarial->adversarial,frozen=1.01217,cold_adapt=1.10196,bestFixedK=1.06430(K=1)
+
+# SECTION calibration: predicted survival vs realized, learned_full
+# calibration coding_unfamiliar/S1: bin,pred_mean,real_mean,n
+# calib coding_unfamiliar/S1,2,0.2754,0.2710,369
+# calib coding_unfamiliar/S1,3,0.3568,0.3239,1976
+# calib coding_unfamiliar/S1,4,0.4487,0.4159,1969
+# calib coding_unfamiliar/S1,5,0.5477,0.5021,1434
+# calib coding_unfamiliar/S1,6,0.6466,0.5984,996
+# calib coding_unfamiliar/S1,7,0.7414,0.7366,410
+# calib coding_unfamiliar/S1,8,0.8301,0.7766,94
+# calib coding_unfamiliar/S1,9,0.9146,1.0000,2
+# calibration coding_unfamiliar/S8: bin,pred_mean,real_mean,n
+# calib coding_unfamiliar/S8,4,0.4949,0.2222,9
+# calib coding_unfamiliar/S8,5,0.5630,0.6121,214
+# calib coding_unfamiliar/S8,6,0.6583,0.6566,399
+# calib coding_unfamiliar/S8,7,0.7485,0.7060,670
+# calib coding_unfamiliar/S8,8,0.8287,0.8274,197
+# calib coding_unfamiliar/S8,9,0.9088,0.7500,4
+# calibration tools/S1: bin,pred_mean,real_mean,n
+# calib tools/S1,2,0.2679,0.3586,237
+# calib tools/S1,3,0.3487,0.5608,255
+# calib tools/S1,4,0.4563,0.7151,358
+# calib tools/S1,5,0.5551,0.8685,844
+# calib tools/S1,6,0.6602,0.8908,3243
+# calib tools/S1,7,0.7585,0.9167,10891
+# calib tools/S1,8,0.8477,0.9603,16128
+# calib tools/S1,9,0.9237,0.9855,5117
+# calibration tools/S8: bin,pred_mean,real_mean,n
+# calib tools/S8,5,0.5743,0.9677,31
+# calib tools/S8,6,0.6542,0.9792,144
+# calib tools/S8,7,0.7775,0.9351,3819
+# calib tools/S8,8,0.8642,0.9624,81772
+# calib tools/S8,9,0.9237,0.9815,50789
+# calibration repetitive/S1: bin,pred_mean,real_mean,n
+# calib repetitive/S1,4,0.4904,0.5321,156
+# calib repetitive/S1,5,0.5551,0.5544,2289
+# calib repetitive/S1,6,0.6572,0.7387,4233
+# calib repetitive/S1,7,0.7576,0.8700,13103
+# calib repetitive/S1,8,0.8509,0.9341,19157
+# calib repetitive/S1,9,0.9323,0.9755,12542
+# calibration repetitive/S8: bin,pred_mean,real_mean,n
+# calib repetitive/S8,7,0.7814,0.7862,4078
+# calib repetitive/S8,8,0.8651,0.9366,87270
+# calib repetitive/S8,9,0.9281,0.9768,80094
+
+# SECTION overhead: policy CPU cost on this host, ns per round
+overhead,1,engine_rule,34.7
+overhead,1,learned_theta0.30,1752.2
+overhead,1,learned_costaware_K8,2003.3
+overhead,1,learned_full,4697.3
+overhead,1,oracle,36.6
+overhead,8,engine_rule,37.2
+overhead,8,learned_theta0.30,7272.9
+overhead,8,learned_costaware_K8,3608.7
+overhead,8,learned_full,27578.0
+overhead,8,oracle,38.9

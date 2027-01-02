@@ -1,0 +1,25 @@
+selftest ok
+preflight flags= 0 base=0x00070000 candidate=0x00070010 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 1 base=0x00070001 candidate=0x00070011 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 2 base=0x00070002 candidate=0x00070012 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 3 base=0x00070003 candidate=0x00070013 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 4 base=0x00070004 candidate=0x00070014 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 5 base=0x00070005 candidate=0x00070015 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 6 base=0x00070006 candidate=0x00070016 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 7 base=0x00070007 candidate=0x00070017 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 8 base=0x00070008 candidate=0x00070018 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags= 9 base=0x00070009 candidate=0x00070019 xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags=10 base=0x0007000a candidate=0x0007001a xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags=11 base=0x0007000b candidate=0x0007001b xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags=12 base=0x0007000c candidate=0x0007001c xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags=13 base=0x0007000d candidate=0x0007001d xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags=14 base=0x0007000e candidate=0x0007001e xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight flags=15 base=0x0007000f candidate=0x0007001f xor=0x00000010 cand_accepts_base=0 base_st_on_candidate=9 base_self=0 cand_self=1
+preflight: mode mismatches=16/16 candidate-accepts-base=0/16 base-accepts-candidate=0/16 self-consistency violations=0/16 (base refuses with status 9, capability bit 0x10)
+prop rows=4096 prompt=4096 p0=0 prefix=0 emit=0 dead_rows=2048 of 4096
+prop rows=4096 prompt=8192 p0=0 prefix=0 emit=0 dead_rows=4096 of 4096
+prop rows=8192 prompt=8192 p0=100 prefix=4096 emit=0 dead_rows=2148 of 8192
+prop rows=4096 prompt=4096 p0=0 prefix=0 emit=2 dead_rows=2046 of 4096
+prop rows=2048 prompt=2048 p0=1024 prefix=1024 emit=1 dead_rows=1024 of 2048
+prop rows=6000 prompt=8192 p0=0 prefix=0 emit=0 dead_rows=6000 of 6000
+late_dead property: checked=162738 violations=0 dead_rows=17362 live_rows=11166 inactive_configs=0 of 6

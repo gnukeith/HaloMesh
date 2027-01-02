@@ -1,0 +1,42 @@
+d132 one-leaf alternative production-dependency witness
+V=reference-v8/kernels; x08=cycle/pinned/x08/candidate
+
+[OK] A1 x08 engine validator accepts even-alt fork plan: rows=4 alt_pos=512
+[OK] A2 production forward_execute rejects fork plan: row3 expected abs_pos=513 actual=512; forward.cpp:2826 returns PROTOCOL
+[OK] A3 control linear plan passes forward positions: 3 contiguous rows accepted
+     static candidate blockers: DeviceGaps::complete()=false (spec_leaf_fork.hpp:184,190); pending_alt_valid never written by proposer.
+
+[OK] B1 fork alt Engram hash uses sibling primary token: alt row tokens={cur,prev0,prev1,prev2}=[4001,3001,2001,2000] hash=1704665
+[OK] B2 reference alt Engram hash excludes sibling: ref alt tokens=[4001,2001,2000,1001] hash=2902043
+[OK] B3 NEGATIVE CONTROL swap_sibling: fork alt hash changes while reference alt hash is invariant: ref_hash=2902043==2902043, fork_hash=1704665!=11743198
+[OK] B4 production post-verify hist keeps sibling instead of alt under alt commit: rollback valid_rows=3 replays row0..row2; fork hist[0]=3001 ref hist[0]=4001
+     impact: layer1/layer14 Engram buckets for alt leaf and next-turn history depend on sibling.
+
+[OK] C1 reference alt top-512 excludes group 512 and drops only 512: ref drops group 512 (alt self score 900)
+[OK] C2 fork alt top-512 reads sibling page group 512 and drops group 0: fork drops group 0 (sibling score 2000)
+[OK] C3 BLOCKER same-pass selected key set differs: symmetric_difference={0,512} value_sum ref=1 fork=-1
+[OK] C4 NEGATIVE CONTROL swap_sibling: fork still follows page sibling, not alt: swapped ref drops 0; fork drops 512 and excludes alt self group
+[OK] C5 POSITIVE CONTROL remove_sibling: fork selection equals reference: page group 512=alt -> symmetric_difference empty
+     impact: layer20 indexer and all downstream sparse attention select different keys.
+
+[OK] D1 production run mapping puts alt row at alt_pos+1: alt row index V=3 -> p0+3=513, true alt_pos=512
+[OK] D2 window_ring_update leaves primary in alt_pos ring slot: ring[512%128]=row2(primary), ring[513%128]=row3(alt); commit writeback required
+[OK] D3 cr=2 compressor closes pair with primary sibling and alt row: gcount=2; group1 pair=(512,513) inputs=row2(primary)+row3(alt); reference alt pairs only with future bonus
+[OK] D4 cr=2 comp_state even slot holds primary, not committed alt: comp_state[slot0]=primary(row2, assumed512), comp_state[slot1]=alt(row3, assumed513); next odd 513 reads slot0
+[OK] D5 cr=1 layer20 page group 512 receives primary, alt lands in group 513: page group512=primary latent/key; page group513=alt; reference alt commit needs group512=alt
+     impact: ring, comp_state and source-20 pages collide at the shared absolute position.
+
+[OK] E1 single-slot max fork rows=16 is tree-mask legal: m=16, n-tree_start=2 -> legal
+[OK] E2 two slots V=8 each -> rows=18 -> tree mask rejected: 18>16 -> hm_sparse_mla returns HM_INVALID_ARGUMENT
+[OK] E3 six slots V=2 each -> rows=18; eight sessions -> rows=24 -> rejected: x08 bounds kMaxForkRows per slot, but p.m is total batch rows
+[OK] E4 control dropping p.tree removes m<=16 gate: but x08 contract requires production tree mask; hook list has no alternative
+     impact: multi-slot batches with >16 total rows cannot carry x08's tree mask.
+
+[OK] F1 production observe(V,V) censors perfect V=2 probe: ema_accept=3.0f
+[OK] F2 x08 observe(V+1,V) changes adaptive EMA: ema_accept=2.75f (V=2) != production 3.0f; draft_cap/DraftQuota weight changes next turn
+[OK] F3 NEGATIVE CONTROL passing production count V removes divergence: observe(V,V) invariant; x08 has no hook to pass V
+[OK] G1 only continuing alt choice eliminates one target traversal: 4 outcome cases: production traversals=6, fork traversals=5, eliminated=1 (alt+continuing only); all other outcomes eliminate 0
+[OK] G2 every fork case pays one extra plan row even when zero traversals are eliminated: extra_plan_rows=4 across 4 cases; row savings are not traversal savings
+
+SUMMARY checks=26 unexpected=0
+VERDICT: BLOCKED — x08's one-leaf alternative does not traverse the production state dependencies or reach next-turn parity. Hand to A and coordinator.

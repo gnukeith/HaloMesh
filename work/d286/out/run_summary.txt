@@ -1,0 +1,8 @@
+D286 full run: failures=none
+D271 red: {"cases": 19, "exit": 1, "expectation_failures": ["M11 receipt arm swap accepted: receipt arm c13 for sealed md4 arm 'y12'"], "m11_disposition": "UNHANDLED_RECEIPT_ARM_DISAGREEMENT", "m11_md4_replay": {"detail": "recipe_binding: the sealed arm 'y12' is not the
+suite: decisions_equal=True entries=[('E1_clean_10pair_ABBA_three_rank', 1122), ('E4_recovery_new_epoch_fresh_histories', 1122)]
+d261: results_equal=True oracle={'cases': 22484, 'd133_mismatches': 0, 'worst_window_mismatches': 0} derived=(True,1122) suite_equal=True
+d280: {'checks_51_51': True}
+harness: 42/42 in 54.564s
+m11 joined: first=arm detail=receipt arm 'c13' != sealed 'y12'
+patch: PATCH_APPLY_OK; HASH_MATCH bfa57ac55ea15c6b484f47e73405e0d14462093681208d73fc3801fdd6fff81c

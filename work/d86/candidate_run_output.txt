@@ -1,0 +1,12 @@
+accept seed=1 u=0x1.5c387edbf96e8p-1 dense=0x1.5c387edbf96e9p-1 grouped=0x1.5c387edbf96e8p-1 first=0 committed=2
+accept seed=1 u=0x1.5c387edbf96e8p-1 dense=0x1.5c387edbf96e8p-1 grouped=0x1.5c387edbf96e7p-1 first=1 committed=1
+bonus seed=1 u=0x1.775de3a7c6f45p-1 p0=0x1.775de3a7c6f45p-1 cut=0x1.775de3a7c6f45p-1 grouped_cut=0x1.775de3a7c6f4cp-1 token=1
+bonus seed=1 u=0x1.775de3a7c6f45p-1 p0=0x1.775de3a7c6f46p-1 cut=0x1.775de3a7c6f45p-1 grouped_cut=0x1.775de3a7c6f4cp-1 token=0
+draft equality seed=8 u=0x1.77d200a854f32p-1 token=1
+shard edge, ULP, equality, terminal subnormal and zero residual controls passed
+cycles=32807 full=35 errors=3 EOS/cap=4814 rejection0/1/2/bonus=20796 2861 636 3697 
+certificate hit/miss Q,residual,bonus incl controls 98420/1 24293/1 3695/4 
+
+real	0m0.468s
+user	0m0.426s
+sys	0m0.040s

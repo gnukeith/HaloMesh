@@ -1,0 +1,18 @@
+-- base identity
+940f84060c9c5116f77e1b65cc0b015fa7c6c8f5f067c8773ecf75fb9a985b07  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/mf3/consumer/validate_frames_v2.py
+940f84060c9c5116f77e1b65cc0b015fa7c6c8f5f067c8773ecf75fb9a985b07  /workspace/HaloMesh/work/d194/candidate/consumer/validate_frames_v2.py
+cccc936b68ed6edd3a2cf220299e2ae457ae96894007870a79468cd4edfe8140  /workspace/HaloMesh/work/d194/candidate/consumer/validate_frames_v3.py
+-- 1. original mf7 patch: pristine mf3 base -> candidate v3
+checking file consumer/validate_frames_v2.py
+patched mf3 base is byte-identical to candidate validate_frames_v3.py
+-- 2. d194 delta patch: pristine v3 -> candidate v4
+checking file consumer/validate_frames_v3.py
+patched v3 is byte-identical to candidate validate_frames_v4.py
+ebca5d0ac92d8d866a6423b96e50f3e6007ce8c5602c0181ca41055c3a65623d  /workspace/HaloMesh/work/d194/candidate/out/patchcheck/v4/consumer/validate_frames_v3.py
+ebca5d0ac92d8d866a6423b96e50f3e6007ce8c5602c0181ca41055c3a65623d  /workspace/HaloMesh/work/d194/candidate/consumer/validate_frames_v4.py
+-- 3. negative control: v4 delta must not apply to an unrelated reader
+unrelated reader rejected the v4 delta, as required
+-- patch stats
+v3: bytes=45501 hunks=18 +629 -63
+v4: bytes=7516 hunks=10 +64 -14
+verify_patch_rc=0

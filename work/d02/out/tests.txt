@@ -1,0 +1,22 @@
+test_all_65536_words (test_bx.TestContainer.test_all_65536_words) ... ok
+test_digit_packing_round_trips_every_width (test_bx.TestContainer.test_digit_packing_round_trips_every_width) ... ok
+test_escape_index_survives_a_block_with_no_escapes (test_bx.TestContainer.test_escape_index_survives_a_block_with_no_escapes) ... ok
+test_never_expands_past_raw_plus_header (test_bx.TestContainer.test_never_expands_past_raw_plus_header) ... ok
+test_rejects_corruption (test_bx.TestContainer.test_rejects_corruption) ... ok
+test_round_trip_shapes (test_bx.TestContainer.test_round_trip_shapes) ... ok
+test_truncation_rejected (test_bx.TestContainer.test_truncation_rejected) ... ok
+test_matches_cycle_script (test_bx.TestMeasure.test_matches_cycle_script) ... ok
+test_sizes_matches_cycle_script (test_bx.TestMeasure.test_sizes_matches_cycle_script) ... ok
+test_bx16_is_smallest_fixed_width_on_every_class (test_bx.TestProjection.test_bx16_is_smallest_fixed_width_on_every_class)
+The report's central size claim, checked per role and shape. ... ok
+test_bx_bound_is_never_optimistic (test_bx.TestProjection.test_bx_bound_is_never_optimistic)
+BX16's projection must not beat what the encoder can actually reach. ... ok
+test_reproduces_published_totals (test_bx.TestProjection.test_reproduces_published_totals)
+The cycle's own policy totals must come back exactly. ... ok
+test_selftest (test_bx.TestTool.test_selftest) ... ok
+test_stdin_round_trip (test_bx.TestTool.test_stdin_round_trip) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.628s
+
+OK

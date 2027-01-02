@@ -1,0 +1,73 @@
+D168 run: core=7 lock=limits/7 read-only inputs=checksummed
+inputs: 36 checksums OK
+g++ version: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+params: dim=5632 n_layers=92 hidden_dim=22528 pattern_M=40 pattern_star=12 pattern_E=36 pattern_dash=4 main_moe=36 dense_ffn=4 mtp=1
+headers: files=13 tensors=77432 header_only=true
+routed_w2: N=1536 K=7168 groups=224 experts_per_layer=512 experts_total=18944 weight_bytes=104287174656 scale_bytes=6517948416 total_bytes=110805123072
+w2_context: dense_bf16_layers=4 dense_bf16_bytes=1015021568 shared_bf16_layers=37 shared_bf16_bytes=2987393024 routed_native_bytes=110805123072 total_w2_bytes=114807537664
+all_tensor_bytes=258257436246
+PASS header audit: shapes, pairing, layer pattern, expert counts and byte totals
+D168 host mapper tests: strict FP flags expected -ffp-contract=off -fno-fast-math
+PASS geometry_and_splits checks=27
+PASS roundtrip_dims checks=130 cases=10 rows=7150
+PASS corruption_and_padding checks=53
+PASS sign_zero checks=3
+PASS kernel_differential checks=100 cases=126 rows=73866
+PASS exception_tags checks=40
+INFO cross_shard_mismatch: max_rows_differ=51 of 65 seed=377815040 alt=51
+PASS cross_shard_and_conditional checks=10
+MEMORY per_expert_native=5849088 per_expert_layout_3shard=5849472 header_3shard=384 block_scratch=26112
+MEMORY main36_native=107810390016 main36_layout=107817467904 main36_peak_double=215627857920
+MEMORY mtp1_native=2994733056 mtp1_layout=2994929664
+MEMORY all37_native=110805123072 all37_layout=110812397568 all37_peak_double=221617520640 headers=7274496
+MEMORY dense_w2_bf16=1015021568 shared_w2_bf16=2987393024 routed_plus_dense_shared_w2=114807537664 all_tensors=258257436246
+MEMORY all_layout_plus_one_native_expert_plus_scratch=110818272768 layer37_source_plus_layout_peak=5989662720
+MEMORY all37_single_record_layout=110807547904 all37_single_record_headers=2424832
+INFO all37_native_GiB=103.195 all37_layout_GiB=103.202 all37_double_GiB=206.397 all_tensors_GiB=240.521
+PASS memory_accounting checks=21
+RESULT: PASS checks=384 failures=0
+clang++ version: clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+D168 host mapper tests: strict FP flags expected -ffp-contract=off -fno-fast-math
+PASS geometry_and_splits checks=27
+PASS roundtrip_dims checks=130 cases=10 rows=7150
+PASS corruption_and_padding checks=53
+PASS sign_zero checks=3
+PASS kernel_differential checks=100 cases=126 rows=73866
+PASS exception_tags checks=40
+INFO cross_shard_mismatch: max_rows_differ=51 of 65 seed=377815040 alt=51
+PASS cross_shard_and_conditional checks=10
+MEMORY per_expert_native=5849088 per_expert_layout_3shard=5849472 header_3shard=384 block_scratch=26112
+MEMORY main36_native=107810390016 main36_layout=107817467904 main36_peak_double=215627857920
+MEMORY mtp1_native=2994733056 mtp1_layout=2994929664
+MEMORY all37_native=110805123072 all37_layout=110812397568 all37_peak_double=221617520640 headers=7274496
+MEMORY dense_w2_bf16=1015021568 shared_w2_bf16=2987393024 routed_plus_dense_shared_w2=114807537664 all_tensors=258257436246
+MEMORY all_layout_plus_one_native_expert_plus_scratch=110818272768 layer37_source_plus_layout_peak=5989662720
+MEMORY all37_single_record_layout=110807547904 all37_single_record_headers=2424832
+INFO all37_native_GiB=103.195 all37_layout_GiB=103.202 all37_double_GiB=206.397 all_tensors_GiB=240.521
+PASS memory_accounting checks=21
+RESULT: PASS checks=384 failures=0
+D168 host mapper tests: strict FP flags expected -ffp-contract=off -fno-fast-math
+PASS geometry_and_splits checks=27
+PASS roundtrip_dims checks=130 cases=10 rows=7150
+PASS corruption_and_padding checks=53
+PASS sign_zero checks=3
+PASS kernel_differential checks=100 cases=126 rows=73866
+PASS exception_tags checks=40
+INFO cross_shard_mismatch: max_rows_differ=51 of 65 seed=377815040 alt=51
+PASS cross_shard_and_conditional checks=10
+MEMORY per_expert_native=5849088 per_expert_layout_3shard=5849472 header_3shard=384 block_scratch=26112
+MEMORY main36_native=107810390016 main36_layout=107817467904 main36_peak_double=215627857920
+MEMORY mtp1_native=2994733056 mtp1_layout=2994929664
+MEMORY all37_native=110805123072 all37_layout=110812397568 all37_peak_double=221617520640 headers=7274496
+MEMORY dense_w2_bf16=1015021568 shared_w2_bf16=2987393024 routed_plus_dense_shared_w2=114807537664 all_tensors=258257436246
+MEMORY all_layout_plus_one_native_expert_plus_scratch=110818272768 layer37_source_plus_layout_peak=5989662720
+MEMORY all37_single_record_layout=110807547904 all37_single_record_headers=2424832
+INFO all37_native_GiB=103.195 all37_layout_GiB=103.202 all37_double_GiB=206.397 all_tensors_GiB=240.521
+PASS memory_accounting checks=21
+RESULT: PASS checks=384 failures=0
+MUTANT PASS zero_fill_dead_nibble: FAIL sign_zero_bit_mismatch : mode=0 got=0 want=2147483648
+MUTANT PASS slot_ignored: FAIL prod_G75_U2_bit_mismatch : slot=0 row=0 mode=0 got=1090793902 want=1093399152
+MUTANT PASS scale255_dead_skipped: FAIL tag_scale_255_dead
+MUTANT PASS finish_tree_permuted: FAIL prod_rank_split_m0_p0_bit_mismatch : slot=0 row=2 mode=0 got=1058007618 want=1058007620
+MUTANT PASS mapper_nibble_flip: FAIL roundtrip_weight_exact_prod_N1536_K7168_R3
+ALL D168 HOST CHECKS PASS

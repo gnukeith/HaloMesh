@@ -1,0 +1,17 @@
+latevote L2 model: compact record=876 B, baseline record=1184 B
+proto=A fault=matched         rounds=2 bytes_r=1752 status=0/0/0 work=1/1/1 commits=1/1/1 timeout=0 clean=0
+proto=B fault=matched         rounds=1 bytes_r=876 status=0/0/0 work=1/1/1 commits=1/1/1 timeout=0 clean=0
+proto=C fault=matched         rounds=2 bytes_r=908 status=0/0/0 work=1/1/1 commits=1/1/1 timeout=0 clean=0
+proto=A fault=desc_same_shape rounds=1 bytes_r=876 status=9/9/9 work=0/0/0 commits=0/0/0 timeout=0 clean=1
+proto=B fault=desc_same_shape rounds=1 bytes_r=876 status=9/9/9 work=1/1/1 commits=0/0/0 timeout=0 clean=1
+proto=C fault=desc_same_shape rounds=1 bytes_r=876 status=9/9/9 work=0/0/0 commits=0/0/0 timeout=0 clean=1
+proto=A fault=desc_shape_diff rounds=1 bytes_r=876 status=9/9/9 work=0/0/0 commits=0/0/0 timeout=0 clean=1
+proto=B fault=desc_shape_diff rounds=0 bytes_r=0 status=4/4/4 work=1/1/0 commits=0/0/0 timeout=1 clean=0
+proto=C fault=desc_shape_diff rounds=1 bytes_r=876 status=9/9/9 work=0/0/0 commits=0/0/0 timeout=0 clean=1
+proto=A fault=late_local_err  rounds=2 bytes_r=1752 status=9/9/9 work=1/1/1 commits=0/0/0 timeout=0 clean=1
+proto=B fault=late_local_err  rounds=1 bytes_r=876 status=9/9/9 work=1/1/1 commits=0/0/0 timeout=0 clean=1
+proto=C fault=late_local_err  rounds=2 bytes_r=908 status=9/9/9 work=1/1/1 commits=0/0/0 timeout=0 clean=1
+proto=A fault=absent_rank2    rounds=1 bytes_r=876 status=4/4/99 work=0/0/0 commits=0/0/0 timeout=1 clean=0
+proto=B fault=absent_rank2    rounds=0 bytes_r=0 status=4/4/99 work=0/0/0 commits=0/0/0 timeout=1 clean=0
+proto=C fault=absent_rank2    rounds=1 bytes_r=876 status=4/4/99 work=0/0/0 commits=0/0/0 timeout=1 clean=0
+latevote summary: checks=27 failures=0

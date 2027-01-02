@@ -1,0 +1,154 @@
+ENV mxcsr_before=0x1f80 after=0x1f80
+CODEC e4_mags=127 e4_signed_finite=254 min_nz=0x3b000000 max=0x43e00000 roundtrip_signed=254/254 preserve_would_fire_finite=0 asc_valid=255/255
+FMA_INV checks=406400 dead_noop_fail=0 grid_fail=0 mode_diff_fail=0
+SUBNORMAL_SWEEP cases=16256 vdiff=0
+PAIR_CHAIN cases=209792 diff=0
+TERM_GRID mode=0 cells=1235475 p0=143314 n0=78289 psub=0 nsub=0 pnorm=429111 nnorm=429111 special=155650 ord_ws_then_asc_diff=23392 ord_v_times_aw_diff=31464
+TERM_GRID mode=1 cells=1235475 p0=141782 n0=76757 psub=0 nsub=0 pnorm=430643 nnorm=430643 special=155650 ord_ws_then_asc_diff=26360 ord_v_times_aw_diff=33060
+TERM_GRID mode=2 cells=1235475 p0=119665 n0=54640 psub=23649 nsub=23649 pnorm=429111 nnorm=429111 special=155650 ord_ws_then_asc_diff=25268 ord_v_times_aw_diff=74200
+TERM_GRID mode=3 cells=1235475 p0=114031 n0=49006 psub=24542 nsub=24542 pnorm=433852 nnorm=433852 special=155650 ord_ws_then_asc_diff=13524 ord_v_times_aw_diff=25930
+EXTREME_SCALE rows=1024 codes=8x8x4x4
+WAVE_SEQ alphabet=47 core=12 seq4_cases=82944 fail=0 k_m0=3082,0,0,0,8827,8827,0
+FINISH_TREE cases=6718464 fail=0 m0_k=1673055,6561,0,0,0,0,0 m3_k=97443,1,569621,569621,221465,221465,0
+KERNEL_SEARCH trials=1580 policy_mode_cases=25280 diff=0 bad_cases=4344 overflow=4344 nonbad_cases=20936
+D184_RAW mode=0 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 part0=00000000 p1=80000000
+D184_RAW mode=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 part0=00000000 p1=80000000
+D184_RAW mode=2 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 part0=00000000 p1=80400000
+D184_RAW mode=3 dense=81c00000/0 guard=81c00000/0 noreplay=81c00000/0 part0=81200000 p1=80400000
+D184_E4M3 act_bits=00800000 encode_code=0 decode_bits=00000000 legal_grid=0 raw_dense_mode0=00000000
+D186_QUANT bf16_lane0=0080 scale_code=0 active=00000000 decoded0=00000000 all_zero=1
+D186_REACH bf16_2000_activation=0080
+D184_PRODUCER total_active=0 distinct_scales=1 scale_code=0 m0=00000000/00000000 m1=00000000/00000000 m2=00000000/00000000 m3=00000000/00000000
+EXTREME_TERM mode=0 ac=0 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=0 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=0 wc=127 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=0 wc=254 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=1 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=1 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=1 wc=127 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=0 ac=1 wc=254 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=0 ac=127 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=127 wc=1 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=0 ac=127 wc=127 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=0 ac=127 wc=254 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=0 ac=254 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=0 ac=254 wc=1 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=0 ac=254 wc=127 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=0 ac=254 wc=254 vp1=7f800000 vn1=ff800000
+EXTREME_TERM mode=1 ac=0 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=0 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=0 wc=127 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=0 wc=254 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=1 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=1 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=1 wc=127 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=1 ac=1 wc=254 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=1 ac=127 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=1 ac=127 wc=1 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=1 ac=127 wc=127 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=1 ac=127 wc=254 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=1 ac=254 wc=0 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=1 ac=254 wc=1 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=1 ac=254 wc=127 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=1 ac=254 wc=254 vp1=7f800000 vn1=ff800000
+EXTREME_TERM mode=2 ac=0 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=0 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=0 wc=127 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=0 wc=254 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=1 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=1 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=1 wc=127 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=2 ac=1 wc=254 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=2 ac=127 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=127 wc=1 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=2 ac=127 wc=127 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=2 ac=127 wc=254 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=2 ac=254 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=2 ac=254 wc=1 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=2 ac=254 wc=127 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=2 ac=254 wc=254 vp1=7f800000 vn1=ff800000
+EXTREME_TERM mode=3 ac=0 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=3 ac=0 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=3 ac=0 wc=127 vp1=00400000 vn1=80400000
+EXTREME_TERM mode=3 ac=0 wc=254 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=3 ac=1 wc=0 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=3 ac=1 wc=1 vp1=00000000 vn1=80000000
+EXTREME_TERM mode=3 ac=1 wc=127 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=3 ac=1 wc=254 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=3 ac=127 wc=0 vp1=00400000 vn1=80400000
+EXTREME_TERM mode=3 ac=127 wc=1 vp1=00800000 vn1=80800000
+EXTREME_TERM mode=3 ac=127 wc=127 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=3 ac=127 wc=254 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=3 ac=254 wc=0 vp1=3f800000 vn1=bf800000
+EXTREME_TERM mode=3 ac=254 wc=1 vp1=40000000 vn1=c0000000
+EXTREME_TERM mode=3 ac=254 wc=127 vp1=7f000000 vn1=ff000000
+EXTREME_TERM mode=3 ac=254 wc=254 vp1=7f800000 vn1=ff800000
+MAPPED mode=0 legal=1 dense=00000000/0 guard=00000000/0 noreplay=00000000/0 part0=00000000 p1=80000000 p4=80000000
+MAPPED mode=1 legal=1 dense=00000000/0 guard=00000000/0 noreplay=00000000/0 part0=00000000 p1=80000000 p4=80000000
+MAPPED mode=2 legal=1 dense=00000000/0 guard=00000000/0 noreplay=00000000/0 part0=00000000 p1=80400000 p4=80400000
+MAPPED mode=3 legal=1 dense=81600000/0 guard=81600000/0 noreplay=81600000/0 part0=00000000 p1=80400000 p4=80400000
+MUT_FOLD_ASC mode=0 legal=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 p0_dense=00000000 p0_norep=80000000
+MUT_FOLD_ASC mode=1 legal=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 p0_dense=00000000 p0_norep=80000000
+MUT_FOLD_ASC mode=2 legal=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 p0_dense=00000000 p0_norep=80000000
+MUT_FOLD_ASC mode=3 legal=1 dense=81c00000/0 guard=81c00000/0 noreplay=81c00000/0 p0_dense=81200000 p0_norep=81200000
+MUT_FOLD_ASC mismatch_modes=1110
+MUT_FOLD_BOTH mode=0 legal=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 p0_dense=00000000 p0_norep=80000000
+MUT_FOLD_BOTH mode=1 legal=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 p0_dense=00000000 p0_norep=80000000
+MUT_FOLD_BOTH mode=2 legal=1 dense=00000000/0 guard=00000000/0 noreplay=80000000/0 p0_dense=00000000 p0_norep=80000000
+MUT_FOLD_BOTH mode=3 legal=1 dense=81c00000/0 guard=81c00000/0 noreplay=81c00000/0 p0_dense=81200000 p0_norep=81200000
+MUT_FOLD_BOTH mismatch_modes=1110
+MUT_EXT ac=0 wc=0 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=0 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=0 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=0 mode=3 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=127 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=127 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=127 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=127 mode=3 d=8000c000/0 g=8000c000/0 n=8000c000/0 diff_dn=0
+MUT_EXT ac=0 wc=254 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=254 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=254 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=0 wc=254 mode=3 d=bc400000/0 g=bc400000/0 n=bc400000/0 diff_dn=0
+MUT_EXT ac=1 wc=0 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=0 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=0 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=0 mode=3 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=127 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=127 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=127 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=127 mode=3 d=80018000/0 g=80018000/0 n=80018000/0 diff_dn=0
+MUT_EXT ac=1 wc=254 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=254 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=254 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=1 wc=254 mode=3 d=bcc00000/0 g=bcc00000/0 n=bcc00000/0 diff_dn=0
+MUT_EXT ac=10 wc=0 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=10 wc=0 mode=1 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=10 wc=0 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=10 wc=0 mode=3 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=10 wc=127 mode=0 d=00000000/0 g=00000000/0 n=80000000/0 diff_dn=1
+MUT_EXT ac=10 wc=127 mode=1 d=00000000/0 g=00000000/0 n=80000000/0 diff_dn=1
+MUT_EXT ac=10 wc=127 mode=2 d=00000000/0 g=00000000/0 n=80000000/0 diff_dn=1
+MUT_EXT ac=10 wc=127 mode=3 d=81c00000/0 g=81c00000/0 n=81c00000/0 diff_dn=0
+MUT_EXT ac=10 wc=254 mode=0 d=c1400000/0 g=c1400000/0 n=c1400000/0 diff_dn=0
+MUT_EXT ac=10 wc=254 mode=1 d=c1400000/0 g=c1400000/0 n=c1400000/0 diff_dn=0
+MUT_EXT ac=10 wc=254 mode=2 d=c1400000/0 g=c1400000/0 n=c1400000/0 diff_dn=0
+MUT_EXT ac=10 wc=254 mode=3 d=c1400000/0 g=c1400000/0 n=c1400000/0 diff_dn=0
+MUT_EXT ac=254 wc=0 mode=0 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=254 wc=0 mode=1 d=bc400000/0 g=bc400000/0 n=bc400000/0 diff_dn=0
+MUT_EXT ac=254 wc=0 mode=2 d=00000000/0 g=00000000/0 n=00000000/0 diff_dn=0
+MUT_EXT ac=254 wc=0 mode=3 d=bc400000/0 g=bc400000/0 n=bc400000/0 diff_dn=0
+MUT_EXT ac=254 wc=127 mode=0 d=fbc00000/0 g=fbc00000/0 n=fbc00000/0 diff_dn=0
+MUT_EXT ac=254 wc=127 mode=1 d=fbc00000/0 g=fbc00000/0 n=fbc00000/0 diff_dn=0
+MUT_EXT ac=254 wc=127 mode=2 d=fbc00000/0 g=fbc00000/0 n=fbc00000/0 diff_dn=0
+MUT_EXT ac=254 wc=127 mode=3 d=fbc00000/0 g=fbc00000/0 n=fbc00000/0 diff_dn=0
+MUT_EXT ac=254 wc=254 mode=0 d=ffc00000/8 g=ffc00000/8 n=ffc00000/8 diff_dn=0
+MUT_EXT ac=254 wc=254 mode=1 d=ffc00000/8 g=ffc00000/8 n=ffc00000/8 diff_dn=0
+MUT_EXT ac=254 wc=254 mode=2 d=ffc00000/8 g=ffc00000/8 n=ffc00000/8 diff_dn=0
+MUT_EXT ac=254 wc=254 mode=3 d=ffc00000/8 g=ffc00000/8 n=ffc00000/8 diff_dn=0
+TAIL_K31 mode=0 d=3f800000/0 g=3f800000/0 n=3f800000/0 diff=0
+TAIL_K31 mode=1 d=3f800000/0 g=3f800000/0 n=3f800000/0 diff=0
+TAIL_K31 mode=2 d=3f800000/0 g=3f800000/0 n=3f800000/0 diff=0
+TAIL_K31 mode=3 d=3f800000/0 g=3f800000/0 n=3f800000/0 diff=0
+FORCE_ZERO d=3f800000/0 g=3f800000/0 n=3f800000/0 equal=1
+SCALE255 d=7f800000/12 w=0 g=7f800000/12 n=7f800000/12 equal=1
+RESULT fails=0

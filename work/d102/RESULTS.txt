@@ -1,0 +1,30 @@
+Geometry/capacity table (per-rank logical values):
+bs  pass1_pkt_B  tail_score_B  allreduce_rounds  baseline_calls  baseline_waits  candidate_calls  candidate_waits  baseline_agree_B  candidate_inline_B  candidate_host_readback_B  candidate_fused_readback_B
+1 65536 4096 1 2 3 1 2 72 92 4096 8
+2 131072 8192 1 2 3 1 2 72 92 8192 16
+3 196608 12288 1 2 3 1 2 72 92 12288 24
+4 262144 16384 1 2 3 1 2 72 92 16384 32
+5 327680 20480 1 2 3 1 2 72 92 20480 40
+6 393216 24576 1 2 3 1 2 72 92 24576 48
+7 458752 28672 1 2 3 1 2 72 92 28672 56
+8 524288 32768 1 2 3 1 2 72 92 32768 64
+9 589824 36864 1 2 3 1 2 72 92 36864 72
+10 655360 40960 1 2 3 1 2 72 92 40960 80
+11 720896 45056 1 2 3 1 2 72 92 45056 88
+12 786432 49152 1 2 3 1 2 72 92 49152 96
+13 851968 53248 1 2 3 1 2 72 92 53248 104
+14 917504 57344 1 2 3 1 2 72 92 57344 112
+15 983040 61440 1 2 3 1 2 72 92 61440 120
+16 1048576 65536 2 2 3 1 2 72 92 65536 128
+Negative greedy partial-sum (trial 1): p_base=0.013630734996173764 p_naive=0.01363073499617375 threshold=0.013630734996173762 masks=1/0
+Negative sampled partial sum: first differing prefix idx=107 acc_base=0.11787149470766119 acc_naive=0.11787149470766117 tokens=107/108
+
+CPU microbenchmark (host decision path only, core pinned externally):
+bs=1 greedy min_cum=0: baseline_ns=710.2 candidate_ns=904.1 candidate_fused_ns=230.2 ratio=0.785 fused_ratio=3.085 spread_b=11.1 spread_c=11.2 spread_f=1.5
+bs=1 sampled top_k=1: baseline_ns=3247.0 candidate_ns=1683.8 candidate_fused_ns=899.3 ratio=1.928 fused_ratio=3.611 spread_b=90.5 spread_c=141.4 spread_f=198.1
+bs=8 greedy min_cum=0: baseline_ns=5956.9 candidate_ns=5708.0 candidate_fused_ns=284.7 ratio=1.044 fused_ratio=20.924 spread_b=193.1 spread_c=425.5 spread_f=91.8
+bs=8 sampled top_k=1: baseline_ns=32332.5 candidate_ns=12097.6 candidate_fused_ns=5311.5 ratio=2.673 fused_ratio=6.087 spread_b=1612.3 spread_c=1143.6 spread_f=311.9
+bs=16 greedy min_cum=0: baseline_ns=12379.0 candidate_ns=10860.4 candidate_fused_ns=304.0 ratio=1.140 fused_ratio=40.724 spread_b=834.4 spread_c=735.6 spread_f=4.3
+bs=16 sampled top_k=1: baseline_ns=63359.6 candidate_ns=24076.7 candidate_fused_ns=10694.0 ratio=2.632 fused_ratio=5.925 spread_b=4854.4 spread_c=1943.6 spread_f=786.2
+
+Checks: 318 passed=318 failed=0

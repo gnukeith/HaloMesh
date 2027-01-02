@@ -1,0 +1,5 @@
+plan_sweep: checks=276392056 fail=0
+run_cases: checks=328251105 fail=0
+guard: world3_mismatches=0 (per-rank 15 nonidx falsely gated; 3 idx layers gated intentionally) world2_mismatches=0
+CHECK_RESULT PASS
+TOTAL checks=328251164 fail=0

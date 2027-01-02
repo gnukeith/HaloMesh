@@ -1,0 +1,30 @@
+
+=== mixed step: one 4096-row prefill chunk plus 8 decode sessions ===
+rows=4104  prefill=4096  decode=8
+schedule                       routed     shared     GiB/rank      vs v8     joined
+v8-ordered                      24160       2600       169.60     1.000x          0
+v8-ordered tile-aware           24160       2600       169.60     1.000x          0
+staggered                       24160       2600       169.60     1.000x          0
+rendezvous                      22320       2600       158.86     0.937x       1840
+co-resident                     24080       2600       169.13     0.997x          0
+v8-ordered+esrs256              17200       2600       128.98     0.760x          0
+co-resident+esrs256             17120       2600       128.51     0.758x          0
+full-batch oracle               22400       2600       159.33     0.939x          0
+full-batch+esrs256              15360       2600       118.24     0.697x          0
+
+Release point of the decode rows. Byte-time is the weight bytes streamed
+before the row leaves the MoE stage; under a bandwidth-bound model it is the
+wait. The v8-ordered decode tile is the last dispatch of the step.
+schedule                         dispatch             of byte-time GiB
+v8-ordered                             79             80       169.60
+v8-ordered tile-aware                  79             80       169.60
+staggered                              79             80       169.60
+rendezvous                             79             80       158.86
+co-resident                            78             80       168.87
+v8-ordered+esrs256                     79             80       128.98
+co-resident+esrs256                    78             80       128.25
+full-batch oracle                      39             40       159.33
+full-batch+esrs256                     39             40       118.24
+
+A row cannot leave a dispatch before that dispatch finishes, so per-row
+release only separates cohorts that sit in different dispatches.

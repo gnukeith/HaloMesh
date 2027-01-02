@@ -1,0 +1,13 @@
+D203 C19 reproduction (core 3, serialized, CPU host only, no HIP/device)
+pinned c18 manifest=8f431a26363a50c83a430e8b3d90d5a8f65679b7b203f91932505365d3869445
+verify_pin=0 (expect 0)
+patch_apply=0 (expect 0, no offset/fuzz)
+mutant_diff_rc=1 (expect 1: forward.cpp only)
+extract: c19=0 mutant=0 pinned=0 (expect 0 0 0)
+compile: c19_test=0 mutant_test=0 pinned_test=0 faults=0 (expect 0s)
+run: c19_test=0 (expect 0) mutant_test=1 (expect 1, mismatches=45 expect 45) pinned_test=0 (expect 0) faults=0 (expect 0)
+guard_extract: orig=0 cand=0 mutant=0 (expect 0 0 0)
+split_check_compile: orig=0 cand=0 mutant=0 (expect 0 0 0)
+split_check_run: orig=2 (expect 2, world3_mismatches=45 expect 45) cand=0 (expect 0, world3_mismatches=0 expect 0) mutant=2 (expect 2, world3_mismatches=45 expect 45)
+guard_binding_expr: orig=0 cand=1 mutant=0 (expect 0 1 0)
+wall_ms=13495

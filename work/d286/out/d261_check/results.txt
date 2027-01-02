@@ -1,0 +1,24 @@
+oracle_exhaustive cases=22484 worst_window_mismatches=0 d133_mismatches=0
+normal_ends_below_10s              md1=incomplete contract=True  origPS=False patchPS=False origJoin=False d133=floor=None/rate=True oracleQ=False floor=None rate_ok=True
+normal_ends_at_10s_400             md1=ok         contract=True  origPS=True  patchPS=True  origJoin=True  d133=floor=400/rate=True oracleQ=True floor=400 rate_ok=True
+cancelled_terminal                 md1=invalid    contract=False origPS=True  patchPS=True  origJoin=False d133=floor=400/rate=True oracleQ=False floor=400 rate_ok=True
+censored_at_9_999s                 md1=incomplete contract=True  origPS=False patchPS=False origJoin=False d133=floor=None/rate=True oracleQ=False floor=None rate_ok=True
+slow_gaps_after_fast_start         md1=invalid    contract=True  origPS=False patchPS=False origJoin=False d133=floor=0/rate=False oracleQ=False floor=0 rate_ok=False
+missing_first_visible              md1=incomplete contract=True  origPS=True  patchPS=True  origJoin=False d133=floor=400/rate=True oracleQ=False floor=400 rate_ok=True
+inactive_clock_split               md1=incomplete contract=True  origPS=True  patchPS=True  origJoin=False d133=floor=400/rate=True oracleQ=False floor=400 rate_ok=True
+half_open_right_edge_399_vs_400    md1=invalid    contract=True  origPS=False patchPS=False origJoin=False d133=floor=399/rate=False oracleQ=False floor=399 rate_ok=False
+half_open_Wplus1_400_rate_short    md1=ok         contract=True  origPS=True  patchPS=False origJoin=False d133=floor=400/rate=False oracleQ=False floor=400 rate_ok=False
+half_open_Wplus1_401_valid         md1=ok         contract=True  origPS=True  patchPS=True  origJoin=True  d133=floor=401/rate=True oracleQ=True floor=401 rate_ok=True
+accepted_but_uncommitted           md1=invalid    contract=False origPS=True  patchPS=True  origJoin=False d133=floor=400/rate=True oracleQ=False floor=400 rate_ok=True
+end_edge_receipt_at_active_end     md1=ok         contract=True  origPS=True  patchPS=False origJoin=False d133=ERR oracleQ=False floor=400 rate_ok=True
+vacuous orig_accepts_empty=True patched_denial='no complete stream coverage: got 0 rows, expected 40'
+derive default                      failures=0 rows=40 first=[]
+derive fast                         failures=0 rows=40 first=[]
+derive short_period_10ms            failures=10 rows=0 first=[['matched_work', 'pair 0 arm status base=ok candidate=incomplete']]
+derive violation_censored           failures=60 rows=0 first=[['event_ordinals', 'pair 0 candidate: stream 0 ordinals are not exactly 0..2782']]
+derive violation_stall              failures=10 rows=0 first=[['matched_work', 'pair 0 arm status base=ok candidate=invalid']]
+derive violation_domain_mix         failures=20 rows=0 first=[['cross_arm_domain', "pair 0 arms were observed on ['arm'] and ['arm', 'client']"]]
+derive violation_no_completion      failures=50 rows=0 first=[['event_order', 'pair 0 candidate stream 0 does not hold exactly one of each lifecycle event']]
+derive drop_first_visible_recipe    failures=2 rows=36 first=[['event_ordinals', 'pair 0 candidate: stream 1 ordinals are not exactly 0..5558']]
+derived_gate rows=40 orig=(True,1122) patched=(True,1122,None)
+suite_compare orig_cases=15 patch_cases=15 decisions_equal=True orig_entries=[('E1_clean_10pair_ABBA_three_rank', 1122), ('E4_recovery_new_epoch_fresh_histories', 1122)] patch_entries=[('E1_clean_10pair_ABBA_three_rank', 1122), ('E4_recovery_new_epoch_fresh_histories', 1122)] censored=[('M7_censored_stall', 'denied', False, 'path_b_run_attempt'), ('M7b_stall_no_masking', 'denied', False, 'path_b_run_attempt')]

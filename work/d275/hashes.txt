@@ -1,0 +1,7 @@
+# Inputs verified at outset (all OK; see REPORT.md)
+# Q/d251b-ready manifest.sha256: OK
+# Q/d251 manifest.sha256 + supplement.sha256: OK
+# Q/d232c manifest.sha256: OK
+# Q/mb8 manifest.sha256: OK
+# Q/b-worker manifest.sha256: OK
+# H ../reference-v8/control-plane (b-worker/H.sha256): OK

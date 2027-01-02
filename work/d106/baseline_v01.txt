@@ -1,0 +1,50 @@
+V=129280 shards=43104,43104,43072 off=0,43104,86208 blockDim=256
+T0 exact_exp_into_serial_equals_formula=1
+T0 variant_RN_equals_production mismatches=0/50000
+T0 emulate_vs_precomp mismatches=0/700
+T0 integer_prefix_floor_property mismatches=0/10000
+T1 flat max_v=00000000 sum_v=40ff900000000000 w=[40e50c0000000000,40e50c0000000000,40e5080000000000]
+T1 DRAFT_WITNESS seed=261 u=3faf69f2c5fd40f0 owner=0 exact_target=40befbfff4484a8e lt_rn=45f7e000 lt_floor=45f7dfff dense=7931 prod_rn=7932 prod_nocast=7931
+T1 DRAFT_WITNESS seed=1260 u=3fe3afa6c411867c owner=1 exact_target=40e1c97ff8c6924a lt_rn=470e4c00 lt_floor=470e4bff dense=79531 prod_rn=79532 prod_nocast=79531
+T1 DRAFT_WITNESS seed=4470 u=3fe9a6769d9c92d9 owner=2 exact_target=40d102bff9d3bb5c lt_rn=46881600 lt_floor=468815ff dense=103626 prod_rn=103627 prod_nocast=103626
+T2 FLAT_DRAFT disagree/400000 rn=371 floor=0 ceil=734 eps=1097 nocast=0
+T2 rates rn=0.00092750000000000005 floor=0 ceil=0.001835 eps=0.0027425000000000001 nocast=0
+T3 BONUS_WITNESS seed=398 u=3fc1bc93ff358a08 owner=0 exact_target=40d17e7ff9384ea5 lt_rn=468bf400 dense=17913 prod_rn=17914 prod_nocast=17913
+T3 BONUS_WITNESS seed=1222 u=3fe2df9ea95b3e0d owner=1 exact_target=40e02f1ffc14fd68 lt_rn=47017900 dense=76248 prod_rn=76249 prod_nocast=76248
+T3 FLAT_BONUS disagree/400000 rn=374 floor=0 nocast=0
+T4 z_dense=3ff0000000000000 r_sums=[3eb3a000,3eb3a000,3e98c000] total=3ff0000000000000
+T4 residual_weights_exact_2^-13 violations=0
+T4 RESIDUAL_WITNESS seed=16166 u_res=3fe07effff091f41 owner=1 exact_target=3fc513fffc247d04 lt_rn=3e28a000 dense=63330 prod_rn=63345 prod_nocast=63330
+T4 RESIDUAL_WITNESS seed=34858 u_res=3fc8affffc63f94c owner=0 exact_target=3fc8affffc63f94c lt_rn=3e458000 dense=23685 prod_rn=23700 prod_nocast=23685
+T4 FLAT_RESIDUAL disagree/400000 rn=14 floor=0 nocast=0
+T5 flat shard0 pos=43104 unreachable=0
+T5 hostile shard0 pos=43104 unreachable=42848 lost_w=3f54ebff43b40000 shard_w=4070000000000000
+T5 hostile shard1 pos=43104 unreachable=0 lost_w=0000000000000000 shard_w=3f550bff46cfb38a
+T5 hostile shard2 pos=43072 unreachable=0 lost_w=0000000000000000 shard_w=3f5507ff46f2e595
+T5 hostile sum_v=4070000a84ffa371 true_double_sum=4070000fc0000000 rel_loss=4.98809404796681e-06
+T5 realistic shard0 pos=43104 unreachable=15027 lost_w=3fd76d585e8e5000 shard_w=40a7921040000000
+T5 realistic shard1 pos=43104 unreachable=15027 lost_w=3fd76d57f466e000 shard_w=3f5ec77861f8fab0
+T5 realistic shard2 pos=43072 unreachable=14995 lost_w=3fd76d0324489800 shard_w=3e1418a15a00bf65
+T6 q_sum_v=40700005427fa779 q_true=40700007e0000000 rel=-2.494068156103275e-06
+T6 p_sum_v=4070000a84ffa371 p_true=4070000fc0000000 rel=-4.98809404796681e-06
+T6 dense_ratio=3feffff0400f80f0 prod_ratio=3feffff57b06f29d ratio_err=2.4940196020617478e-06 flip_window=2.4940196020617478e-06
+T6 ACCEPT_FLIP seed=799926 tok=129 u=3feffff32d565de5 dense_accept=0 prod_accept=1
+T6 ACCEPT_FLIP seed=1703243 tok=76 u=3feffff252441f6e dense_accept=0 prod_accept=1
+T6 accept_flips=7/3999971 rate=1.7500126875919851e-06
+T7 unfiltered(T=1,k=0,p=1)=1
+T7 unfiltered(k=40)=0
+T7 unfiltered(p=0.95)=0
+T7 unfiltered(T=0)=0
+T7 inv_temp(T=1e-8)=47c35000
+T8 weight_exactness_violations=0 sum_v=40c0000000000000
+T8 NONFLAT_DRAFT_WITNESS seed=8656 u=3fc3b3fff616d1d8 owner=0 exact_target=4093b3fff616d1d8 lt_rn=449da000 lt_floor=449d9fff dense=18900 prod_rn=18915 prod_floor=18900
+T8 NONFLAT_DRAFT_WITNESS seed=24458 u=3feec0fff9025aa4 owner=2 exact_target=40a099fff204b548 lt_rn=4504d000 lt_floor=4504cfff dense=118080 prod_rn=118095 prod_floor=118080
+T8 NONFLAT_DRAFT vs_dense/400000 rn=26 floor=0 ceil=45 nocast=0
+T8 NONFLAT_DRAFT vs_same_weights_exact/400000 rn=26 floor=0
+T9 REALISTIC vs_dense/200000 rn=519 floor=398 nocast=398
+T9 REALISTIC vs_same_weights_exact/200000 rn=317 floor=360
+T9 REALISTIC rates vs_dense rn=0.0025950000000000001 floor=0.00199 vs_same_weights rn=0.001585 floor=0.0018
+T10 rn_equals_floor=999964 differ=1000036 rn_rounded_up=1000036/2000000
+T10 floor_above_exact=0/2000000 (must be 0)
+T10 floor_lemma_violations=0
+T11 sum_v=4070000a84ffa371 true=4070000fc0000000

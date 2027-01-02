@@ -1,0 +1,10 @@
+--- g++ bench
+unordered          rows=  1 k=1024 w=1024 ordered=0 base_ns=12089 y16_ns=7701 d166_ns=8437 d166/base=0.698 d166/y16=1.096
+unordered          rows=  8 k=1024 w=1024 ordered=0 base_ns=96073 y16_ns=58834 d166_ns=60506 d166/base=0.630 d166/y16=1.028
+unordered          rows= 64 k=1024 w=1024 ordered=0 base_ns=870828 y16_ns=485899 d166_ns=501955 d166/base=0.576 d166/y16=1.033
+unordered          rows=128 k=1024 w=1024 ordered=0 base_ns=1669579 y16_ns=946019 d166_ns=968422 d166/base=0.580 d166/y16=1.024
+ordered            rows=  1 k=  16 w=  16 ordered=1 base_ns=170 y16_ns=171 d166_ns=183 d166/base=1.077 d166/y16=1.071
+ordered            rows=  8 k=  16 w=  16 ordered=1 base_ns=1358 y16_ns=1372 d166_ns=1403 d166/base=1.033 d166/y16=1.023
+ordered            rows= 16 k=  16 w=  16 ordered=1 base_ns=2823 y16_ns=2838 d166_ns=2875 d166/base=1.019 d166/y16=1.013
+ordered            rows=112 k=  16 w=  16 ordered=1 base_ns=20506 y16_ns=20015 d166_ns=20553 d166/base=1.002 d166/y16=1.027
+subnormal          rows=  8 k=1024 w=1024 ordered=0 base_ns=111450 y16_ns=93933 d166_ns=139052 d166/base=1.248 d166/y16=1.480

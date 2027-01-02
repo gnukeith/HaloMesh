@@ -1,0 +1,47 @@
+D295 lease -> D281 dispatch -> checked residual consumer (224-group T=1/2/8)
+FIXTURE active=8 ranks=171/171/170 N=1536 K=7168 G=224 rec=5849216/5849088 native_payload=3x171/171/170 synthetic
+CASE name=T1_disjoint T=1 topk=2 slots=2 windows=1 experts=2 disjoint_slots=2 shared_slots=0 ops=2*T*topk*N=6144
+WINDOW case=T1_disjoint wi=0 token0=0 M=1 slots=2 rows_r0/r1/r2=1/1/0 U=2
+ARM case=T1_disjoint variant=persistent_lease rows=2 slots=4 experts=8 meta_fields=40 asc_words=448 digest_rows=4 digest_bytes=23396608 route_checks=4 part_mul=3072 part_add=3072 wire_bytes=18432 latent_bytes=6144 copy_bytes=0 snap_bytes=0 peak_snap=0 peak_meta=832 stall_lease=0 rank_busy=1 table_acq_rel=8/8 flight=2/2 d5=4/4 pins=4/4 second_rej=8 out_fnv=530c23cc8bbfef96/a537e9878b9de149/dbf887c9528267bf/66db30cb01387fdb/91f238091a8c8027/faa24837fd620a16 dest=975fd931f08abaa7 state=0f291dac800e8ffa read_diff=0
+ARM case=T1_disjoint variant=full_copy_checked rows=2 slots=4 experts=8 meta_fields=40 asc_words=448 digest_rows=4 digest_bytes=23396608 route_checks=4 part_mul=3072 part_add=3072 wire_bytes=18432 latent_bytes=6144 copy_bytes=23408896 snap_bytes=23396608 peak_snap=23396608 peak_meta=0 stall_lease=0 rank_busy=1 table_acq_rel=2/2 flight=2/2 d5=0/0 pins=0/0 second_rej=2 out_fnv=530c23cc8bbfef96/a537e9878b9de149/dbf887c9528267bf/66db30cb01387fdb/91f238091a8c8027/faa24837fd620a16 dest=975fd931f08abaa7 state=0f291dac800e8ffa read_diff=0
+COMPARE case=T1_disjoint exact_contract=1 outputs_equal=1 states_equal=1 counts_equal=1 wire_bytes=18432 latent_bytes=6144 copy_extra_bytes=23408896 peak_meta_lease=832/0 stalls_lease_copy=0/0 pin_acq_rel=4/4 table_acq_rel=8/8 copy=2/2 d5_acq_rel=4/4 copy=0/0
+CASE name=T2_disjoint T=2 topk=2 slots=4 windows=1 experts=4 disjoint_slots=4 shared_slots=0 ops=2*T*topk*N=12288
+WINDOW case=T2_disjoint wi=0 token0=0 M=2 slots=4 rows_r0/r1/r2=1/2/1 U=4
+ARM case=T2_disjoint variant=persistent_lease rows=4 slots=8 experts=8 meta_fields=80 asc_words=896 digest_rows=8 digest_bytes=46793216 route_checks=8 part_mul=6144 part_add=6144 wire_bytes=36864 latent_bytes=12288 copy_bytes=0 snap_bytes=0 peak_snap=0 peak_meta=1664 stall_lease=0 rank_busy=1 table_acq_rel=16/16 flight=4/4 d5=8/8 pins=8/8 second_rej=16 out_fnv=1a1dcec132a4d810/bccc47dad6fc3edc/a6f6cec73b014bf5/bcb1f02eee5a291a/0e4076320f512dd4/3b8d7e5b869ffb1b dest=8046fd0e49f57663 state=50d4ae28a2f65b18 read_diff=0
+ARM case=T2_disjoint variant=full_copy_checked rows=4 slots=8 experts=8 meta_fields=80 asc_words=896 digest_rows=8 digest_bytes=46793216 route_checks=8 part_mul=6144 part_add=6144 wire_bytes=36864 latent_bytes=12288 copy_bytes=46817792 snap_bytes=46793216 peak_snap=46793216 peak_meta=0 stall_lease=0 rank_busy=1 table_acq_rel=4/4 flight=4/4 d5=0/0 pins=0/0 second_rej=4 out_fnv=1a1dcec132a4d810/bccc47dad6fc3edc/a6f6cec73b014bf5/bcb1f02eee5a291a/0e4076320f512dd4/3b8d7e5b869ffb1b dest=8046fd0e49f57663 state=50d4ae28a2f65b18 read_diff=0
+COMPARE case=T2_disjoint exact_contract=1 outputs_equal=1 states_equal=1 counts_equal=1 wire_bytes=36864 latent_bytes=12288 copy_extra_bytes=46817792 peak_meta_lease=1664/0 stalls_lease_copy=0/0 pin_acq_rel=8/8 table_acq_rel=16/16 copy=4/4 d5_acq_rel=8/8 copy=0/0
+CASE name=T2_shared T=2 topk=2 slots=4 windows=1 experts=2 disjoint_slots=2 shared_slots=2 ops=2*T*topk*N=12288
+WINDOW case=T2_shared wi=0 token0=0 M=2 slots=4 rows_r0/r1/r2=2/2/0 U=2
+ARM case=T2_shared variant=persistent_lease rows=4 slots=8 experts=8 meta_fields=80 asc_words=896 digest_rows=8 digest_bytes=46793216 route_checks=8 part_mul=6144 part_add=6144 wire_bytes=36864 latent_bytes=12288 copy_bytes=0 snap_bytes=0 peak_snap=0 peak_meta=1232 stall_lease=0 rank_busy=1 table_acq_rel=10/10 flight=2/2 d5=8/8 pins=8/8 second_rej=10 out_fnv=f7a8f2ea15b8be74/a63012b2f175699b/96e83578785e8048/bcb1f02eee5a291a/a3b19d07e39d9933/ac311a06f448fe18 dest=de0e46a6c1e36113 state=458c69834f2bf65e read_diff=0
+ARM case=T2_shared variant=full_copy_checked rows=4 slots=8 experts=8 meta_fields=80 asc_words=896 digest_rows=8 digest_bytes=46793216 route_checks=8 part_mul=6144 part_add=6144 wire_bytes=36864 latent_bytes=12288 copy_bytes=46817792 snap_bytes=46793216 peak_snap=46793216 peak_meta=0 stall_lease=0 rank_busy=1 table_acq_rel=2/2 flight=2/2 d5=0/0 pins=0/0 second_rej=2 out_fnv=f7a8f2ea15b8be74/a63012b2f175699b/96e83578785e8048/bcb1f02eee5a291a/a3b19d07e39d9933/ac311a06f448fe18 dest=de0e46a6c1e36113 state=458c69834f2bf65e read_diff=0
+COMPARE case=T2_shared exact_contract=1 outputs_equal=1 states_equal=1 counts_equal=1 wire_bytes=36864 latent_bytes=12288 copy_extra_bytes=46817792 peak_meta_lease=1232/0 stalls_lease_copy=2/0 pin_acq_rel=8/8 table_acq_rel=10/10 copy=2/2 d5_acq_rel=8/8 copy=0/0
+NEG case=T2_shared kind=swapped_expert e=swapped_expert detail=0x0
+NEG case=T2_shared kind=wrong_layer e=wrong_layer detail=0x0
+NEG case=T2_shared kind=wrong_owner e=wrong_owner detail=0x0
+NEG case=T2_shared kind=route_mismatch_wslot e=route_mismatch detail=0x0
+NEG case=T2_shared kind=route_mismatch_token e=route_mismatch detail=0x0
+NEG case=T2_shared kind=route_mismatch_rec e=route_mismatch detail=0x0
+NEG case=T2_shared kind=stale_epoch_tag e=stale_completion detail=0x0
+NEG case=T2_shared kind=consumer_gate tag_bad=1 tail_published=0
+NEG case=T2_shared kind=wire_wrong_layer e=wrong_layer
+LEGACY_AMBIG RowStamp=48 D5Stamp=48 has_layer=0 key11_ok=1 adapter_key10=wrong_layer
+NEG case=T2_shared kind=wrong_layer_bind init=rejected
+NEG case=T2_shared kind=swapped_y_naive tags_ok=1 read_changed=1 read_diff_nonzero=1 guard_gap=y_content_not_tagged
+NEG case=T2_shared kind=swapped_record e=stale_gen detail=0x4
+NEG case=T2_shared kind=stale_completion e=epoch_rejected leases_intact=10 epoch=1 want=8
+NEG case=T2_shared kind=partial_pub pending_rank_published=0 fault_last=invalid zero_pub=1 refill_exact=1 consumer_state_untouched=1
+NEG case=T2_shared kind=invalid_scale asc0=scale asc+inf=scale asc1.5=scale zero_pub=1 release_once=1 consumer_no_publish=1
+STALE_GEN_COPY table=stale_lease d5=stale_lease gen_flip=1
+OLD_GEN_RETAINED gen1_bytes=5849216 commitB_busy=1 d5_busy=1 genB=2 refillB_exact=1 old_table_lease=lease_invalid old_d5_lease=lease_invalid rollback_gen1_exact=1 refillA_exact=1 read_A=ac311a06f448fe18 read_B=375e5e5d65e41600
+CASE name=T8_mixed T=8 topk=2 slots=16 windows=2 experts=8 disjoint_slots=8 shared_slots=8 ops=2*T*topk*N=49152
+WINDOW case=T8_mixed wi=0 token0=0 M=4 slots=8 rows_r0/r1/r2=2/4/2 U=4
+WINDOW case=T8_mixed wi=1 token0=4 M=4 slots=8 rows_r0/r1/r2=4/1/3 U=7
+ARM case=T8_mixed variant=persistent_lease rows=16 slots=32 experts=8 meta_fields=320 asc_words=3584 digest_rows=32 digest_bytes=187172864 route_checks=32 part_mul=24576 part_add=24576 wire_bytes=147456 latent_bytes=49152 copy_bytes=0 snap_bytes=0 peak_snap=0 peak_meta=4200 stall_lease=0 rank_busy=2 table_acq_rel=49/49 flight=11/11 d5=32/32 pins=32/32 second_rej=49 out_fnv=d4293155c15469bd/a347828e0a9bc5f0/3fb1ecfac579e087/53d50a81180551f5/a9ec57f7c0260447/2bbbaed5bb9f851d dest=60cfe774444771d6 state=4134dc685e95d1cd read_diff=0
+ARM case=T8_mixed variant=full_copy_checked rows=16 slots=32 experts=8 meta_fields=320 asc_words=3584 digest_rows=32 digest_bytes=187172864 route_checks=32 part_mul=24576 part_add=24576 wire_bytes=147456 latent_bytes=49152 copy_bytes=187271168 snap_bytes=187172864 peak_snap=93586432 peak_meta=0 stall_lease=0 rank_busy=2 table_acq_rel=11/11 flight=11/11 d5=0/0 pins=0/0 second_rej=11 out_fnv=d4293155c15469bd/a347828e0a9bc5f0/3fb1ecfac579e087/53d50a81180551f5/a9ec57f7c0260447/2bbbaed5bb9f851d dest=60cfe774444771d6 state=4134dc685e95d1cd read_diff=0
+COMPARE case=T8_mixed exact_contract=1 outputs_equal=1 states_equal=1 counts_equal=1 wire_bytes=147456 latent_bytes=49152 copy_extra_bytes=187271168 peak_meta_lease=4200/0 stalls_lease_copy=0/0 pin_acq_rel=32/32 table_acq_rel=49/49 copy=11/11 d5_acq_rel=32/32 copy=0/0
+SUMMARY cases=4 total_copy_extra_bytes=304315648 peak_meta_lease_sum=7928 no_native_parity=1 me17_arithmetic_only=1
+NATIVE: REFUSED generated fixture only; no device/wire-mode/GEMM order/model speed claim; ME16 reduce F32_F32 Asc + ME14 F32 latent frozen identical to D281; D273/D281 assertions preserved
+RESULT: PASS checks=6518 failures=0
+MUTANT PASS layer_guard_off: FAIL [neg] wrong_layer
+MUTANT PASS consumer_gate_off: FAIL [neg] checked residual consumer rejects bad slot tag
+ALL D295 CHECKS PASS

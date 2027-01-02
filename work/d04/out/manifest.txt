@@ -1,0 +1,15 @@
+v8_extract_common.inc        hip/common.hpp                         41-43   hm::reject                                 sha256=fdf672a9dd3769478d2e50ab0729cba4293cc0f4c9b312927c74fbe47cfcb023
+v8_extract_common.inc        hip/common.hpp                         66-74   BfFragment other_half                      sha256=31a9d03b2ac7e8325d0db4572a46a7d2d5da448ca6fd6ccc4ddc16f84ed6f155
+v8_extract_pipeline.inc      runtime/src/pipeline.hpp              107-109  valid_signal                               sha256=d20dc34e14cc0a9b67d1d786d99cf632bc6b5ada0e700a4a5f4fbd57513b572f
+v8_extract_ops.inc           runtime/src/runtime_ops.hip            12-38   bits real expand bf16 e8m0 ceil_scale fp8  sha256=4ffc51f841a45dc849f7d8d1362cf28b808058baeb39247857bcc187244b2526
+v8_extract_ops.inc           runtime/src/runtime_ops.hip           731-749  k_dequant_engram                           sha256=9381ccf1ba84c4076c03388843c08fe8cd1361ced8d546d290af4eb2e7ed9fd9
+v8_extract_linear.inc        hip/linear.hip                         32-36   Eight Fragment Acc Words4 Pair             sha256=954e30ed027366b0064891086d1771e6392a2dd0806817b9d9ff0d95020a2e25
+v8_extract_linear.inc        hip/linear.hip                         70-77   peak                                       sha256=dd3be596666e1c878becff61ba3f116f70f30ea46a5cc7f03fba4bcfcf32652e
+v8_extract_linear.inc        hip/linear.hip                         79-85   gemv_capacity Group                        sha256=6aaba9b233d53ddaa1c84e02590b69a939fcbd12968e41ddf09d379d98d1a4d8
+v8_extract_linear.inc        hip/linear.hip                        179-196  quant_strip                                sha256=886277fd0bd0e899c611a0167f814735dc80c3abf3e91c270c880d8bd368883c
+v8_extract_smallgemm.inc     hip/linear.hip                        375-379  small_gemm conversion                      sha256=69aa440b547db4da4eeaec8ab4ba9f395868dea6e9631d86e247778eb6458bad
+v8_extract_gemm.inc          hip/linear.hip                        547-558  gemm conversion                            sha256=60a2a37187dd20c4d7b386377b0600f15761ee563efb580892316ebf3fc06b8d
+v8_extract_fetch_off.inc     hip/linear.hip                        285-285  fetch_activation offset                    sha256=3ac1a245581fe4d92cbdbef0ed0b15fb334dd9c8ce93c545077c10f8373c44cd
+v8_extract_gemm_off.inc      hip/linear.hip                        528-528  gemm fetch_panel offset                    sha256=e1548dd2675b0717e547e7808a4cc905db8f2c0a8a0d7488344dc4f37f63d0cb
+(included directly)          hip/formats.hpp                      WHOLE                                                 sha256=345477d29bb5c3efbe6d4840e652ce84704443dda711e418a645ca72efadb666
+(included directly)          include/halomesh_kernels.h           WHOLE                                                 sha256=fb7367e38bf2113d1de663479e6531ca41064a07f4974b242c4e8aecdc348acd

@@ -1,0 +1,96 @@
+x07 dep_cut: mini H=64 layers=6 vocab=4096 engram_embed=6144 engram_kv=320
+
+[0 transcription checks]
+
+[A dependency cut of one row]
+  tensor             vs history-in vs history-out vs position  expected     class
+  embed              identical    identical    identical    PURE_TOKEN   PURE_TOKEN
+  hc_expand          identical    identical    identical    PURE_TOKEN   PURE_TOKEN
+  L0.x_norm          identical    identical    identical    PURE_TOKEN   PURE_TOKEN
+  L0.q_pre           identical    identical    identical    PURE_TOKEN   PURE_TOKEN
+  L0.kv_pre          identical    identical    identical    PURE_TOKEN   PURE_TOKEN
+  L0.q_rope          identical    identical    differs      PURE_TOKEN_POS PURE_TOKEN_POS
+  L0.kv_rope         identical    identical    differs      PURE_TOKEN_POS PURE_TOKEN_POS
+  L0.kv_packed       identical    identical    differs      PURE_TOKEN_POS PURE_TOKEN_POS
+  L0.attn_out        differs      differs      differs      HISTORY      HISTORY
+  L0.post            differs      differs      differs      HISTORY      HISTORY
+  L1.eng_ids         differs      identical    identical    PURE_4GRAM   PURE_4GRAM
+  L1.eng_embed       differs      identical    identical    PURE_4GRAM   PURE_4GRAM
+  L1.eng_kv          differs      identical    identical    PURE_4GRAM   PURE_4GRAM
+  L1.eng_gate        differs      differs      differs      HISTORY      HISTORY
+  L1.x_norm          differs      differs      differs      HISTORY      HISTORY
+  L1.q_pre           differs      differs      differs      HISTORY      HISTORY
+  L1.kv_pre          differs      differs      differs      HISTORY      HISTORY
+  L1.attn_out        differs      differs      differs      HISTORY      HISTORY
+  L2.x_norm          differs      differs      differs      HISTORY      HISTORY
+  L3.eng_kv          differs      identical    identical    PURE_4GRAM   PURE_4GRAM
+  L3.eng_gate        differs      differs      differs      HISTORY      HISTORY
+  L5.x_norm          differs      differs      differs      HISTORY      HISTORY
+  logits             differs      differs      differs      HISTORY      HISTORY
+
+[B rejected suffix: tensor reuse vs guess reuse]
+  discarded rows 1..3 vs next-step rows 0..3 (repeat drafter)
+  engram key collisions=0 value collisions=0
+  logit rows bit-identical=0 of 3, argmax coincident=1 of 3
+
+[B3 when a discarded engram value IS reusable]
+  exact key reuse: discarded row 5 -> next row 4, engram layer 0, value identical=1
+  exact key reuse: discarded row 5 -> next row 4, engram layer 1, value identical=1
+  reusable pairs=2 (expected 2: one per engram layer, discarded row 5 -> next row 4)
+
+[B2 guess reuse over a long stream (stale choices, not tensors)]
+  same token and position, one token changed 6 back: compared=108
+    engram value identical=108  layer0 q_pre identical=108  layer1 x_norm identical=90
+    logit row identical=0  argmax coincident=105
+    change inside the layer-0 support=18  inside the 6-layer cone=108
+    mean cone size = 1.000 of the prefix
+
+[C exact value cache: end to end]
+  cache off: hits=0 misses=0 tokens[0..5]=6 6 4 2 2 2
+  cache on : hits=22 misses=250 evictions=0 bytes=352000
+  mutant   : hits=256 misses=16 tokens differ from exact=1
+
+[D n-gram recurrence on the supplied corpus]
+  corpus tokens=98576
+  corpus     order=2 positions=98575 recurrence=0.6625 distinct=33269
+  corpus     order=3 positions=98574 recurrence=0.4273 distinct=56451
+  corpus     order=4 positions=98573 recurrence=0.3065 distinct=68358
+  corpus     order=4 cap=256    hit=0.1290 evictions=85600 value_bytes=13107200
+  corpus     order=4 cap=4096   hit=0.2348 evictions=71330 value_bytes=209715200
+  corpus     order=4 cap=65536  hit=0.3065 evictions=2822 value_bytes=3355443200
+  edit       order=2 positions=295727 recurrence=0.8302 distinct=50213
+  edit       order=3 positions=295726 recurrence=0.6973 distinct=89505
+  edit       order=4 positions=295725 recurrence=0.6089 distinct=115658
+  edit       order=4 cap=4096   hit=0.1749 evictions=239898 value_bytes=209715200
+
+[E real-scale cost model (constants transcribed, no measurement)]
+  MACs per token: total=13.609G engram=314.6M (2.31%) layer0-preRoPE=51.1M (0.38%) head=661.9M
+  engram weight bytes per step per rank: 104.9 MB (2 layers x 25600 x 2048 FP8)
+  engram NVMe per row: 16 block reads of 4096 B (8 rows x 2 layers)
+  engram cache value bytes per row-layer: 51200 B; probe key: 96 B
+  distinct experts per layer (uniform routing, upper bound):
+    rows=1   distinct=  6.00 per-row= 6.00
+    rows=2   distinct= 11.91 per-row= 5.95
+    rows=4   distinct= 23.44 per-row= 5.86
+    rows=8   distinct= 45.46 per-row= 5.68
+    rows=16  distinct= 85.53 per-row= 5.35
+    rows=32  distinct=152.01 per-row= 4.75
+  MoE weight bytes per step (MXFP4, uniform bound): M=1 4.25 GB, M=4 16.59 GB
+  a K=3 proposal rejected at row 1 adds 12.35 GB of expert traffic for 1 committed token
+  per-step bytes, cluster wide (BF16 attention+head, FP8 engram, MXFP4 experts):
+    fixed: attention 7.19 GB + head 1.32 GB + engram 0.31 GB = 8.83 GB
+    M=1 step 13.08 GB -> 13.08 GB per committed token
+    M=4 step 25.42 GB -> 25.42 GB/token at 1 commit, 6.36 GB/token at 4 commits
+    break-even commits per 4-row step: 1.94
+    exact-reuse ceiling (engram 0.31 GB + layer0 0.10 GB) = 1.64% of an M=4 step
+    a 4-gram hit rate of 0.31 makes all 4 rows hit in 0.92% of steps
+    window-only transitive cone over 40 layers: 5120 tokens
+  rows per step vs bytes per token (3x needs <= 4.36 GB/token):
+    rows=1   total= 13.08 GB  all-accepted=13.08 GB/token (1.00x)  commits for 3x=3.0
+    rows=2   total= 17.26 GB  all-accepted= 8.63 GB/token (1.52x)  commits for 3x=4.0
+    rows=4   total= 25.42 GB  all-accepted= 6.36 GB/token (2.06x)  commits for 3x=5.8
+    rows=8   total= 41.00 GB  all-accepted= 5.13 GB/token (2.55x)  commits for 3x=9.4
+    rows=16  total= 69.37 GB  all-accepted= 4.34 GB/token (3.02x)  commits for 3x=15.9
+    rows=32  total=116.42 GB  all-accepted= 3.64 GB/token (3.59x)  commits for 3x=26.7
+
+checks=44 failures=0

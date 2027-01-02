@@ -1,0 +1,98 @@
+D311 D301 starvation-freedom counterexample model
+constants: COLD=409600 SOLO=4096 MIN_CHUNK=16 REQUEST_CHUNK=16 FLOOR=400 WINDOW_BATCHES=400
+== CONTROLS ==
+H+MB8 default64 mismatch: C1=length/2@done806(vis=797,seq=2) C2=length/2@done806(vis=798,seq=3) C3=length/2@done806(vis=799,seq=4) C4=length/2@done806(vis=800,seq=5) C5=length/2@done806(vis=801,seq=6) C6=length/2@done806(vis=802,seq=7) C7=length/2@done806(vis=803,seq=8) C8=deadline/0@done805(vis=None,seq=9) T1=length/4@done4(vis=1,seq=1) R=length/2@done816(vis=815,seq=10) batches=816 deadlines=1
+H+MB8 capacity8 mismatch: C1=length/2@done806(vis=797,seq=2) C2=length/2@done806(vis=798,seq=3) C3=length/2@done806(vis=799,seq=4) C4=length/2@done806(vis=800,seq=5) C5=length/2@done806(vis=801,seq=6) C6=length/2@done806(vis=802,seq=7) C7=length/2@done806(vis=803,seq=8) C8=length/2@done806(vis=804,seq=9) T1=length/4@done4(vis=1,seq=1) R=length/2@done809(vis=807,seq=10) batches=809 deadlines=0
+H+MB8 default64 nonprefix: C8=deadline/0@done805(vis=None,seq=9) R=length/2@done816(vis=815,seq=10) N=length/2@done881(vis=879,seq=11) batches=881 deadlines=1
+H+MB8 default64 8192gen: C8=deadline/0@done805(vis=None,seq=9) R=length/2@done816(vis=815,seq=10) R_seq10_vis=815 seq1_post804_visible=None batches=8996
+D301 default64 mismatch: C1=length/2@done807(vis=797,seq=2) C2=length/2@done807(vis=798,seq=3) C3=length/2@done807(vis=799,seq=4) C4=length/2@done807(vis=800,seq=5) C5=length/2@done807(vis=801,seq=6) C6=length/2@done807(vis=802,seq=7) C7=length/2@done807(vis=803,seq=8) C8=length/2@done807(vis=804,seq=9) R=length/2@done817(vis=816,seq=10) R_grant=806/pos768/count16/flags2 orphan_seq1=1 batches=817
+D301 fixed valid resume: C1=length/2@done806(vis=797,seq=2) C2=length/2@done806(vis=798,seq=3) C3=length/2@done806(vis=799,seq=4) C4=length/2@done806(vis=800,seq=5) C5=length/2@done806(vis=801,seq=6) C6=length/2@done806(vis=802,seq=7) C7=length/2@done806(vis=803,seq=8) C8=length/2@done806(vis=804,seq=9) R=length/2@done816(vis=815,seq=1) R_grant=805/pos768/count16/flags0 seq1_cancel=0 batches=816
+D301 nonprefix newcomer: R=length/2@done817(vis=816,seq=10) N=length/2@done882(vis=880,seq=11) N_grant=817/pos0/count16/n_decode1 batches=882
+D301 default64 8192gen: all8 length/8192 done8997 first_visible=797..804; R=length/2@done817(vis=816,seq=10) batches=8997
+D301 capacity8 mismatch: C1=length/2@done806(vis=797,seq=2) C2=length/2@done806(vis=798,seq=3) C3=length/2@done806(vis=799,seq=4) C4=length/2@done806(vis=800,seq=5) C5=length/2@done806(vis=801,seq=6) C6=length/2@done806(vis=802,seq=7) C7=length/2@done806(vis=803,seq=8) C8=length/2@done806(vis=804,seq=9) R=length/2@done809(vis=807,seq=10) batches=809
+D301 capacity8 8192 TTL: cold done8997; R fresh seq10 vis8998 done8999; expiry@900 seq1; orphan_cancel@902; batches=8999
+D301 TTL pre-admit fixed: cold done807; R fresh seq10 vis816 done817; expiry@803; batches=817
+D301 TTL post-admit fixed: cold done806; R resumes seq1 vis815 done816; expiry=0; batches=816
+D301 cancel R mismatch deferred: R cancel@805; cold done807; seq1_cancel=1; batches=807
+D301 cancel valid-resume deferred: R cancel@805; cold done806; seq1_cancel=1; batches=806
+D301 cancel cohort while R deferred: cold cancel@806; R vis806 done807; R_grant=806/rows164/flags7; batches=807
+D301 fatal failure@804: all rejected@804; T1 length; failed=1; broken=True; batches=804
+D301 nonfatal failure@804: all rejected@805; broken=False; failed=1; batches=806
+Queue-only rival q-post: R fresh seq10 vis816 done817; expiry@804; batches=817
+Queue-only rival q-pre: R fresh seq10 vis816 done817; expiry@803; batches=817
+== D301 SUSTAINED REPLENISHMENT CUTOFFS ==
+D301 sustained cap64 mismatch G=2 short_tokens=2: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14216 R_done=14217 tail_vis=216 tail_done=217 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13995}
+D301 sustained cap8 mismatch G=2 short_tokens=2: cutoff=14002 wait_from_admit=13199 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=14118 R_done=14119 tail_vis=116 tail_done=117 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 13953}
+D301 sustained cap64 mismatch G=8192 short_tokens=2: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14216 R_done=14217 tail_vis=216 tail_done=217 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13995}
+D301 sustained cap8 mismatch G=8192 short_tokens=2: cutoff=22192 wait_from_admit=21389 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=22308 R_done=22309 tail_vis=116 tail_done=117 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 22143}
+D301 sustained cap64 mismatch G=409600 short_tokens=2: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14216 R_done=14217 tail_vis=216 tail_done=217 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13995}
+D301 sustained cap8 mismatch G=409600 short_tokens=2: cutoff=423600 wait_from_admit=422797 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=423716 R_done=423717 tail_vis=116 tail_done=117 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 423551}
+D301 sustained cap64 valid G=2 short_tokens=2: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14215 R_done=14216 tail_vis=215 tail_done=216 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13994}
+D301 sustained cap8 valid G=2 short_tokens=2: cutoff=14002 wait_from_admit=13199 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=14117 R_done=14118 tail_vis=115 tail_done=116 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 13952}
+D301 sustained cap64 valid G=8192 short_tokens=2: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14215 R_done=14216 tail_vis=215 tail_done=216 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13994}
+D301 sustained cap8 valid G=8192 short_tokens=2: cutoff=22192 wait_from_admit=21389 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=22307 R_done=22308 tail_vis=115 tail_done=116 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 22142}
+D301 sustained cap64 valid G=409600 short_tokens=2: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14215 R_done=14216 tail_vis=215 tail_done=216 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13994}
+D301 sustained cap8 valid G=409600 short_tokens=2: cutoff=423600 wait_from_admit=422797 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=423715 R_done=423716 tail_vis=115 tail_done=116 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 423550}
+== SHORT-NEWCOMER LONG-GENERATION SUSTAINED CUTOFFS ==
+D301 sustained cap64 mismatch G=2 short_tokens=8192: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14216 R_done=22407 tail_vis=216 tail_done=8407 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13995}
+D301 sustained cap8 valid G=2 short_tokens=8192: cutoff=14002 wait_from_admit=13199 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=14117 R_done=22308 tail_vis=115 tail_done=8306 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 13952}
+D301 sustained cap64 mismatch G=2 short_tokens=409600: cutoff=14000 wait_from_admit=13197 active=64 deferred=['R'] events canceled=79 R_visible=None@cutoff lease_live=True; after_stop R_vis=14216 R_done=423815 tail_vis=216 tail_done=409815 stages={'n': 134, 'target': 'D134', 'cancels': 79, 'triggers': 134, 'skulks': 1200, 'last_submit_batch': 13995}
+D301 sustained cap8 valid G=2 short_tokens=409600: cutoff=14002 wait_from_admit=13199 active=8 deferred=['R'] events canceled=126 R_visible=None@cutoff lease_live=True; after_stop R_vis=14117 R_done=423716 tail_vis=115 tail_done=409714 stages={'n': 133, 'target': 'D133', 'cancels': 126, 'triggers': 126, 'skulks': 2100, 'last_submit_batch': 13952}
+== FINITE REPLACEMENT TAIL TABLE ==
+cap64 G=2 K=1: replacements=1 explicit_cancels=0 last_submit=803 R_vis=916 R_done=917 tail_after_last_vis=113 batches=917 refusals=0 deadlines=0
+cap64 G=2 K=10: replacements=10 explicit_cancels=0 last_submit=1647 R_vis=1816 R_done=1817 tail_after_last_vis=169 batches=1817 refusals=0 deadlines=0
+cap64 G=2 K=55: replacements=55 explicit_cancels=0 last_submit=6102 R_vis=6316 R_done=6317 tail_after_last_vis=214 batches=6317 refusals=0 deadlines=0
+cap64 G=2 K=60: replacements=60 explicit_cancels=5 last_submit=6597 R_vis=6816 R_done=6817 tail_after_last_vis=219 batches=6817 refusals=0 deadlines=0
+cap64 G=2 K=100: replacements=100 explicit_cancels=45 last_submit=10596 R_vis=10816 R_done=10817 tail_after_last_vis=220 batches=10817 refusals=0 deadlines=0
+cap8 G=2 K=7: replacements=7 explicit_cancels=0 last_submit=None R_vis=1518 R_done=1519 tail_after_last_vis=None batches=1519 refusals=0 deadlines=0
+cap8 G=2 K=10: replacements=10 explicit_cancels=3 last_submit=1653 R_vis=1818 R_done=1819 tail_after_last_vis=165 batches=1819 refusals=0 deadlines=0
+cap8 G=2 K=20: replacements=20 explicit_cancels=13 last_submit=2702 R_vis=2818 R_done=2819 tail_after_last_vis=116 batches=2819 refusals=0 deadlines=0
+cap8 G=2 K=50: replacements=50 explicit_cancels=43 last_submit=5702 R_vis=5818 R_done=5819 tail_after_last_vis=116 batches=5819 refusals=0 deadlines=0
+cap64 G=8192 K=1: replacements=1 explicit_cancels=0 last_submit=803 R_vis=916 R_done=917 tail_after_last_vis=113 batches=9097 refusals=0 deadlines=0
+cap64 G=8192 K=10: replacements=10 explicit_cancels=0 last_submit=1647 R_vis=1816 R_done=1817 tail_after_last_vis=169 batches=9997 refusals=0 deadlines=0
+cap64 G=8192 K=55: replacements=55 explicit_cancels=0 last_submit=6102 R_vis=6316 R_done=6317 tail_after_last_vis=214 batches=14497 refusals=0 deadlines=0
+cap64 G=8192 K=60: replacements=60 explicit_cancels=5 last_submit=6597 R_vis=6816 R_done=6817 tail_after_last_vis=219 batches=14997 refusals=0 deadlines=0
+cap64 G=8192 K=100: replacements=100 explicit_cancels=45 last_submit=10596 R_vis=10816 R_done=10817 tail_after_last_vis=220 batches=18997 refusals=0 deadlines=0
+cap8 G=8192 K=7: replacements=7 explicit_cancels=0 last_submit=None R_vis=9708 R_done=9709 tail_after_last_vis=None batches=17889 refusals=0 deadlines=0
+cap8 G=8192 K=10: replacements=10 explicit_cancels=3 last_submit=9843 R_vis=10008 R_done=10009 tail_after_last_vis=165 batches=18189 refusals=0 deadlines=0
+cap8 G=8192 K=20: replacements=20 explicit_cancels=13 last_submit=10892 R_vis=11008 R_done=11009 tail_after_last_vis=116 batches=19189 refusals=0 deadlines=0
+cap8 G=8192 K=50: replacements=50 explicit_cancels=43 last_submit=13892 R_vis=14008 R_done=14009 tail_after_last_vis=116 batches=22189 refusals=0 deadlines=0
+cap64 G=409600 K=1: replacements=1 explicit_cancels=0 last_submit=803 R_vis=916 R_done=917 tail_after_last_vis=113 batches=410505 refusals=0 deadlines=0
+cap64 G=409600 K=10: replacements=10 explicit_cancels=0 last_submit=1647 R_vis=1816 R_done=1817 tail_after_last_vis=169 batches=411405 refusals=0 deadlines=0
+cap64 G=409600 K=55: replacements=55 explicit_cancels=0 last_submit=6102 R_vis=6316 R_done=6317 tail_after_last_vis=214 batches=415905 refusals=0 deadlines=0
+cap64 G=409600 K=60: replacements=60 explicit_cancels=5 last_submit=6597 R_vis=6816 R_done=6817 tail_after_last_vis=219 batches=416405 refusals=0 deadlines=0
+cap64 G=409600 K=100: replacements=100 explicit_cancels=45 last_submit=10596 R_vis=10816 R_done=10817 tail_after_last_vis=220 batches=420405 refusals=0 deadlines=0
+cap8 G=409600 K=7: replacements=7 explicit_cancels=0 last_submit=None R_vis=411116 R_done=411117 tail_after_last_vis=None batches=820705 refusals=0 deadlines=0
+cap8 G=409600 K=10: replacements=10 explicit_cancels=3 last_submit=411251 R_vis=411416 R_done=411417 tail_after_last_vis=165 batches=821005 refusals=0 deadlines=0
+cap8 G=409600 K=20: replacements=20 explicit_cancels=13 last_submit=412300 R_vis=412416 R_done=412417 tail_after_last_vis=116 batches=822005 refusals=0 deadlines=0
+cap8 G=409600 K=50: replacements=50 explicit_cancels=43 last_submit=415300 R_vis=415416 R_done=415417 tail_after_last_vis=116 batches=825005 refusals=0 deadlines=0
+== SHORTEST COUNTEREXAMPLE ==
+minimal K=0: 2 cold prompt=409600 + N prompt=1 max_tokens=2; N_deferred_at_admit=True; N_vis=201 N_done=203 batches=203 refusals=0 deadlines=0
+minimal K=1: 2 cold prompt=409600 + N prompt=1 max_tokens=2; N_deferred_at_admit=True; N_vis=301 N_done=303 batches=303 refusals=0 deadlines=0
+minimal K=2: 2 cold prompt=409600 + N prompt=1 max_tokens=2; N_deferred_at_admit=True; N_vis=401 N_done=403 batches=403 refusals=0 deadlines=0
+minimal K=5: 2 cold prompt=409600 + N prompt=1 max_tokens=2; N_deferred_at_admit=True; N_vis=701 N_done=703 batches=703 refusals=0 deadlines=0
+minimal K=61: 2 cold prompt=409600 + N prompt=1 max_tokens=2; N_deferred_at_admit=True; N_vis=6301 N_done=6303 batches=6303 refusals=0 deadlines=0
+minimal K=62: 2 cold prompt=409600 + N prompt=1 max_tokens=2; N_deferred_at_admit=True; N_vis=6301 N_done=6303 batches=6405 refusals=0 deadlines=0
+minimal sustained cutoff=12000: active=2cold+N+replenishment, N_deferred=True N_vis=None lease_live=True explicit_cancels=59 n=120; after_stop N_vis=12201 N_done=12203 tail_vis=201 tail_done=203
+== ARRIVAL NEAR FINISH BOUNDARY (D301 default64 mismatch) ==
+arrival@803: R_vis=916 R_done=917 D1=length/2@done907 deadlines=0 batches=917
+arrival@804: R_vis=916 R_done=917 D1=length/2@done907 deadlines=0 batches=917
+arrival@805: R_vis=916 R_done=917 D1=length/2@done907 deadlines=0 batches=917
+arrival@806: R_vis=816 R_done=817 D1=deadline/0@done816 deadlines=1 batches=817
+arrival@807: R_vis=816 R_done=817 D1=deadline/0@done816 deadlines=1 batches=817
+arrival@808: R_vis=816 R_done=817 D1=deadline/0@done816 deadlines=1 batches=817
+H+MB8 arrival@803: C8=deadline/0@done805(vis=None,seq=9) R=length/2@done816(vis=815,seq=10) D1=deadline/0@done804(vis=None,seq=11) deadlines=[('C8', 804), ('D1', 804)] batches=816
+== CANCELLATION UNDER SUSTAINED STARVATION ==
+cancel deferred R (mismatch) @1000: R=cancel@done1000 first_visible=None seq1_cancel=1 cutoff=3000 explicit_cold_cancels=0 cluster_deadlines=0 refusals=0 leases_zero_after_purge=True
+cancel deferred R (valid) @1000: R=cancel@done1001 first_visible=None seq1_cancel=1 cutoff=3000 explicit_cold_cancels=0 cluster_deadlines=0 refusals=0 leases_zero_after_purge=True
+== LOGICAL ROLLING-WINDOW AUDIT (NOT ELAPSED; 400-BATCH SLOT) ==
+N long G=8192 no external cancel: N_vis=868 N_done=9060 emit_min=400 emit_bad=0 done_window_min=399 done_bad=1 runs=[[868, 9059]]
+N long G=8192 + orphan-cancel@1002: N_vis=868 N_done=9061 emit_min=399 emit_bad=2 done_min=399 done_bad=3 runs=[[868, 1001], [1003, 9060]]
+N long G=409600 no external cancel: N_vis=868 N_done=410468 emit_min=400 emit_bad=0 done_window_min=399 done_bad=1 runs=[[868, 410467]]
+N long G=409600 + orphan-cancel@1002: N_vis=868 N_done=410469 emit_min=399 emit_bad=2 done_min=399 done_bad=3 runs=[[868, 1001], [1003, 410468]]
+logical-audit caution on control 8192: C1_emit_min=392 C8_emit_min=399 C1_done_min=392 C8_done_min=399 (hold-gap artifact of logical 400-batch convention; NOT an elapsed violation claim)
+== STRONGEST EXISTING H+MB8 UNDER REPLENISHMENT ==
+H+MB8 cap8 prequeued D1..D7+R G=2: R_vis=807 R_done=809 deadlines=['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7'] batches=809
+H+MB8 cap8 prequeued D1..D7+R G=8192: R_vis=8997 R_done=8999 deadlines=['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7'] batches=8999
+H+MB8 default64 replenishment: R_vis=815 R_done=816 deadlines=['D1', 'C8'] n=1 batches=816
+D311 MODEL OK

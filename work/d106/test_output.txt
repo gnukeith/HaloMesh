@@ -1,0 +1,11 @@
+ORIGINAL_SAMPLING_TESTS_OK
+RC1_REGRESSION V=129280 sizes=43104,43104,43072 off=0,43104,86208
+T1 floor helper/subnormal/signed-zero/largest/boundary/invalid: OK
+T2 select valid/signed-zero/subnormal/largest/invalid: OK
+T3 flat draft rn=371 floor=0 / 400000; bonus rn=374 floor=0 / 400000
+T3 lattice draft rn=26 floor=0 / 400000
+T3 residual rn=14 floor=0 / 400000
+T4 RC2 hostile sum_v=256.00256824358718 true=256.00384521484375 rel=4.98809e-06 local_sum0=256.0 mismatch floor=2568 rn=2548 / 4000000 witness seed=28 u=0.83983218228075895 prod=214 dense=215
+T4 residual underflow r_sums=[0,0,0] total=0 -> existing CPU fallback token=43210 (T=43210)
+T4 FTZ separation host_expf(-90)=0x1.1d85p-130 subnormal; floor preserves 0x1p-149; FTZ weights vanish (no host FTZ/rescale compensation)
+RC1_REGRESSION_OK

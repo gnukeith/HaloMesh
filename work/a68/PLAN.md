@@ -1,0 +1,7 @@
+# A68 preliminary recheck
+
+Trace step entry, preparation, eager and captured forward, lane joins, cleanup, snapshot publication and return against fresh reference-v8. No measured phase costs available. A trustworthy partition could identify removable repeated dispatch or waits, but a profiler can move costs or lose failed steps. No speed claim.
+
+Pin the patch digest and use a private disposable copy. Run supplied host fake tests and an independent fake with controlled timestamps and failure points. Falsify with one incorrectly successful failed step, missing interval, wrong fusion, stale guard mutation, lost lane, or instrumentation call when disabled. Check CMake registration with the original test block in a host-only project. Trace wrapper exits and production routing separately from simulations. Preserve delivery, native computation and test gates. Retain only this plan, report and reproducible checks. If integration cannot run, record the gap and isolate smaller behavioral probes.
+
+Any future hardware comparison requires authorization and independent review. Compare untouched v8, disabled and enabled randomized matched runs with exact greedy and sampled parity, cold, warm and queued first token, tool continuation, prefill lengths, solo and concurrent rates, worst stream, rolling windows, p99 gaps, resource use and failures. Separate producer, arrival, visible and completion clocks. Discard instrumentation that changes decisions or obscures failures.

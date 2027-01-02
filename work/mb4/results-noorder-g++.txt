@@ -1,0 +1,5 @@
+noorder  control-deferred   viol= 0 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+noorder  control-eager      viol= 0 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+noorder  stepdiv-deferred   viol= 4 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+noorder  stepdiv-eager      viol= 4 hist= 0 status=0/0/0 entered=1/1/1 fatal=0 gate_rounds=12 gate_bytes=1344 group_colls=3 group_bytes=393216
+arm=noorder cases=4 checks_failed=0

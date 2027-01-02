@@ -1,0 +1,6 @@
+PASS kernel p3/q3 accepted= [Fraction(1, 3), Fraction(1, 3), Fraction(1, 6)] reject= [Fraction(1, 6), Fraction(0, 1), Fraction(0, 1)]
+PASS grid18 ['1/2', '1/3', '1/6'] accepted_cells= 15 /18
+PASS retry_accept_law ['2/5', '2/5', '1/5'] != p ['1/2', '1/3', '1/6']
+PASS adaptive2 all 9 pairs = p3 x p3 (spot 0,2= 1/12 )
+PASS counterexamples naive= ['3/4', '1/4'] peek= ['1', '0'] fixed_control= ['1/2', '1/2']
+PASS fp-separation softmax_sum-1=-1.110e-16 u=0.42857142857142855 div_lt=True mul_lt=False

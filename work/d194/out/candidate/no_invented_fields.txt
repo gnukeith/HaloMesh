@@ -1,0 +1,16 @@
+reader read names: 103   residue to test: 21
+-- normal: 18 frame sites, 1 snapshot sites, baseline verdict=clean exit=0
+   (site, value type) pairs that refuse an unknown key generically: 1
+     snap () str: count_type :: snapshot zzz_probe_field_absent_from_reader is not a uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.performance_eligible']
+   residue trials in normal: 777
+-- throw: 23 frame sites, 1 snapshot sites, baseline verdict=clean exit=0
+   (site, value type) pairs that refuse an unknown key generically: 3
+     frame (0, 'unverified') str: census_value :: line 1: unverified.zzz_probe_field_absent_from_reader not uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+     frame (1, 'unverified') str: census_value :: line 2: unverified.zzz_probe_field_absent_from_reader not uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+     snap () str: unknown_record_counts :: 000000000000002a: 1 record(s) (1 failed, 0 cancelled) keep reached/accepted/committed/verified_rows and delivery null; the tokens they 
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+   residue trials in throw: 945
+failures: 0

@@ -1,0 +1,1 @@
+fuzz: 20000 cases, 0 mismatches, 6889 cases with the fast-path gate open

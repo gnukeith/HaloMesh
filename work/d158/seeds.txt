@@ -1,0 +1,8 @@
+cases=1058 diff_base=0 diff_oracle=0 first=-
+mutant=thresh_nomask    caught=1
+cases=1058 diff_base=0 diff_oracle=0 first=-
+mutant=thresh_nomask    caught=1
+cases=1058 diff_base=0 diff_oracle=0 first=-
+mutant=thresh_nomask    caught=1
+cases=1058 diff_base=0 diff_oracle=0 first=-
+mutant=thresh_nomask    caught=1

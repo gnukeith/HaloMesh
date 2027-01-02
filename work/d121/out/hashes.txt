@@ -1,0 +1,15 @@
+d8fa4d6805598c66b7222697eae6bf1a609bc55e5ae328b98a2b7ab36ad64745  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/manifest.sha256
+f374562cfecd05af8f0db30958f9284f098686d96a5ac143261d2c3d1f3e50f8  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/candidate.patch
+85caadd8a1af6d32bdc397868bba559b3c5b82c1c4ddcb82acaee5cd8e1b9d60  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/base/hip/index.hip
+7298e52a0f18ee25536d31176c9183d55787c87a28ba0409e6f98145c492ba8c  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/candidate/hip/index.hip
+49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/base/runtime/src/forward.cpp
+ae827a15a9da1f0770837f839596434e277ccc2b7ca296bbdcad4e078a70d673  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/candidate/runtime/src/forward.cpp
+fb7367e38bf2113d1de663479e6531ca41064a07f4974b242c4e8aecdc348acd  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/base/include/halomesh_kernels.h
+d4bd9a05848d24a6c304c92a6f6ae6d2c3f42bbc42062da052b16c3b8cd61c9b  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/candidate/include/halomesh_kernels.h
+ec7daab0c5c316f38d1fb1055be5187f97026b05a1940c2b8f56e0fe5e8b7ca5  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/base/CMakeLists.txt
+68a375989f8c1d29ce92c632b74940b9ebc99821df29ad6c005d3cdaf05f8629  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/candidate/CMakeLists.txt
+be890e9198327cf829302772979f0e3d94b262eecd67415a5331b6732f11416e  /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c14/candidate/tests/test_index_shared.cpp
+manifest_entries_ok=254 manifest_entries_bad=0
+base 126
+candidate 127
+candidate.patch 1

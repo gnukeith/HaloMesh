@@ -1,0 +1,8 @@
+patching file src/ffi.rs
+patching file src/ffi.rs
+patching file src/ffi.rs
+Hunk #1 succeeded at 4819 (offset 123 lines).
+patching file tests/d258_prefix_expiry_lifecycle.rs
+26bf172a3728bf9722e149edf8118ea8d709f0d42204bb937bde0c2960eb50f2  H/src/ffi.rs
+495e937744db3e125bbad447b32b82f9a1a990653bef7d116f28f245e51d7d1b  H-MB8/src/ffi.rs
+D258 APPLY CHECK OK: runtime patch on H and H+MB8, test patch additive

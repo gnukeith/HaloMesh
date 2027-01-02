@@ -1,0 +1,7 @@
+f12_delivery.o: \
+ /workspace/HaloMesh/work/f13/scratch/f12-src/f12_delivery.cpp \
+ /workspace/HaloMesh/work/f13/scratch/f12-src/f12_standin.hpp \
+ /workspace/HaloMesh/work/f13/scratch/f12/runtime/src/spec_telemetry.hpp \
+ /workspace/HaloMesh/work/f13/scratch/f12/include/halomesh_engine.h \
+ /workspace/HaloMesh/work/f13/scratch/f12-src/../gen/patched_sink_decl.inc \
+ /workspace/HaloMesh/work/f13/scratch/f12-src/../gen/patched_sink_emit.inc

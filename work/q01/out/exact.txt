@@ -1,0 +1,42 @@
+
+=== exactness: bit-identical MoE output and discriminating mutants ===
+decode only 8x1    rows=8     v8 vs co-resident=same  vs staggered=same  vs tile-aware=same
+    mutant aliased expert          detected=yes
+    mutant dropped hottest slot    detected=yes
+    mutant dropped slot 0          detected=yes
+    mutant slot-order reduction    detected=yes
+    mutant shared-first reduction  detected=yes
+    mutant reassociated FP32 tree  detected=NO  (the BF16 round of each
+        routed partial absorbs a relative change below 2^-9, so this control
+        does not discriminate; it bounds what the emulator can see)
+    mutant partial not BF16-rounded detected=yes
+decode only 8x9    rows=72    v8 vs co-resident=same  vs staggered=same  vs tile-aware=same
+    mutant aliased expert          detected=yes
+    mutant dropped hottest slot    detected=yes
+    mutant dropped slot 0          detected=yes
+    mutant slot-order reduction    detected=yes
+    mutant shared-first reduction  detected=yes
+    mutant reassociated FP32 tree  detected=NO  (the BF16 round of each
+        routed partial absorbs a relative change below 2^-9, so this control
+        does not discriminate; it bounds what the emulator can see)
+    mutant partial not BF16-rounded detected=yes
+mixed 512+8        rows=520   v8 vs co-resident=same  vs staggered=same  vs tile-aware=same
+    mutant aliased expert          detected=yes
+    mutant dropped hottest slot    detected=yes
+    mutant dropped slot 0          detected=yes
+    mutant slot-order reduction    detected=yes
+    mutant shared-first reduction  detected=yes
+    mutant reassociated FP32 tree  detected=NO  (the BF16 round of each
+        routed partial absorbs a relative change below 2^-9, so this control
+        does not discriminate; it bounds what the emulator can see)
+    mutant partial not BF16-rounded detected=yes
+mixed 4096+8       rows=4104  v8 vs co-resident=same  vs staggered=same  vs tile-aware=same
+    mutant aliased expert          detected=yes
+    mutant dropped hottest slot    detected=yes
+    mutant dropped slot 0          detected=yes
+    mutant slot-order reduction    detected=yes
+    mutant shared-first reduction  detected=yes
+    mutant reassociated FP32 tree  detected=NO  (the BF16 round of each
+        routed partial absorbs a relative change below 2^-9, so this control
+        does not discriminate; it bounds what the emulator can see)
+    mutant partial not BF16-rounded detected=yes

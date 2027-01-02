@@ -1,0 +1,2 @@
+COST arm=base steps=31 step_median_us=2148.3 step_min_us=2029.0 step_max_us=2821.1 auth_rounds=0 auth_calls=0 auth_bytes_per_step=0 h_callbacks=186
+COST_ROUND arm=base rounds=31 median_us=24.1 min_us=22.6 max_us=30.4 bytes_per_round=36

@@ -1,0 +1,40 @@
+plan cr1 scan: use_true=1468 usable_not_use=287 exact2x=1
+plan checks ok: golden cr2 use=1, cr1 live slots=170622 dense=161314 tail=6622
+PASS ratio2 p0=327416 cnt=640
+ratio2 p0=327416 count=640 chunks=10 cols=409600 layout(w=767 d=163233 o=795 slots=164795)
+PASS ratio2 p0=405504 cnt=4096
+ratio2 p0=405504 count=4096 chunks=64 cols=2621440 layout(w=4223 d=159777 o=45023 slots=209023)
+PASS fault_build status=1
+PASS fault_build status=2
+PASS sentinel_dev_err dev_err=1
+VIOLATION mut_split_tail chunk=0 row=0 stage=mut_tail col=128 exp=0x1915745f88978ad9 got=0x5985323b13c44ed3
+VIOLATION mut_split_dense chunk=0 row=0 stage=mut_dense col=132 exp=0x6526ea141f609d50 got=0xaed6107d4ba997bd
+PASS S1_live_aligned chunks=1 split_runs=1 split_rows=2559 split_cols=1637760 base_cols=1637760 last_path=2 split_use=1 sel=0 dist=0 tier1=0 slots=170622 dense=161314 tail=6622
+PASS S2_seam_late_prefix chunks=2 split_runs=3 split_rows=3807 split_cols=1637760 base_cols=2519040 last_path=2 split_use=1 sel=0 dist=0 tier1=0 slots=169699 dense=162237 tail=5699
+PASS S3_aligned_last_chunk chunks=1 split_runs=1 split_rows=2559 split_cols=1637760 base_cols=2621440 last_path=2 split_use=1 sel=0 dist=0 tier1=0 slots=170622 dense=161314 tail=6622
+PASS S4_400k_overflow_fallback chunks=1 split_runs=0 split_rows=0 split_cols=0 base_cols=2621440 last_path=3 split_use=0 sel=0 dist=0 tier1=0 slots=0 dense=0 tail=0
+PASS S5_tier1_direct chunks=1 split_runs=0 split_rows=0 split_cols=0 base_cols=1920000 last_path=1 split_use=0 sel=0 dist=0 tier1=1 slots=0 dense=0 tail=0
+PASS S6_orig16_fallback chunks=1 split_runs=0 split_rows=0 split_cols=0 base_cols=2560 last_path=1 split_use=0 sel=0 dist=0 tier1=0 slots=0 dense=0 tail=0
+PASS S7_tile_nonzero_start chunks=1 split_runs=1 split_rows=2559 split_cols=1637760 base_cols=2007040 last_path=2 split_use=1 sel=0 dist=0 tier1=0 slots=170622 dense=161314 tail=6622
+PASS S8_selected_small chunks=1 split_runs=0 split_rows=0 split_cols=0 base_cols=78720 last_path=3 split_use=0 sel=1 dist=0 tier1=0 slots=0 dense=0 tail=0
+PASS S9_unaligned_scratch chunks=1 split_runs=0 split_rows=0 split_cols=0 base_cols=1637760 last_path=3 split_use=0 sel=0 dist=0 tier1=0 slots=0 dense=0 tail=0
+PASS S10_distributed_inactive chunks=1 split_runs=0 split_rows=0 split_cols=0 base_cols=1637760 last_path=3 split_use=0 sel=0 dist=1 tier1=0 slots=0 dense=0 tail=0
+PASS S11_concurrent_multi chunks=1 split_runs=0
+PASS G_late_flags0 l20split=0 split_runs=1
+PASS G_yoco_off l20split=0 split_runs=1
+PASS G_owner l20split=0 split_runs=1
+PASS G_pipe l20split=0 split_runs=1
+PASS G_shape l20split=0 split_runs=1
+PASS G_cp_capture l20split=0 split_runs=1
+PASS G_slot_kind0 l20split=0 split_runs=0
+PASS G_image_rows l20split=0 split_runs=1
+PASS G_spec_verify l20split=0 split_runs=1
+PASS E_prepass_stage chunks=1
+VIOLATION mut_no127 chunk=0 row=1537 stage=missing_live_query col=0 exp=0x0000000000000001 got=0x0000000000000000
+VIOLATION mut_packed0 chunk=0 row=1377 stage=kvseq_tag col=127 exp=0xd90c418591b3630e got=0x1a2c7b8ebddb651d
+VIOLATION mut_split_tail chunk=0 row=0 stage=kvseq_tag col=128 exp=0x1915745f88978ad9 got=0x5985323b13c44ed3
+VIOLATION mut_split_dense chunk=0 row=0 stage=kvseq_tag col=132 exp=0x6526ea141f609d50 got=0x75ff9e071155b426
+VIOLATION mut_cr2 chunk=0 row=0 stage=length col=0 exp=0x0000000000028602 got=0x0000000000014301
+VIOLATION mut_ring_skip chunk=0 row=1377 stage=kvseq_tag col=0 exp=0x27f46c7ba0589fbb got=0x93a48a7d511b7f06
+VIOLATION mut_drop_page chunk=0 row=623 stage=latent col=0 exp=0xfa4accf412d090b1 got=0x7b8dc2ee1cc48014
+RESULT checks=1823 fails=0 PASS

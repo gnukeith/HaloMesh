@@ -1,0 +1,29 @@
+eager S8 patch: PASS (bounded 215 nodes / 215 states)
+eager S2 patch: PASS (bounded 215 nodes / 215 states)
+eager S8 ref: PASS (bounded 445 nodes / 445 states)
+spec-hold S8 patch: PASS (bounded 148 nodes / 148 states)
+spec-hold S8 ref: PASS (bounded 308 nodes / 308 states)
+spec-hold S2 patch: FAIL consumer entry_finish0 read slot0 got=(17, 18, 19, 20, 0, 0, 0, 0) expect=gen1 n8 (nodes=18, trace_len=18)
+  trace: H:('acq', 0, 8, 8) H:('enq', 'A', 2) SA SA H:('block_var', 'flag', 1) H:('run', 0, 1, 8, 8) H:('enq', 'A', 1) H:('acq', 1, 8, 8) H:('enq', 'A', 2) SA SA SA H:('block_var', 'flag', 2) H:('run', 1, 2, 8, 8) H:('enq', 'A', 2) H:('acq', 0, 8, 4) H:('enq', 'A', 2) SA
+spec-hold S2 ref: PASS (bounded 299 nodes / 299 states)
+dual-exit S8 patch: PASS (bounded 1634 nodes / 1634 states)
+dual-exit S8 ref: PASS (bounded 1710 nodes / 1710 states)
+dual-exit S2 patch: FAIL consumer dual_20 read slot0 got=(321, 322, 323, 324, 0, 0, 0, 0) expect=gen20 n8 (nodes=221, trace_len=152)
+  trace: H:('enq', 'A', 1) H:('enq', 'B', 1) SA H:('block_sync', 'A') SB H:('block_sync', 'B') H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 0) H:('verify', 'dual_10', 10, 8) SA SA W H:('block_job', 0) H:('acq', 1, 8, 8) H:('enq', 'B', 5) H:('submit', 1) H:('verify', 'dual_11', 11, 8) SB SB SA SA SA W H:('block_job', 1) H:('block_var', 'cons_A', 1) H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 2) H:('verify', 'dual_12', 12, 8) SB SB SB SA SA W H:('block_job', 2) H:('block_var', 'cons_B', 1) H:('acq', 1, 8, 8) H:('enq', 'B', 5) H:('submit', 3) H:('verify', 'dual_13', 13, 8) SB SB SA SA SA W H:('block_job', 3) H:('block_var', 'cons_A', 2) H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 4) H:('verify', 'dual_14', 14, 8) SB SB SB SA SA W H:('block_job', 4) H:('block_var', 'cons_B', 2) H:('acq', 1, 8, 8) H:('enq', 'B', 5) H:('submit', 5) H:('verify', 'dual_15', 15, 8) SB SB SA SA SA W H:('block_job', 5) H:('block_var', 'cons_A', 3) H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 6) H:('verify', 'dual_16', 16, 8) SB SB
+dual-unequal S8 patch: FAIL consumer u_35 read slot5 got=(561, 562, 563, 564, 0, 0, 0, 0) expect=gen35 n8 (nodes=542, trace_len=135)
+  trace: H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 0) SA SA W H:('block_job', 0) H:('acq', 1, 8, 8) H:('enq', 'B', 5) H:('submit', 1) SB SB SA SA SA W H:('block_job', 1) H:('acq', 2, 8, 8) H:('enq', 'A', 5) H:('submit', 2) SB SB SB SA SA W H:('block_job', 2) H:('acq', 3, 8, 8) H:('enq', 'B', 5) H:('submit', 3) SB SB SA SA SA W H:('block_job', 3) H:('acq', 4, 8, 8) H:('enq', 'A', 5) H:('submit', 4) SB SB SB SA SA W H:('block_job', 4) H:('acq', 5, 8, 8) H:('enq', 'B', 5) H:('submit', 5) SB SB SA SA SA W H:('block_job', 5) H:('acq', 6, 8, 8) H:('enq', 'A', 5) H:('submit', 6) SB SA SA W H:('block_job', 6) H:('acq', 7, 8, 8) H:('enq', 'A', 5) H:('submit', 7) SA SA SA SA SA W H:('block_job', 7) H:('block_var', 'cons_A', 1) H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 8) SA
+dual-unequal S8 ref: FAIL consumer u_35 read slot5 got=(561, 562, 563, 564, 0, 0, 0, 0) expect=gen35 n8 (nodes=596, trace_len=138)
+  trace: H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 0) SA SA W H:('block_job', 0) H:('acq', 1, 8, 8) H:('enq', 'B', 5) H:('submit', 1) SB SB SA SA SA W H:('block_job', 1) H:('acq', 2, 8, 8) H:('enq', 'A', 5) H:('submit', 2) SB SB SB SA SA W H:('block_job', 2) H:('acq', 3, 8, 8) H:('enq', 'B', 5) H:('submit', 3) SB SB SA SA SA W H:('block_job', 3) H:('acq', 4, 8, 8) H:('enq', 'A', 5) H:('submit', 4) SB SB SB SA SA W H:('block_job', 4) H:('acq', 5, 8, 8) H:('enq', 'B', 5) H:('submit', 5) SB SB SA SA SA W H:('block_job', 5) H:('acq', 6, 8, 8) H:('enq', 'A', 5) H:('submit', 6) SB SA SA W H:('block_job', 6) H:('acq', 7, 8, 8) H:('enq', 'A', 5) H:('submit', 7) SA SA SA SA SA W H:('block_job', 7) H:('block_var', 'cons_A', 1) H:('acq', 0, 8, 8) H:('enq', 'A', 5) H:('submit', 8) SA
+graph S8 patch: PASS (bounded 239 nodes / 239 states)
+graph S2 patch: PASS (bounded 239 nodes / 239 states)
+cp-graph S8 patch: PASS (bounded 377 nodes / 377 states)
+cp-graph S2 patch: PASS (bounded 377 nodes / 377 states)
+posted-overlap S8 patch: PASS (bounded 240 nodes / 240 states)
+posted-overlap S2 patch: PASS (bounded 240 nodes / 240 states)
+raw-gather S8 patch: PASS (bounded 80 nodes / 80 states)
+raw-gather S8 ref: PASS (bounded 159 nodes / 159 states)
+raw-gather S2 patch: PASS (bounded 80 nodes / 80 states)
+index-chunks S8 patch: PASS (bounded 42 nodes / 42 states)
+index-chunks S8 ref: FAIL h2d h2d0 got=(97, 98, 99, 100) expect=gen1 (nodes=31, trace_len=31)
+  trace: H:('pack_g', 0, 1, 4) H:('ref_retire', 0) H:('raw_exchange', 0, 1, 4, 4) H:('pack_scratch', 1) H:('enq', 'A', 1) H:('pack_g', 0, 2, 4) H:('ref_retire', 1) H:('raw_exchange', 1, 2, 4, 4) H:('pack_scratch', 2) H:('enq', 'A', 1) H:('pack_g', 0, 3, 4) H:('ref_retire', 2) H:('raw_exchange', 2, 3, 4, 4) H:('pack_scratch', 3) H:('enq', 'A', 1) H:('pack_g', 0, 4, 4) H:('ref_retire', 3) H:('raw_exchange', 3, 4, 4, 4) H:('pack_scratch', 4) H:('enq', 'A', 1) H:('pack_g', 0, 5, 4) H:('ref_retire', 4) H:('raw_exchange', 4, 5, 4, 4) H:('pack_scratch', 5) H:('enq', 'A', 1) H:('pack_g', 0, 6, 4) H:('ref_retire', 5) H:('raw_exchange', 5, 6, 4, 4) H:('pack_scratch', 6) H:('enq', 'A', 1) SA
+error-dual S8 patch: PASS (bounded 721 nodes / 721 states)

@@ -1,0 +1,10 @@
+lazy                       states= 107068 transitions=  373882 depth=5 violations={'A3_overcommit': 377394}
+static                     states=  98642 transitions=  362885 depth=5 violations={'A3_overcommit': 323096}
+static_cached              states=  84899 transitions=  381523 depth=6 violations={}
+reserve                    states=  86976 transitions=  354889 depth=5 violations={}
+reserve_nospec             states= 106281 transitions=  367303 depth=5 violations={'growth_outside_reservation': 7081}
+reserve_cachesteal         states= 101582 transitions=  360234 depth=5 violations={'A3_overcommit': 193336, 'cache_stole_reserved_pages': 3633}
+reserve_nopin              states=  81672 transitions=  354664 depth=5 violations={'A6_credit_without_pin': 145868, 'A3_overcommit': 93924, 'A6_credit_on_dead_checkpoint': 21598}
+reserve_double_release     states=  86976 transitions=  354889 depth=5 violations={'double_release': 14308}
+reserve_stale_epoch        states=  86976 transitions=  354889 depth=5 violations={'stale_plan_applied': 2867, 'stale_epoch_release': 1286}
+reserve_stale_snapshot     states=  86976 transitions=  354889 depth=5 violations={'stale_snapshot_accepted': 21725}

@@ -1,0 +1,4 @@
+pinned rows=8 first_call_ns=193426.0
+cand4 rows=8 first_call_ns=46367.0
+pinned rows=1 first_call_ns=29115.0
+cand4 rows=1 first_call_ns=12483.0

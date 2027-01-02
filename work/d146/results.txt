@@ -1,0 +1,263 @@
+TEST weight_decode combos=4096 fast_slow=equal subnormal_bits=0x00400000
+TEST mx_layout inverse_shapes=16 production_bytes=5849088 meta=961
+TEST mx_negative_pack_mutations detected=all_applicable
+TEST mx_metadata_errors corruption_cases=all_rejected rejected_weight_reads=0 rejected_launches=0 header_probe_B=64
+TEST mx_arithmetic cases=8 T=1,2,4,8 thresholds=33,32,28,1 bit_equal=yes
+TEST mx_signed_zero_guard replay_stripes=1 replay_bytes=2176 replay_sectors=68 disabled_replay_diffs=64
+TEST mx_force_guard ref_err=0xa ignore_force_err=0x0 disabled_force_diffs=1
+TEST mx_tree_order canonical_bits=0x3f800000 seq_bits=0x00000000 diffs=1
+TEST bf_layout inverse_shapes=12 pack_mutation_detected=yes
+TEST bf_metadata_errors corruption_cases=all_rejected splits=validated rejected_weight_reads=0 rejected_launches=0 header_probe_B=64
+TEST bf_arithmetic cases=7 T=1,2,4,8 S=1,2,4,8 thresholds=33,32,28,1 bit_equal=yes
+TEST bf_signed_zero_guard replay_stripes=1 replay_bytes=128 replay_sectors=4 disabled_replay_diffs=1
+TEST bf_force_guard disabled_force_diffs=1
+TEST bf_split_tree_order canonical_bits=0x3f800000 seq_bits=0x00000000 diffs=1
+
+== geometry and storage (synthetic; no real payload) ==
+MX_D5 production N=1536 K=7168 G=224 payload=5849088 meta_stored=961 tile=1088 R=64
+BF_D5 production N=5632 K=7552 W=236 payload=85065728 meta_stored=1008 tile=1024 R=16
+
+== Table 1: MXFP4 production N=1536 K=7168 T=1, mask families vs NM_C ==
+MX irregular    p=0.10 rho=0.00 T=1 D5-t32      payload=5849088 useful=875520 sectors=875520 req=19392 meta=31361 w+m=906881 stored=961 state_B=8192 dense=0% union=0.10
+MX irregular    p=0.10 rho=0.00 T=1 D5-t28      payload=5849088 useful=875520 sectors=875520 req=19392 meta=31361 w+m=906881 stored=961 state_B=8192 dense=0% union=0.10
+MX irregular    p=0.10 rho=0.00 T=1 NM32        payload=5849088 useful=875520 sectors=875520 req=22176 meta=31361 w+m=906881 stored=961 state_B=8192 dense=0% union=0.10
+MX irregular    p=0.10 rho=0.00 T=1 NM64        payload=5849088 useful=875520 sectors=875520 req=11088 meta=31361 w+m=906881 stored=961 state_B=16384 dense=0% union=0.10
+MX irregular    p=0.10 rho=0.00 T=1 NM128       payload=5849088 useful=875520 sectors=875520 req=6840 meta=31361 w+m=906881 stored=961 state_B=32768 dense=0% union=0.10
+MX irregular    p=0.25 rho=0.00 T=1 D5-t32      payload=5849088 useful=1745664 sectors=1745664 req=35832 meta=31361 w+m=1777025 stored=961 state_B=8192 dense=0% union=0.25
+MX irregular    p=0.25 rho=0.00 T=1 D5-t28      payload=5849088 useful=1745664 sectors=1745664 req=35832 meta=31361 w+m=1777025 stored=961 state_B=8192 dense=0% union=0.25
+MX irregular    p=0.25 rho=0.00 T=1 NM32        payload=5849088 useful=1745664 sectors=1745664 req=49176 meta=31361 w+m=1777025 stored=961 state_B=8192 dense=0% union=0.25
+MX irregular    p=0.25 rho=0.00 T=1 NM64        payload=5849088 useful=1745664 sectors=1745664 req=24588 meta=31361 w+m=1777025 stored=961 state_B=16384 dense=0% union=0.25
+MX irregular    p=0.25 rho=0.00 T=1 NM128       payload=5849088 useful=1745664 sectors=1745664 req=13638 meta=31361 w+m=1777025 stored=961 state_B=32768 dense=0% union=0.25
+MX irregular    p=0.50 rho=0.00 T=1 D5-t32      payload=5849088 useful=3095040 sectors=3095040 req=48744 meta=31361 w+m=3126401 stored=961 state_B=8192 dense=0% union=0.50
+MX irregular    p=0.50 rho=0.00 T=1 D5-t28      payload=5849088 useful=3095040 sectors=3095040 req=48744 meta=31361 w+m=3126401 stored=961 state_B=8192 dense=0% union=0.50
+MX irregular    p=0.50 rho=0.00 T=1 NM32        payload=5849088 useful=3095040 sectors=3095040 req=91344 meta=31361 w+m=3126401 stored=961 state_B=8192 dense=0% union=0.50
+MX irregular    p=0.50 rho=0.00 T=1 NM64        payload=5849088 useful=3095040 sectors=3095040 req=45672 meta=31361 w+m=3126401 stored=961 state_B=16384 dense=0% union=0.50
+MX irregular    p=0.50 rho=0.00 T=1 NM128       payload=5849088 useful=3095040 sectors=3095040 req=24180 meta=31361 w+m=3126401 stored=961 state_B=32768 dense=0% union=0.50
+MX clustered    p=0.25 rho=1.00 T=1 D5-t32      payload=5849088 useful=1720320 sectors=1720320 req=15816 meta=31361 w+m=1751681 stored=961 state_B=8192 dense=0% union=0.25
+MX clustered    p=0.25 rho=1.00 T=1 D5-t28      payload=5849088 useful=1720320 sectors=1720320 req=15816 meta=31361 w+m=1751681 stored=961 state_B=8192 dense=0% union=0.25
+MX clustered    p=0.25 rho=1.00 T=1 NM32        payload=5849088 useful=1720320 sectors=1720320 req=48384 meta=31361 w+m=1751681 stored=961 state_B=8192 dense=0% union=0.25
+MX clustered    p=0.25 rho=1.00 T=1 NM64        payload=5849088 useful=1720320 sectors=1720320 req=24192 meta=31361 w+m=1751681 stored=961 state_B=16384 dense=0% union=0.25
+MX clustered    p=0.25 rho=1.00 T=1 NM128       payload=5849088 useful=1720320 sectors=1720320 req=13440 meta=31361 w+m=1751681 stored=961 state_B=32768 dense=0% union=0.25
+MX clustered    p=0.50 rho=1.00 T=1 D5-t32      payload=5849088 useful=3096576 sectors=3096576 req=26328 meta=31361 w+m=3127937 stored=961 state_B=8192 dense=0% union=0.50
+MX clustered    p=0.50 rho=1.00 T=1 D5-t28      payload=5849088 useful=3096576 sectors=3096576 req=26328 meta=31361 w+m=3127937 stored=961 state_B=8192 dense=0% union=0.50
+MX clustered    p=0.50 rho=1.00 T=1 NM32        payload=5849088 useful=3096576 sectors=3096576 req=91392 meta=31361 w+m=3127937 stored=961 state_B=8192 dense=0% union=0.50
+MX clustered    p=0.50 rho=1.00 T=1 NM64        payload=5849088 useful=3096576 sectors=3096576 req=45696 meta=31361 w+m=3127937 stored=961 state_B=16384 dense=0% union=0.50
+MX clustered    p=0.50 rho=1.00 T=1 NM128       payload=5849088 useful=3096576 sectors=3096576 req=24192 meta=31361 w+m=3127937 stored=961 state_B=32768 dense=0% union=0.50
+MX nearly-dense p=0.90 rho=0.00 T=1 D5-t32      payload=5849088 useful=5327616 sectors=5327616 req=47784 meta=31361 w+m=5358977 stored=961 state_B=8192 dense=4% union=0.91
+MX nearly-dense p=0.90 rho=0.00 T=1 D5-t28      payload=5849088 useful=5677824 sectors=5677824 req=46368 meta=31361 w+m=5709185 stored=961 state_B=8192 dense=83% union=0.91
+MX nearly-dense p=0.90 rho=0.00 T=1 NM32        payload=5849088 useful=5327616 sectors=5327616 req=161112 meta=31361 w+m=5358977 stored=961 state_B=8192 dense=0% union=0.91
+MX nearly-dense p=0.90 rho=0.00 T=1 NM64        payload=5849088 useful=5327616 sectors=5327616 req=80556 meta=31361 w+m=5358977 stored=961 state_B=16384 dense=0% union=0.91
+MX nearly-dense p=0.90 rho=0.00 T=1 NM128       payload=5849088 useful=5327616 sectors=5327616 req=41622 meta=31361 w+m=5358977 stored=961 state_B=32768 dense=0% union=0.91
+MX nearly-dense p=0.95 rho=0.00 T=1 D5-t32      payload=5849088 useful=5584128 sectors=5584128 req=46800 meta=31361 w+m=5615489 stored=961 state_B=8192 dense=21% union=0.95
+MX nearly-dense p=0.95 rho=0.00 T=1 D5-t28      payload=5849088 useful=5836032 sectors=5836032 req=45744 meta=31361 w+m=5867393 stored=961 state_B=8192 dense=99% union=0.95
+MX nearly-dense p=0.95 rho=0.00 T=1 NM32        payload=5849088 useful=5584128 sectors=5584128 req=169128 meta=31361 w+m=5615489 stored=961 state_B=8192 dense=0% union=0.95
+MX nearly-dense p=0.95 rho=0.00 T=1 NM64        payload=5849088 useful=5584128 sectors=5584128 req=84564 meta=31361 w+m=5615489 stored=961 state_B=16384 dense=0% union=0.95
+MX nearly-dense p=0.95 rho=0.00 T=1 NM128       payload=5849088 useful=5584128 sectors=5584128 req=43626 meta=31361 w+m=5615489 stored=961 state_B=32768 dense=0% union=0.95
+MX nearly-dense p=0.99 rho=0.00 T=1 D5-t32      payload=5849088 useful=5784576 sectors=5784576 req=46080 meta=31361 w+m=5815937 stored=961 state_B=8192 dense=68% union=0.99
+MX nearly-dense p=0.99 rho=0.00 T=1 D5-t28      payload=5849088 useful=5849088 sectors=5849088 req=45696 meta=31361 w+m=5880449 stored=961 state_B=8192 dense=100% union=0.99
+MX nearly-dense p=0.99 rho=0.00 T=1 NM32        payload=5849088 useful=5784576 sectors=5784576 req=175392 meta=31361 w+m=5815937 stored=961 state_B=8192 dense=0% union=0.99
+MX nearly-dense p=0.99 rho=0.00 T=1 NM64        payload=5849088 useful=5784576 sectors=5784576 req=87696 meta=31361 w+m=5815937 stored=961 state_B=16384 dense=0% union=0.99
+MX nearly-dense p=0.99 rho=0.00 T=1 NM128       payload=5849088 useful=5784576 sectors=5784576 req=45192 meta=31361 w+m=5815937 stored=961 state_B=32768 dense=0% union=0.99
+MX dense        p=1.00 rho=0.00 T=1 D5-t32      payload=5849088 useful=5849088 sectors=5849088 req=45696 meta=31361 w+m=5880449 stored=961 state_B=8192 dense=100% union=1.00
+MX dense        p=1.00 rho=0.00 T=1 D5-t28      payload=5849088 useful=5849088 sectors=5849088 req=45696 meta=31361 w+m=5880449 stored=961 state_B=8192 dense=100% union=1.00
+MX dense        p=1.00 rho=0.00 T=1 NM32        payload=5849088 useful=5849088 sectors=5849088 req=177408 meta=31361 w+m=5880449 stored=961 state_B=8192 dense=0% union=1.00
+MX dense        p=1.00 rho=0.00 T=1 NM64        payload=5849088 useful=5849088 sectors=5849088 req=88704 meta=31361 w+m=5880449 stored=961 state_B=16384 dense=0% union=1.00
+MX dense        p=1.00 rho=0.00 T=1 NM128       payload=5849088 useful=5849088 sectors=5849088 req=45696 meta=31361 w+m=5880449 stored=961 state_B=32768 dense=0% union=1.00
+MX forced-dense control T=1 (no mask build):
+MX all-dense    p=1.00 rho=0.00 T=1 D5-force    payload=5849088 useful=5849088 sectors=5849088 req=45696 meta=1 w+m=5849089 stored=961 state_B=8192 dense=100% union=1.00
+MX all-dense    p=1.00 rho=0.00 T=1 NM32-force  payload=5849088 useful=5849088 sectors=5849088 req=177408 meta=1 w+m=5849089 stored=961 state_B=8192 dense=100% union=1.00
+MX all-dense    p=1.00 rho=0.00 T=1 NM64-force  payload=5849088 useful=5849088 sectors=5849088 req=88704 meta=1 w+m=5849089 stored=961 state_B=16384 dense=100% union=1.00
+MX all-dense    p=1.00 rho=0.00 T=1 NM128-force payload=5849088 useful=5849088 sectors=5849088 req=45696 meta=1 w+m=5849089 stored=961 state_B=32768 dense=100% union=1.00
+
+== Table 2: MXFP4 production token scaling T=1,2,4,8 ==
+MX irregular    p=0.25 rho=0.00 T=1 D5-t32      payload=5849088 useful=1678848 sectors=1678848 req=36096 meta=31361 w+m=1710209 stored=961 state_B=8192 dense=0% union=0.24
+  per_token_weight_B=1678848.0
+MX irregular    p=0.25 rho=0.00 T=1 NM32        payload=5849088 useful=1678848 sectors=1678848 req=47088 meta=31361 w+m=1710209 stored=961 state_B=8192 dense=0% union=0.24
+  per_token_weight_B=1678848.0
+MX irregular    p=0.25 rho=0.00 T=1 NM64        payload=5849088 useful=1678848 sectors=1678848 req=23544 meta=31361 w+m=1710209 stored=961 state_B=16384 dense=0% union=0.24
+  per_token_weight_B=1678848.0
+MX irregular    p=0.25 rho=0.00 T=1 NM128       payload=5849088 useful=1678848 sectors=1678848 req=13116 meta=31361 w+m=1710209 stored=961 state_B=32768 dense=0% union=0.24
+  per_token_weight_B=1678848.0
+MX irregular    p=0.25 rho=0.00 T=2 D5-t32      payload=5849088 useful=2732544 sectors=2732544 req=46008 meta=61825 w+m=2794369 stored=961 state_B=16384 dense=0% union=0.43
+  per_token_weight_B=1366272.0
+MX irregular    p=0.25 rho=0.00 T=2 NM32        payload=5849088 useful=2732544 sectors=2732544 req=80016 meta=61825 w+m=2794369 stored=961 state_B=16384 dense=0% union=0.43
+  per_token_weight_B=1366272.0
+MX irregular    p=0.25 rho=0.00 T=2 NM64        payload=5849088 useful=2732544 sectors=2732544 req=40008 meta=61825 w+m=2794369 stored=961 state_B=32768 dense=0% union=0.43
+  per_token_weight_B=1366272.0
+MX irregular    p=0.25 rho=0.00 T=2 NM128       payload=5849088 useful=2732544 sectors=2732544 req=21348 meta=61825 w+m=2794369 stored=961 state_B=65536 dense=0% union=0.43
+  per_token_weight_B=1366272.0
+MX irregular    p=0.25 rho=0.00 T=4 D5-t32      payload=5849088 useful=4071168 sectors=4071168 req=50112 meta=122753 w+m=4193921 stored=961 state_B=32768 dense=0% union=0.68
+  per_token_weight_B=1017792.0
+MX irregular    p=0.25 rho=0.00 T=4 NM32        payload=5849088 useful=4071168 sectors=4071168 req=121848 meta=122753 w+m=4193921 stored=961 state_B=32768 dense=0% union=0.68
+  per_token_weight_B=1017792.0
+MX irregular    p=0.25 rho=0.00 T=4 NM64        payload=5849088 useful=4071168 sectors=4071168 req=60924 meta=122753 w+m=4193921 stored=961 state_B=65536 dense=0% union=0.68
+  per_token_weight_B=1017792.0
+MX irregular    p=0.25 rho=0.00 T=4 NM128       payload=5849088 useful=4071168 sectors=4071168 req=31806 meta=122753 w+m=4193921 stored=961 state_B=131072 dense=0% union=0.68
+  per_token_weight_B=1017792.0
+MX irregular    p=0.25 rho=0.00 T=8 D5-t32      payload=5849088 useful=5304576 sectors=5304576 req=47496 meta=244609 w+m=5549185 stored=961 state_B=65536 dense=3% union=0.90
+  per_token_weight_B=663072.0
+MX irregular    p=0.25 rho=0.00 T=8 NM32        payload=5849088 useful=5304576 sectors=5304576 req=160392 meta=244609 w+m=5549185 stored=961 state_B=65536 dense=0% union=0.90
+  per_token_weight_B=663072.0
+MX irregular    p=0.25 rho=0.00 T=8 NM64        payload=5849088 useful=5304576 sectors=5304576 req=80196 meta=244609 w+m=5549185 stored=961 state_B=131072 dense=0% union=0.90
+  per_token_weight_B=663072.0
+MX irregular    p=0.25 rho=0.00 T=8 NM128       payload=5849088 useful=5304576 sectors=5304576 req=41442 meta=244609 w+m=5549185 stored=961 state_B=262144 dense=0% union=0.90
+  per_token_weight_B=663072.0
+MX shared       p=0.25 rho=0.80 T=1 D5-t32      payload=5849088 useful=1714944 sectors=1714944 req=35856 meta=31361 w+m=1746305 stored=961 state_B=8192 dense=0% union=0.25
+  per_token_weight_B=1714944.0
+MX shared       p=0.25 rho=0.80 T=1 NM32        payload=5849088 useful=1714944 sectors=1714944 req=48216 meta=31361 w+m=1746305 stored=961 state_B=8192 dense=0% union=0.25
+  per_token_weight_B=1714944.0
+MX shared       p=0.25 rho=0.80 T=1 NM64        payload=5849088 useful=1714944 sectors=1714944 req=24108 meta=31361 w+m=1746305 stored=961 state_B=16384 dense=0% union=0.25
+  per_token_weight_B=1714944.0
+MX shared       p=0.25 rho=0.80 T=1 NM128       payload=5849088 useful=1714944 sectors=1714944 req=13398 meta=31361 w+m=1746305 stored=961 state_B=32768 dense=0% union=0.25
+  per_token_weight_B=1714944.0
+MX shared       p=0.25 rho=0.80 T=2 D5-t32      payload=5849088 useful=1956864 sectors=1956864 req=38976 meta=61825 w+m=2018689 stored=961 state_B=16384 dense=0% union=0.29
+  per_token_weight_B=978432.0
+MX shared       p=0.25 rho=0.80 T=2 NM32        payload=5849088 useful=1956864 sectors=1956864 req=55776 meta=61825 w+m=2018689 stored=961 state_B=16384 dense=0% union=0.29
+  per_token_weight_B=978432.0
+MX shared       p=0.25 rho=0.80 T=2 NM64        payload=5849088 useful=1956864 sectors=1956864 req=27888 meta=61825 w+m=2018689 stored=961 state_B=32768 dense=0% union=0.29
+  per_token_weight_B=978432.0
+MX shared       p=0.25 rho=0.80 T=2 NM128       payload=5849088 useful=1956864 sectors=1956864 req=15288 meta=61825 w+m=2018689 stored=961 state_B=65536 dense=0% union=0.29
+  per_token_weight_B=978432.0
+MX shared       p=0.25 rho=0.80 T=4 D5-t32      payload=5849088 useful=2187264 sectors=2187264 req=41904 meta=122753 w+m=2310017 stored=961 state_B=32768 dense=0% union=0.33
+  per_token_weight_B=546816.0
+MX shared       p=0.25 rho=0.80 T=4 NM32        payload=5849088 useful=2187264 sectors=2187264 req=62976 meta=122753 w+m=2310017 stored=961 state_B=32768 dense=0% union=0.33
+  per_token_weight_B=546816.0
+MX shared       p=0.25 rho=0.80 T=4 NM64        payload=5849088 useful=2187264 sectors=2187264 req=31488 meta=122753 w+m=2310017 stored=961 state_B=65536 dense=0% union=0.33
+  per_token_weight_B=546816.0
+MX shared       p=0.25 rho=0.80 T=4 NM128       payload=5849088 useful=2187264 sectors=2187264 req=17088 meta=122753 w+m=2310017 stored=961 state_B=131072 dense=0% union=0.33
+  per_token_weight_B=546816.0
+MX shared       p=0.25 rho=0.80 T=8 D5-t32      payload=5849088 useful=2446080 sectors=2446080 req=43920 meta=244609 w+m=2690689 stored=961 state_B=65536 dense=0% union=0.38
+  per_token_weight_B=305760.0
+MX shared       p=0.25 rho=0.80 T=8 NM32        payload=5849088 useful=2446080 sectors=2446080 req=71064 meta=244609 w+m=2690689 stored=961 state_B=65536 dense=0% union=0.38
+  per_token_weight_B=305760.0
+MX shared       p=0.25 rho=0.80 T=8 NM64        payload=5849088 useful=2446080 sectors=2446080 req=35532 meta=244609 w+m=2690689 stored=961 state_B=131072 dense=0% union=0.38
+  per_token_weight_B=305760.0
+MX shared       p=0.25 rho=0.80 T=8 NM128       payload=5849088 useful=2446080 sectors=2446080 req=19110 meta=244609 w+m=2690689 stored=961 state_B=262144 dense=0% union=0.38
+  per_token_weight_B=305760.0
+MX clustered    p=0.25 rho=1.00 T=1 D5-t32      payload=5849088 useful=1720320 sectors=1720320 req=15792 meta=31361 w+m=1751681 stored=961 state_B=8192 dense=0% union=0.25
+  per_token_weight_B=1720320.0
+MX clustered    p=0.25 rho=1.00 T=1 NM32        payload=5849088 useful=1720320 sectors=1720320 req=48384 meta=31361 w+m=1751681 stored=961 state_B=8192 dense=0% union=0.25
+  per_token_weight_B=1720320.0
+MX clustered    p=0.25 rho=1.00 T=1 NM64        payload=5849088 useful=1720320 sectors=1720320 req=24192 meta=31361 w+m=1751681 stored=961 state_B=16384 dense=0% union=0.25
+  per_token_weight_B=1720320.0
+MX clustered    p=0.25 rho=1.00 T=1 NM128       payload=5849088 useful=1720320 sectors=1720320 req=13440 meta=31361 w+m=1751681 stored=961 state_B=32768 dense=0% union=0.25
+  per_token_weight_B=1720320.0
+MX clustered    p=0.25 rho=1.00 T=2 D5-t32      payload=5849088 useful=1720320 sectors=1720320 req=15744 meta=61825 w+m=1782145 stored=961 state_B=16384 dense=0% union=0.25
+  per_token_weight_B=860160.0
+MX clustered    p=0.25 rho=1.00 T=2 NM32        payload=5849088 useful=1720320 sectors=1720320 req=48384 meta=61825 w+m=1782145 stored=961 state_B=16384 dense=0% union=0.25
+  per_token_weight_B=860160.0
+MX clustered    p=0.25 rho=1.00 T=2 NM64        payload=5849088 useful=1720320 sectors=1720320 req=24192 meta=61825 w+m=1782145 stored=961 state_B=32768 dense=0% union=0.25
+  per_token_weight_B=860160.0
+MX clustered    p=0.25 rho=1.00 T=2 NM128       payload=5849088 useful=1720320 sectors=1720320 req=13440 meta=61825 w+m=1782145 stored=961 state_B=65536 dense=0% union=0.25
+  per_token_weight_B=860160.0
+MX clustered    p=0.25 rho=1.00 T=4 D5-t32      payload=5849088 useful=1720320 sectors=1720320 req=15864 meta=122753 w+m=1843073 stored=961 state_B=32768 dense=0% union=0.25
+  per_token_weight_B=430080.0
+MX clustered    p=0.25 rho=1.00 T=4 NM32        payload=5849088 useful=1720320 sectors=1720320 req=48384 meta=122753 w+m=1843073 stored=961 state_B=32768 dense=0% union=0.25
+  per_token_weight_B=430080.0
+MX clustered    p=0.25 rho=1.00 T=4 NM64        payload=5849088 useful=1720320 sectors=1720320 req=24192 meta=122753 w+m=1843073 stored=961 state_B=65536 dense=0% union=0.25
+  per_token_weight_B=430080.0
+MX clustered    p=0.25 rho=1.00 T=4 NM128       payload=5849088 useful=1720320 sectors=1720320 req=13440 meta=122753 w+m=1843073 stored=961 state_B=131072 dense=0% union=0.25
+  per_token_weight_B=430080.0
+MX clustered    p=0.25 rho=1.00 T=8 D5-t32      payload=5849088 useful=1720320 sectors=1720320 req=15888 meta=244609 w+m=1964929 stored=961 state_B=65536 dense=0% union=0.25
+  per_token_weight_B=215040.0
+MX clustered    p=0.25 rho=1.00 T=8 NM32        payload=5849088 useful=1720320 sectors=1720320 req=48384 meta=244609 w+m=1964929 stored=961 state_B=65536 dense=0% union=0.25
+  per_token_weight_B=215040.0
+MX clustered    p=0.25 rho=1.00 T=8 NM64        payload=5849088 useful=1720320 sectors=1720320 req=24192 meta=244609 w+m=1964929 stored=961 state_B=131072 dense=0% union=0.25
+  per_token_weight_B=215040.0
+MX clustered    p=0.25 rho=1.00 T=8 NM128       payload=5849088 useful=1720320 sectors=1720320 req=13440 meta=244609 w+m=1964929 stored=961 state_B=262144 dense=0% union=0.25
+  per_token_weight_B=215040.0
+
+== Table 3: MXFP4 batched sessions S=1,2,4,8, shared mask T=4 p=.25 rho=.80 ==
+SESS D5-t32 S=1 per_sess_batched_weight=2196480 per_sess_batched_total=2319233 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS NM128  S=1 per_sess_batched_weight=2196480 per_sess_batched_total=2319233 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS D5-t32 S=2 per_sess_batched_weight=1098240 per_sess_batched_total=1220993 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS NM128  S=2 per_sess_batched_weight=1098240 per_sess_batched_total=1220993 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS D5-t32 S=4 per_sess_batched_weight=549120 per_sess_batched_total=671873 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS NM128  S=4 per_sess_batched_weight=549120 per_sess_batched_total=671873 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS D5-t32 S=8 per_sess_batched_weight=274560 per_sess_batched_total=397313 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+SESS NM128  S=8 per_sess_batched_weight=274560 per_sess_batched_total=397313 per_sess_cold_weight=2196480 per_sess_cold_total=2319233 meta_per_sess=122753
+
+== Table 4: BF16 production N=5632 K=7552, T and masks (S=1) ==
+BF irregular    p=0.25 rho=0.00 T=1 S=1 D5-t32      payload=85065728 useful=21446656 sectors=21446656 req=514976 partial=0 meta=33040 w+m+p=21479696 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.25
+BF irregular    p=0.25 rho=0.00 T=1 S=1 D5-t28      payload=85065728 useful=21446656 sectors=21446656 req=514976 partial=0 meta=33040 w+m+p=21479696 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.25
+BF irregular    p=0.25 rho=0.00 T=1 S=1 NM32        payload=85065728 useful=21446656 sectors=21446656 req=670208 partial=0 meta=33040 w+m+p=21479696 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.25
+BF irregular    p=0.25 rho=0.00 T=1 S=1 NM64        payload=85065728 useful=21446656 sectors=21446656 req=335104 partial=0 meta=33040 w+m+p=21479696 stored=1008 state_B=128 launches=2 sync=1 dense=0% union=0.25
+BF irregular    p=0.25 rho=0.00 T=1 S=1 NM128       payload=85065728 useful=21446656 sectors=21446656 req=167552 partial=0 meta=33040 w+m+p=21479696 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.25
+BF clustered    p=0.25 rho=1.00 T=1 S=1 D5-t32      payload=85065728 useful=21266432 sectors=21266432 req=177408 partial=0 meta=33040 w+m+p=21299472 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.25
+BF clustered    p=0.25 rho=1.00 T=1 S=1 D5-t28      payload=85065728 useful=21266432 sectors=21266432 req=177408 partial=0 meta=33040 w+m+p=21299472 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.25
+BF clustered    p=0.25 rho=1.00 T=1 S=1 NM32        payload=85065728 useful=21266432 sectors=21266432 req=664576 partial=0 meta=33040 w+m+p=21299472 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.25
+BF clustered    p=0.25 rho=1.00 T=1 S=1 NM64        payload=85065728 useful=21266432 sectors=21266432 req=332288 partial=0 meta=33040 w+m+p=21299472 stored=1008 state_B=128 launches=2 sync=1 dense=0% union=0.25
+BF clustered    p=0.25 rho=1.00 T=1 S=1 NM128       payload=85065728 useful=21266432 sectors=21266432 req=166144 partial=0 meta=33040 w+m+p=21299472 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.25
+BF nearly-dense p=0.95 rho=0.00 T=1 S=1 D5-t32      payload=85065728 useful=80638976 sectors=80638976 req=680416 partial=0 meta=33040 w+m+p=80672016 stored=1008 state_B=64 launches=2 sync=1 dense=16% union=0.95
+BF nearly-dense p=0.95 rho=0.00 T=1 S=1 D5-t28      payload=85065728 useful=84660224 sectors=84660224 req=666688 partial=0 meta=33040 w+m+p=84693264 stored=1008 state_B=64 launches=2 sync=1 dense=97% union=0.95
+BF nearly-dense p=0.95 rho=0.00 T=1 S=1 NM32        payload=85065728 useful=80638976 sectors=80638976 req=2519968 partial=0 meta=33040 w+m+p=80672016 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=0.95
+BF nearly-dense p=0.95 rho=0.00 T=1 S=1 NM64        payload=85065728 useful=80638976 sectors=80638976 req=1259984 partial=0 meta=33040 w+m+p=80672016 stored=1008 state_B=128 launches=2 sync=1 dense=0% union=0.95
+BF nearly-dense p=0.95 rho=0.00 T=1 S=1 NM128       payload=85065728 useful=80638976 sectors=80638976 req=629992 partial=0 meta=33040 w+m+p=80672016 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.95
+BF shared       p=0.25 rho=0.80 T=4 S=1 D5-t32      payload=85065728 useful=28542976 sectors=28542976 req=601216 partial=0 meta=129328 w+m+p=28672304 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.34
+BF shared       p=0.25 rho=0.80 T=4 S=1 D5-t28      payload=85065728 useful=28542976 sectors=28542976 req=601216 partial=0 meta=129328 w+m+p=28672304 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.34
+BF shared       p=0.25 rho=0.80 T=4 S=1 NM32        payload=85065728 useful=28542976 sectors=28542976 req=891968 partial=0 meta=129328 w+m+p=28672304 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.34
+BF shared       p=0.25 rho=0.80 T=4 S=1 NM64        payload=85065728 useful=28542976 sectors=28542976 req=445984 partial=0 meta=129328 w+m+p=28672304 stored=1008 state_B=512 launches=2 sync=1 dense=0% union=0.34
+BF shared       p=0.25 rho=0.80 T=4 S=1 NM128       payload=85065728 useful=28542976 sectors=28542976 req=222992 partial=0 meta=129328 w+m+p=28672304 stored=1008 state_B=1024 launches=2 sync=1 dense=0% union=0.34
+BF dense        p=1.00 rho=0.00 T=1 S=1 D5-t32      payload=85065728 useful=85065728 sectors=85065728 req=664576 partial=0 meta=33040 w+m+p=85098768 stored=1008 state_B=64 launches=2 sync=1 dense=100% union=1.00
+BF dense        p=1.00 rho=0.00 T=1 S=1 D5-t28      payload=85065728 useful=85065728 sectors=85065728 req=664576 partial=0 meta=33040 w+m+p=85098768 stored=1008 state_B=64 launches=2 sync=1 dense=100% union=1.00
+BF dense        p=1.00 rho=0.00 T=1 S=1 NM32        payload=85065728 useful=85065728 sectors=85065728 req=2658304 partial=0 meta=33040 w+m+p=85098768 stored=1008 state_B=64 launches=2 sync=1 dense=0% union=1.00
+BF dense        p=1.00 rho=0.00 T=1 S=1 NM64        payload=85065728 useful=85065728 sectors=85065728 req=1329152 partial=0 meta=33040 w+m+p=85098768 stored=1008 state_B=128 launches=2 sync=1 dense=0% union=1.00
+BF dense        p=1.00 rho=0.00 T=1 S=1 NM128       payload=85065728 useful=85065728 sectors=85065728 req=664576 partial=0 meta=33040 w+m+p=85098768 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=1.00
+BF all-dense    p=1.00 rho=0.00 T=1 S=1 D5-force    payload=85065728 useful=85065728 sectors=85065728 req=664576 partial=0 meta=0 w+m+p=85065728 stored=1008 state_B=64 launches=1 sync=0 dense=100% union=1.00
+BF all-dense    p=1.00 rho=0.00 T=1 S=1 NM32-force  payload=85065728 useful=85065728 sectors=85065728 req=2658304 partial=0 meta=0 w+m+p=85065728 stored=1008 state_B=64 launches=1 sync=0 dense=100% union=1.00
+BF all-dense    p=1.00 rho=0.00 T=1 S=1 NM64-force  payload=85065728 useful=85065728 sectors=85065728 req=1329152 partial=0 meta=0 w+m+p=85065728 stored=1008 state_B=128 launches=1 sync=0 dense=100% union=1.00
+BF all-dense    p=1.00 rho=0.00 T=1 S=1 NM128-force payload=85065728 useful=85065728 sectors=85065728 req=664576 partial=0 meta=0 w+m+p=85065728 stored=1008 state_B=256 launches=1 sync=0 dense=100% union=1.00
+
+== Table 5: BF16 Split-K S=1,2,4,8, T=4 irregular p=.25 rho=0 ==
+BF split-sweep  p=0.25 rho=0.00 T=4 S=1 D5-t32      payload=85065728 useful=57604096 sectors=57604096 req=735328 partial=0 meta=129328 w+m+p=57733424 stored=1008 state_B=256 launches=2 sync=1 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=1 NM128       payload=85065728 useful=57604096 sectors=57604096 req=450032 partial=0 meta=129328 w+m+p=57733424 stored=1008 state_B=1024 launches=2 sync=1 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=2 D5-t32      payload=85065728 useful=57604096 sectors=57604096 req=735328 partial=360448 meta=129328 w+m+p=58093872 stored=1008 state_B=256 launches=3 sync=2 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=2 NM128       payload=85065728 useful=57604096 sectors=57604096 req=450032 partial=360448 meta=129328 w+m+p=58093872 stored=1008 state_B=1024 launches=3 sync=2 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=4 D5-t32      payload=85065728 useful=57604096 sectors=57604096 req=736032 partial=720896 meta=129328 w+m+p=58454320 stored=1008 state_B=256 launches=3 sync=2 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=4 NM128       payload=85065728 useful=57604096 sectors=57604096 req=450032 partial=720896 meta=129328 w+m+p=58454320 stored=1008 state_B=1024 launches=3 sync=2 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=8 D5-t32      payload=85065728 useful=57604096 sectors=57604096 req=736384 partial=1441792 meta=129328 w+m+p=59175216 stored=1008 state_B=256 launches=3 sync=2 dense=0% union=0.68
+BF split-sweep  p=0.25 rho=0.00 T=4 S=8 NM128       payload=85065728 useful=57604096 sectors=57604096 req=450032 partial=1441792 meta=129328 w+m+p=59175216 stored=1008 state_B=1024 launches=3 sync=2 dense=0% union=0.68
+
+== Table 6: tails/odd shapes vs exact and padded NM_C ==
+TAIL MX N=2369 K=224 G=7 canonical=281911
+MX tail         p=0.25 rho=0.00 T=1 D5-t32      payload=281911 useful=72274 sectors=72352 req=1619 meta=981 w+m=73333 stored=93 state_B=8192 dense=0% union=0.21
+MX tail         p=0.25 rho=0.00 T=1 NM32-exact  payload=281911 useful=72274 sectors=72352 req=2032 meta=981 w+m=73333 stored=93 state_B=8192 dense=0% union=0.21
+MX tail         p=0.25 rho=0.00 T=1 NM32-pad    payload=281911 useful=72274 sectors=72352 req=2032 meta=981 w+m=73333 stored=93 state_B=8192 dense=0% union=0.21
+MX tail         p=0.25 rho=0.00 T=1 NM64-exact  payload=281911 useful=72274 sectors=72352 req=1060 meta=981 w+m=73333 stored=93 state_B=16384 dense=0% union=0.21
+MX tail         p=0.25 rho=0.00 T=1 NM64-pad    payload=289079 useful=72274 sectors=72352 req=1060 meta=981 w+m=73333 stored=93 state_B=16384 dense=0% union=0.21
+MX tail         p=0.25 rho=0.00 T=1 NM128-exact payload=281911 useful=72274 sectors=72352 req=637 meta=981 w+m=73333 stored=93 state_B=32768 dense=0% union=0.21
+MX tail         p=0.25 rho=0.00 T=1 NM128-pad   payload=303415 useful=72274 sectors=72352 req=637 meta=981 w+m=73333 stored=93 state_B=32768 dense=0% union=0.21
+TAIL MX N=63 K=96 G=3 canonical=3213
+MX tail         p=0.25 rho=0.00 T=1 D5-t32      payload=3213 useful=953 sectors=1664 req=33 meta=421 w+m=2085 stored=77 state_B=8192 dense=0% union=0.25
+MX tail         p=0.25 rho=0.00 T=1 NM32-exact  payload=3213 useful=953 sectors=1600 req=36 meta=421 w+m=2021 stored=77 state_B=8192 dense=0% union=0.25
+MX tail         p=0.25 rho=0.00 T=1 NM32-pad    payload=3309 useful=953 sectors=1024 req=42 meta=421 w+m=1445 stored=77 state_B=8192 dense=0% union=0.25
+MX tail         p=0.25 rho=0.00 T=1 NM64-exact  payload=3213 useful=953 sectors=1600 req=36 meta=421 w+m=2021 stored=77 state_B=16384 dense=0% union=0.25
+MX tail         p=0.25 rho=0.00 T=1 NM64-pad    payload=6381 useful=953 sectors=1024 req=42 meta=421 w+m=1445 stored=77 state_B=16384 dense=0% union=0.25
+MX tail         p=0.25 rho=0.00 T=1 NM128-exact payload=3213 useful=953 sectors=1600 req=36 meta=421 w+m=2021 stored=77 state_B=32768 dense=0% union=0.25
+MX tail         p=0.25 rho=0.00 T=1 NM128-pad   payload=12525 useful=953 sectors=1024 req=42 meta=421 w+m=1445 stored=77 state_B=32768 dense=0% union=0.25
+TAIL MX N=130 K=64 G=2 canonical=4420
+MX tail         p=0.25 rho=0.00 T=1 D5-t32      payload=4420 useful=1365 sectors=1408 req=45 meta=281 w+m=1689 stored=73 state_B=8192 dense=0% union=0.27
+MX tail         p=0.25 rho=0.00 T=1 NM32-exact  payload=4420 useful=1365 sectors=1824 req=57 meta=281 w+m=2105 stored=73 state_B=8192 dense=0% union=0.27
+MX tail         p=0.25 rho=0.00 T=1 NM32-pad    payload=6404 useful=1365 sectors=1920 req=57 meta=281 w+m=2201 stored=73 state_B=8192 dense=0% union=0.27
+MX tail         p=0.25 rho=0.00 T=1 NM64-exact  payload=4420 useful=1365 sectors=1824 req=38 meta=281 w+m=2105 stored=73 state_B=16384 dense=0% union=0.27
+MX tail         p=0.25 rho=0.00 T=1 NM64-pad    payload=8452 useful=1365 sectors=1920 req=38 meta=281 w+m=2201 stored=73 state_B=16384 dense=0% union=0.27
+MX tail         p=0.25 rho=0.00 T=1 NM128-exact payload=4420 useful=1365 sectors=1824 req=19 meta=281 w+m=2105 stored=73 state_B=32768 dense=0% union=0.27
+MX tail         p=0.25 rho=0.00 T=1 NM128-pad   payload=8452 useful=1365 sectors=1920 req=20 meta=281 w+m=2201 stored=73 state_B=32768 dense=0% union=0.27
+TAIL BF N=5633 K=77 W=3 canonical=867482
+BF tail         p=0.25 rho=0.00 T=1 S=1 D5-t32      payload=867482 useful=202788 sectors=202912 req=4589 partial=0 meta=344 w+m+p=203256 stored=76 state_B=64 launches=2 sync=1 dense=0% union=0.23
+BF tail         p=0.25 rho=0.00 T=1 S=1 NM32-exact  payload=867482 useful=202788 sectors=203168 req=6354 partial=0 meta=344 w+m+p=203512 stored=76 state_B=64 launches=2 sync=1 dense=0% union=0.23
+BF tail         p=0.25 rho=0.00 T=1 S=1 NM32-pad    payload=869792 useful=202788 sectors=203328 req=6354 partial=0 meta=344 w+m+p=203672 stored=76 state_B=64 launches=2 sync=1 dense=0% union=0.23
+BF tail         p=0.25 rho=0.00 T=1 S=1 NM64-exact  payload=867482 useful=202788 sectors=203168 req=3186 partial=0 meta=344 w+m+p=203512 stored=76 state_B=128 launches=2 sync=1 dense=0% union=0.23
+BF tail         p=0.25 rho=0.00 T=1 S=1 NM64-pad    payload=872256 useful=202788 sectors=203328 req=3186 partial=0 meta=344 w+m+p=203672 stored=76 state_B=128 launches=2 sync=1 dense=0% union=0.23
+BF tail         p=0.25 rho=0.00 T=1 S=1 NM128-exact payload=867482 useful=202788 sectors=203168 req=1602 partial=0 meta=344 w+m+p=203512 stored=76 state_B=256 launches=2 sync=1 dense=0% union=0.23
+BF tail         p=0.25 rho=0.00 T=1 S=1 NM128-pad   payload=877184 useful=202788 sectors=203328 req=1602 partial=0 meta=344 w+m+p=203672 stored=76 state_B=256 launches=2 sync=1 dense=0% union=0.23
+
+== Table 7: expert overlap E=1,4,10, MX production T=4 shared p=.25 rho=.80 ==
+EXPERT D5-t32 E=1 total_weight=2194176 per_token_weight=548544 total_meta=122753 total_weight_meta=2316929 note=no_cross_expert_share
+EXPERT NM128  E=1 total_weight=2194176 per_token_weight=548544 total_meta=122753 total_weight_meta=2316929 note=no_cross_expert_share
+EXPERT D5-t32 E=4 total_weight=8776704 per_token_weight=2194176 total_meta=491012 total_weight_meta=9267716 note=no_cross_expert_share
+EXPERT NM128  E=4 total_weight=8776704 per_token_weight=2194176 total_meta=491012 total_weight_meta=9267716 note=no_cross_expert_share
+EXPERT D5-t32 E=10 total_weight=21941760 per_token_weight=5485440 total_meta=1227530 total_weight_meta=23169290 note=no_cross_expert_share
+EXPERT NM128  E=10 total_weight=21941760 per_token_weight=5485440 total_meta=1227530 total_weight_meta=23169290 note=no_cross_expert_share
+
+SUMMARY checks=9761 failures=0

@@ -1,0 +1,17 @@
+E1_clean_10pair_ABBA_three_rank        expect=eligible eligible=True  first=-
+E2_stop_mid_emission                   expect=denied   eligible=False first=interruption: attempt stopped at stage 'candidate' before real completion; no entry exists
+E3_stop_after_sealing                  expect=denied   eligible=False first=interruption: attempt stopped at stage 'sealed' before real completion; no entry exists
+E4_recovery_new_epoch_fresh_histories  expect=eligible eligible=True  first=-
+M1_rank_order                          expect=denied   eligible=False first=rank_cohort: pair 0 REJECTED INPUT_MISMATCH_BEFORE_DECISION
+M2_missing_receipt                     expect=denied   eligible=False first=observer_receipt: ledger: attempt has no terminal close
+M3_relabelled_histories                expect=denied   eligible=False first=path_b_run_attempt: matched_work: pair 0 fails its own pair predicates: ['independent_histories']; matched_wor
+M4_cache_restore                       expect=denied   eligible=False first=path_b_run_attempt: matched_work: pair 0 fails its own pair predicates: ['history_counts']; matched_work: pair
+M5_first_visible                       expect=denied   eligible=False first=path_b_run_attempt: event_ordinals: pair 0 candidate: stream 1 ordinals are not exactly 0..5558; matched_work:
+M6_missing_cold_completion             expect=denied   eligible=False first=path_b_run_attempt: event_order: pair 0 candidate stream 0 does not hold exactly one of each lifecycle event; 
+M7_censored_stall                      expect=denied   eligible=False first=path_b_run_attempt: event_ordinals: pair 0 candidate: stream 0 ordinals are not exactly 0..2782; event_order: 
+M7b_stall_no_masking                   expect=denied   eligible=False first=path_b_run_attempt: matched_work: pair 0 arm status base=ok candidate=invalid; matched_work: pair 1 arm status
+M8_replayed_receipt                    expect=denied   eligible=False first=observer_receipt: observer refused: controller identity was reused at record 9; attempt identity was reused 
+M9_stale_readiness                     expect=denied   eligible=False first=path_b_replay: chain: record 4 carries label 'ready' where 'ready' is expected
+F1_flip_profile_vs_recipe              expect=denied   eligible=False first=path_b_replay: recipe_binding: recipe entry 0 declares a different candidate profile
+observer_seconds_total=0.009982 score_seconds_total=98.733763
+expectation_failures=none

@@ -1,0 +1,25 @@
+PIN SHA256: inputs OK
+STAGE BASE SHA256: v8/v3 OK
+PATCH ALGEBRA: applies cleanly forward+reverse to v8 and v3; 6 files changed
+SOURCE CONTRACT: v8/v3 patched lines OK
+d42_schedule_host: checks=528619 failures=0
+GCC -O2 -Werror v8: PASS rss_kib=6360
+d42_schedule_host: checks=528619 failures=0
+CLANG -O1 ASan+UBSan+LSan v8: PASS rss_kib=48216
+d42_schedule_host: checks=528619 failures=0
+CLANG -O2 ASan+UBSan+LSan v8: PASS rss_kib=51288
+d42_schedule_host: checks=528619 failures=0
+GCC -O2 -Werror v3: PASS rss_kib=6216
+d42_schedule_host: checks=528619 failures=0
+CLANG -O1 ASan+UBSan+LSan v3: PASS rss_kib=48084
+d42_schedule_host: checks=528619 failures=0
+CLANG -O2 ASan+UBSan+LSan v3: PASS rss_kib=51332
+MUTATION CHECKS:
+  schedule_bytes(65..96) -> <64> caught
+  Limit=96 slabs<64,80> dropped caught
+  spec-verify 65..96 dispatch disabled caught
+  m>64 scratch rejection caught
+  scratch m>96 contract mutation caught
+ALL D42 HOST CHECKS PASS
+PATCH SHA256: 00ff0a7ab600f2d181bad0509aebb7601907d1e4e69d1c231b72df855c29f87d
+HOST TEST SHA256: 87ab718047507d9ee8282edfcbf01cc9341442604aa56e84107647fced4fe552

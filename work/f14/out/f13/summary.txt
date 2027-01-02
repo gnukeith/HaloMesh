@@ -1,0 +1,36 @@
+=== tag=f13 tree=f13 ===
+header_sha256=9811986442eedd9149bd19cc1860c12e3d73e1a8d95887ef60b51b1c9b61b317
+BUILD ok   test_spec_telemetry
+BUILD ok   test_spec_telemetry_f10
+BUILD ok   review_regression
+BUILD ok   f13_adverse_framing
+BUILD ok   long_mixed
+BUILD ok   long_run
+BUILD ok   f13_sink_mixed_overflow
+RUN test_spec_telemetry exit=0 :: checks=108440 failures=0
+RUN test_spec_telemetry_f10 exit=0 :: f10 checks=173 failures=0
+RUN review_regression exit=0 :: review_checks=1593 failures=0
+RUN validate_frames exit=0 :: frames=1176 groups=25 events={'periodic': 4, 'aggregate_detail': 1147, 'aggregate_end': 4, 'drain': 21} validation_errors=0 
+RUN f13_adverse_framing exit=0 :: f13_checks=16082 failures=0
+RUN f13_sink_mixed_overflow exit=0 :: f13_sink_checks=2914 failures=0
+RUN long_mixed exit=1 :: steps=8192 S=1..16 K=8 committed=348153 split=1 summary_bytes=4210 too_long=1
+RUN long_run exit=0 :: steps=8192 S=1..8 K=3 all_accepted=147456 split=1 summary_bytes=3867 too_long=0
+=== tag=f13 overall_rc=1 ===
+=== tag=f13 tree=f13 ===
+header_sha256=9811986442eedd9149bd19cc1860c12e3d73e1a8d95887ef60b51b1c9b61b317
+BUILD ok   test_spec_telemetry
+BUILD ok   test_spec_telemetry_f10
+BUILD ok   review_regression
+BUILD ok   f13_adverse_framing
+BUILD ok   long_mixed
+BUILD ok   long_run
+BUILD ok   f13_sink_mixed_overflow
+RUN test_spec_telemetry exit=0 :: checks=108440 failures=0
+RUN test_spec_telemetry_f10 exit=0 :: f10 checks=173 failures=0
+RUN review_regression exit=0 :: review_checks=1537 failures=0
+RUN validate_frames exit=0 :: frames=1162 groups=25 events={'periodic': 4, 'aggregate_detail': 1133, 'aggregate_end': 4, 'drain': 21} validation_errors=0 
+RUN f13_adverse_framing exit=0 :: f13_checks=16082 failures=0
+RUN f13_sink_mixed_overflow exit=0 :: f13_sink_checks=2914 failures=0
+RUN long_mixed exit=1 :: steps=8192 S=1..16 K=8 committed=348153 split=1 summary_bytes=4210 too_long=1
+RUN long_run exit=0 :: steps=8192 S=1..8 K=3 all_accepted=147456 split=1 summary_bytes=3867 too_long=0
+=== tag=f13 overall_rc=1 ===

@@ -1,0 +1,1 @@
+INTEGRATED cases=23 max_decision_json_bytes=628 sampled_max_decision_json_bytes=628 mean_decision_json_bytes=622.0 decisions=1 frame_bytes=2290 sampled_arm_frame_bytes=3189 wrapper_row_bytes=376 logit_gen_bytes=104 benchmark_rows=1/8/128 bench_ns=1:303470,8:2434175,128:37169630

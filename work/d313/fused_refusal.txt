@@ -1,0 +1,2 @@
+UNSUPPORTED earliest=gdp_fused_mxfp8_linear_input_consumer_absent source=official-model.txt:80,524-528;official-wide_residual.txt:84-112,529-576
+UNSUPPORTED detail=fused_wqkv_gate_packing_and_quantized_activation_cast_unpinned; separate_wq_wk_wv_rows_declared_by_M_and_headers; eager_linear_input_equals_normed_only_at_official-wide_residual.txt:514-528

@@ -1,0 +1,416 @@
+== d163 target-only draw tree vs exact chain (V host binding) ==
+
+[E0] half-reduction binding
+ crafted half-order flip: tile_total native=1316.59656 alt=1316.59644 target=1316.59644 native_idx=255 alt_idx=256
+ scan cached-vs-direct mism=0/6000  alt-half flips=1/6000  first flip native=255 alt=256 target=1316.596
+ block_sum tree=0.0032895999 seq=0.0032896006 bits_differ=1
+
+[E1] serial tape/state parity (target draw vs exact chain keys)
+ greedy    n=1024 steps=120 commits=473 draw_mism=0 vkey_mism=0 q_mism=0 waste=2.00 bonus=1.00 corr=0.00
+ greedy    n=129280 steps=18 commits=75 draw_mism=0 vkey_mism=0 q_mism=0
+ filt-full n=1024 steps=120 commits=258 draw_mism=0 vkey_mism=93 q_mism=258 waste=3.91 bonus=0.58 corr=0.42
+ filt-full n=129280 steps=18 commits=35 draw_mism=0 vkey_mism=17 q_mism=44
+ filt-top8 n=1024 steps=120 commits=274 draw_mism=0 vkey_mism=94 q_mism=263 waste=3.92 bonus=0.54 corr=0.46
+ filt-top8 n=129280 steps=18 commits=39 draw_mism=0 vkey_mism=12 q_mism=35
+ unfilt    n=1024 steps=120 commits=282 draw_mism=0 vkey_mism=82 q_mism=253 waste=3.75 bonus=0.53 corr=0.47
+ unfilt    n=129280 steps=10 commits=19 draw_mism=0 vkey_mism=5 q_mism=21
+
+[E2] order, tie, shorter, EOS, budget, cancel, all-fail
+ order-permutation same_paths=1 same_commits=1 mean=2.5962
+ shorter paths=2 rows=3 star     mean=1.8462 vs paths=4 rows=7 mean=2.5962
+ filtered-tie P=uniform(top4 ties) Q=uniform(top2 lowest id): tree=star2 mean=1.4995 chainq mean=1.7490 law_tree=1.5000 law_q=1.7500
+ greedy-tie P picks id=7; Q chain picks id=900 (commit 1.0), star4 commits=2.0000 children=4
+ gumbel float tie emit=0 logit1=0.236890152 native_pick=0 trie_first=0
+ EOS token1: no_eos mean=2.7462 eos mean=2.1675 eos_stops/step=0.378 bonus=0.194 vs 0.541
+ budget remaining=1 commits<=1 ? mean=1.0000 waste=7.00
+ budget remaining=2 commits<=1 ? mean=1.8300 waste=6.17
+ budget remaining=3 commits<=1 ? mean=2.5600 waste=5.44
+ cancel: pre-dispatch rows=0 commits=0 waste=0 | in-flight rows=8 commits=0 waste=8 helper_valid_rows=1(not a commit)
+ all-fail disjoint filtered: tree mean=1.0000 waste=7.00 draws=1.00 | chainq mean=1.0000 draws=2.00
+
+[E3] fixed rows R, one batch/sync; target tree vs exact chain
+ (mean commits/step, se, exact law, waste rows/step, bonus/corr, rejected ids, discarded ids)
+
+CASE peaked_top4 mode=filtered n=1024 steps=1500 b(q)=0.9619 top2=0.8412 top4=0.9619 q_bytes~253952 tree_bytes/R~16
+ R= 4 K= 3 chain-onehot mean=2.2187 law=2.2258 waste=1.78 bonus=0.236 corr=0.764 draws=2.22 | exact-q mean=3.7913 law=3.7770 waste=0.21 bonus=0.898 corr=0.102 draws=3.89 | strong law=3.7770
+  chain              R= 4 chain    mean=2.2187 se=0.0310 law=2.2258 waste=1.78 bonus=0.236 corr=0.764 acc=1.219 rej=0.76 disc=1.02 draws=2.22 used_rows=2.22
+    ratio_law_vs_strong=0.589x ratio_seed=0.585x hmax3x=-0.804
+  star               R= 4 star     mean=1.9253 se=0.0068 law=1.9245 waste=2.07 bonus=0.925 corr=0.075 acc=0.925 rej=0.22 disc=1.85 draws=1.93 used_rows=1.93
+    ratio_law_vs_strong=0.510x ratio_seed=0.508x hmax3x=-0.830
+  bfs2               R= 4 bfs2     mean=2.2407 se=0.0177 law=2.2195 waste=1.76 bonus=0.628 corr=0.372 acc=1.241 rej=0.51 disc=1.24 draws=2.24 used_rows=2.24
+    ratio_law_vs_strong=0.588x ratio_seed=0.591x hmax3x=-0.804
+  bfs3               R= 4 bfs3     mean=1.9253 se=0.0068 law=1.9245 waste=2.07 bonus=0.925 corr=0.075 acc=0.925 rej=0.22 disc=1.85 draws=1.93 used_rows=1.93
+    ratio_law_vs_strong=0.510x ratio_seed=0.508x hmax3x=-0.830
+  best2              R= 4 best2    mean=2.2407 se=0.0177 law=2.2195 waste=1.76 bonus=0.628 corr=0.372 acc=1.241 rej=0.51 disc=1.24 draws=2.24 used_rows=2.24
+    ratio_law_vs_strong=0.588x ratio_seed=0.591x hmax3x=-0.804
+ R= 8 K= 7 chain-onehot mean=2.5120 law=2.5442 waste=5.49 bonus=0.035 corr=0.965 draws=2.51 | exact-q mean=7.0567 law=7.0100 waste=0.94 bonus=0.765 corr=0.235 draws=7.29 | strong law=7.0100
+  chain              R= 8 chain    mean=2.5120 se=0.0466 law=2.5442 waste=5.49 bonus=0.035 corr=0.965 acc=1.512 rej=0.97 disc=4.52 draws=2.51 used_rows=2.51
+    ratio_law_vs_strong=0.363x ratio_seed=0.356x hmax3x=-0.879
+  star               R= 8 star     mean=1.9953 se=0.0018 law=1.9962 waste=6.00 bonus=0.995 corr=0.005 acc=0.995 rej=0.03 disc=5.97 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.285x ratio_seed=0.283x hmax3x=-0.905
+  bfs2               R= 8 bfs2     mean=2.7980 se=0.0251 law=2.7815 waste=5.20 bonus=0.564 corr=0.436 acc=1.798 rej=0.72 disc=4.48 draws=2.80 used_rows=2.80
+    ratio_law_vs_strong=0.397x ratio_seed=0.397x hmax3x=-0.868
+  bfs3               R= 8 bfs3     mean=2.6247 se=0.0160 law=2.6322 waste=5.38 bonus=0.773 corr=0.227 acc=1.625 rej=0.49 disc=4.89 draws=2.62 used_rows=2.62
+    ratio_law_vs_strong=0.375x ratio_seed=0.372x hmax3x=-0.875
+  best2              R= 8 best2    mean=2.8387 se=0.0332 law=2.8198 waste=5.16 bonus=0.591 corr=0.409 acc=1.839 rej=0.72 disc=4.44 draws=2.84 used_rows=2.84
+    ratio_law_vs_strong=0.402x ratio_seed=0.402x hmax3x=-0.866
+ R=32 K=31 chain-onehot mean=2.5740 law=2.5974 waste=29.43 bonus=0.000 corr=1.000 draws=2.57 | exact-q mean=18.8913 law=18.6674 waste=13.11 bonus=0.311 corr=0.689 draws=19.58 | strong law=18.6674
+  chain              R=32 chain    mean=2.5740 se=0.0522 law=2.5974 waste=29.43 bonus=0.000 corr=1.000 acc=1.574 rej=1.00 disc=28.43 draws=2.57 used_rows=2.57
+    ratio_law_vs_strong=0.139x ratio_seed=0.136x hmax3x=-0.954
+  star               R=32 star     mean=1.9953 se=0.0018 law=1.9962 waste=30.00 bonus=0.995 corr=0.005 acc=0.995 rej=0.14 disc=29.86 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.107x ratio_seed=0.106x hmax3x=-0.964
+  bfs2               R=32 bfs2     mean=3.7760 se=0.0422 law=3.7331 waste=28.22 bonus=0.446 corr=0.554 acc=2.776 rej=1.04 disc=27.18 draws=3.78 used_rows=3.78
+    ratio_law_vs_strong=0.200x ratio_seed=0.200x hmax3x=-0.933
+  bfs3               R=32 bfs3     mean=3.5193 se=0.0239 law=3.5296 waste=28.48 bonus=0.773 corr=0.227 acc=2.519 rej=0.64 disc=27.84 draws=3.52 used_rows=3.52
+    ratio_law_vs_strong=0.189x ratio_seed=0.186x hmax3x=-0.937
+  best2              R=32 best2    mean=3.8993 se=0.0506 law=3.8736 waste=28.10 bonus=0.443 corr=0.557 acc=2.899 rej=1.09 disc=27.01 draws=3.90 used_rows=3.90
+    ratio_law_vs_strong=0.208x ratio_seed=0.206x hmax3x=-0.931
+
+CASE peaked_top4 mode=unfiltered n=1024 steps=450 b(q)=0.9619 top2=0.8412 top4=0.9619 q_bytes~11034624 tree_bytes/R~16
+ R= 4 K= 3 chain-onehot mean=2.1822 law=2.2258 waste=1.82 bonus=0.227 corr=0.773 draws=2.18 | exact-q mean=3.8289 law=3.7770 waste=0.17 bonus=0.916 corr=0.084 draws=3.91 | strong law=3.7770
+  chain              R= 4 chain    mean=2.1822 se=0.0558 law=2.2258 waste=1.82 bonus=0.227 corr=0.773 acc=1.182 rej=0.77 disc=1.04 draws=2.18 used_rows=2.18
+    ratio_law_vs_strong=0.589x ratio_seed=0.570x hmax3x=-0.804
+  star               R= 4 star     mean=1.9267 se=0.0123 law=1.9245 waste=2.07 bonus=0.927 corr=0.073 acc=0.927 rej=0.22 disc=1.85 draws=1.93 used_rows=1.93
+    ratio_law_vs_strong=0.510x ratio_seed=0.503x hmax3x=-0.830
+  bfs2               R= 4 bfs2     mean=2.1733 se=0.0327 law=2.2195 waste=1.83 bonus=0.587 corr=0.413 acc=1.173 rej=0.58 disc=1.24 draws=2.17 used_rows=2.17
+    ratio_law_vs_strong=0.588x ratio_seed=0.568x hmax3x=-0.804
+  bfs3               R= 4 bfs3     mean=1.9267 se=0.0123 law=1.9245 waste=2.07 bonus=0.927 corr=0.073 acc=0.927 rej=0.22 disc=1.85 draws=1.93 used_rows=1.93
+    ratio_law_vs_strong=0.510x ratio_seed=0.503x hmax3x=-0.830
+  best2              R= 4 best2    mean=2.1733 se=0.0327 law=2.2195 waste=1.83 bonus=0.587 corr=0.413 acc=1.173 rej=0.58 disc=1.24 draws=2.17 used_rows=2.17
+    ratio_law_vs_strong=0.588x ratio_seed=0.568x hmax3x=-0.804
+ R= 8 K= 7 chain-onehot mean=2.4778 law=2.5442 waste=5.52 bonus=0.020 corr=0.980 draws=2.48 | exact-q mean=7.2222 law=7.0100 waste=0.78 bonus=0.811 corr=0.189 draws=7.41 | strong law=7.0100
+  chain              R= 8 chain    mean=2.4778 se=0.0820 law=2.5442 waste=5.52 bonus=0.020 corr=0.980 acc=1.478 rej=0.98 disc=4.54 draws=2.48 used_rows=2.48
+    ratio_law_vs_strong=0.363x ratio_seed=0.343x hmax3x=-0.879
+  star               R= 8 star     mean=1.9956 se=0.0031 law=1.9962 waste=6.00 bonus=0.996 corr=0.004 acc=0.996 rej=0.03 disc=5.97 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.285x ratio_seed=0.276x hmax3x=-0.905
+  bfs2               R= 8 bfs2     mean=2.7622 se=0.0450 law=2.7815 waste=5.24 bonus=0.558 corr=0.442 acc=1.762 rej=0.73 disc=4.50 draws=2.76 used_rows=2.76
+    ratio_law_vs_strong=0.397x ratio_seed=0.382x hmax3x=-0.868
+  bfs3               R= 8 bfs3     mean=2.6044 se=0.0306 law=2.6322 waste=5.40 bonus=0.780 corr=0.220 acc=1.604 rej=0.47 disc=4.92 draws=2.60 used_rows=2.60
+    ratio_law_vs_strong=0.375x ratio_seed=0.361x hmax3x=-0.875
+  best2              R= 8 best2    mean=2.7156 se=0.0589 law=2.8198 waste=5.28 bonus=0.578 corr=0.422 acc=1.716 rej=0.76 disc=4.52 draws=2.72 used_rows=2.72
+    ratio_law_vs_strong=0.402x ratio_seed=0.376x hmax3x=-0.866
+ R=32 K=31 chain-onehot mean=2.4911 law=2.5974 waste=29.51 bonus=0.000 corr=1.000 draws=2.49 | exact-q mean=18.9956 law=18.6674 waste=13.00 bonus=0.304 corr=0.696 draws=19.69 | strong law=18.6674
+  chain              R=32 chain    mean=2.4911 se=0.0866 law=2.5974 waste=29.51 bonus=0.000 corr=1.000 acc=1.491 rej=1.00 disc=28.51 draws=2.49 used_rows=2.49
+    ratio_law_vs_strong=0.139x ratio_seed=0.131x hmax3x=-0.954
+  star               R=32 star     mean=1.9956 se=0.0031 law=1.9962 waste=30.00 bonus=0.996 corr=0.004 acc=0.996 rej=0.14 disc=29.87 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.107x ratio_seed=0.105x hmax3x=-0.964
+  bfs2               R=32 bfs2     mean=3.6244 se=0.0787 law=3.7331 waste=28.38 bonus=0.404 corr=0.596 acc=2.624 rej=1.14 disc=27.23 draws=3.62 used_rows=3.62
+    ratio_law_vs_strong=0.200x ratio_seed=0.191x hmax3x=-0.933
+  bfs3               R=32 bfs3     mean=3.5222 se=0.0419 law=3.5296 waste=28.48 bonus=0.773 corr=0.227 acc=2.522 rej=0.64 disc=27.84 draws=3.52 used_rows=3.52
+    ratio_law_vs_strong=0.189x ratio_seed=0.185x hmax3x=-0.937
+  best2              R=32 best2    mean=3.7356 se=0.0911 law=3.8736 waste=28.26 bonus=0.416 corr=0.584 acc=2.736 rej=1.14 disc=27.12 draws=3.74 used_rows=3.74
+    ratio_law_vs_strong=0.208x ratio_seed=0.197x hmax3x=-0.931
+
+CASE flat_top4 mode=filtered n=1024 steps=1500 b(q)=0.0039 top2=0.0020 top4=0.0039 q_bytes~253952 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0000 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=1.0033 law=1.0039 waste=7.00 bonus=0.000 corr=1.000 draws=2.00 | strong law=1.0039
+  chain              R= 8 chain    mean=1.0000 se=0.0000 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.997x ratio_seed=0.997x hmax3x=-0.668
+  star               R= 8 star     mean=1.0053 se=0.0019 law=1.0068 waste=6.99 bonus=0.005 corr=0.995 acc=0.005 rej=6.96 disc=0.03 draws=1.01 used_rows=1.01
+    ratio_law_vs_strong=1.003x ratio_seed=1.002x hmax3x=-0.666
+  bfs2               R= 8 bfs2     mean=1.0020 se=0.0012 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=0.999x hmax3x=-0.667
+  bfs3               R= 8 bfs3     mean=1.0027 se=0.0013 law=1.0029 waste=7.00 bonus=0.001 corr=0.999 acc=0.003 rej=2.99 disc=4.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.999x ratio_seed=0.999x hmax3x=-0.667
+  best2              R= 8 best2    mean=1.0020 se=0.0012 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=0.999x hmax3x=-0.667
+ R=32 K=31 chain-onehot mean=1.0000 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=1.0033 law=1.0039 waste=31.00 bonus=0.000 corr=1.000 draws=2.00 | strong law=1.0039
+  chain              R=32 chain    mean=1.0000 se=0.0000 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=30.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.997x ratio_seed=0.997x hmax3x=-0.668
+  star               R=32 star     mean=1.0253 se=0.0041 law=1.0303 waste=30.97 bonus=0.025 corr=0.975 acc=0.025 rej=30.21 disc=0.76 draws=1.03 used_rows=1.03
+    ratio_law_vs_strong=1.026x ratio_seed=1.022x hmax3x=-0.658
+  bfs2               R=32 bfs2     mean=1.0020 se=0.0012 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=0.999x hmax3x=-0.667
+  bfs3               R=32 bfs3     mean=1.0027 se=0.0013 law=1.0029 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=3.00 disc=28.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.999x ratio_seed=0.999x hmax3x=-0.667
+  best2              R=32 best2    mean=1.0020 se=0.0012 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=0.999x hmax3x=-0.667
+
+CASE flat_top4 mode=unfiltered n=1024 steps=450 b(q)=0.0039 top2=0.0020 top4=0.0039 q_bytes~11034624 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0022 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=1.0022 law=1.0039 waste=7.00 bonus=0.000 corr=1.000 draws=2.00 | strong law=1.0039
+  chain              R= 8 chain    mean=1.0022 se=0.0022 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 acc=0.002 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.997x ratio_seed=1.000x hmax3x=-0.668
+  star               R= 8 star     mean=1.0067 se=0.0038 law=1.0068 waste=6.99 bonus=0.007 corr=0.993 acc=0.007 rej=6.95 disc=0.04 draws=1.01 used_rows=1.01
+    ratio_law_vs_strong=1.003x ratio_seed=1.004x hmax3x=-0.666
+  bfs2               R= 8 bfs2     mean=1.0022 se=0.0022 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=1.000x hmax3x=-0.667
+  bfs3               R= 8 bfs3     mean=1.0022 se=0.0022 law=1.0029 waste=7.00 bonus=0.000 corr=1.000 acc=0.002 rej=3.00 disc=4.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.999x ratio_seed=1.000x hmax3x=-0.667
+  best2              R= 8 best2    mean=1.0022 se=0.0022 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=1.000x hmax3x=-0.667
+ R=32 K=31 chain-onehot mean=1.0022 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=1.0022 law=1.0039 waste=31.00 bonus=0.000 corr=1.000 draws=2.00 | strong law=1.0039
+  chain              R=32 chain    mean=1.0022 se=0.0022 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 acc=0.002 rej=1.00 disc=30.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.997x ratio_seed=1.000x hmax3x=-0.668
+  star               R=32 star     mean=1.0378 se=0.0090 law=1.0303 waste=30.96 bonus=0.038 corr=0.962 acc=0.038 rej=29.83 disc=1.13 draws=1.04 used_rows=1.04
+    ratio_law_vs_strong=1.026x ratio_seed=1.035x hmax3x=-0.658
+  bfs2               R=32 bfs2     mean=1.0022 se=0.0022 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=1.000x hmax3x=-0.667
+  bfs3               R=32 bfs3     mean=1.0022 se=0.0022 law=1.0029 waste=31.00 bonus=0.000 corr=1.000 acc=0.002 rej=3.00 disc=28.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.999x ratio_seed=1.000x hmax3x=-0.667
+  best2              R=32 best2    mean=1.0022 se=0.0022 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.002 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.998x ratio_seed=1.000x hmax3x=-0.667
+
+CASE flat_oracleQ mode=filtered n=1024 steps=1200 b(q)=1.0000 top2=0.0020 top4=0.0039 q_bytes~253952 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0000 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=8.0000 law=8.0000 waste=0.00 bonus=1.000 corr=0.000 draws=8.00 | strong law=8.0000
+  chain              R= 8 chain    mean=1.0000 se=0.0000 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+  star               R= 8 star     mean=1.0067 se=0.0023 law=1.0068 waste=6.99 bonus=0.007 corr=0.993 acc=0.007 rej=6.95 disc=0.04 draws=1.01 used_rows=1.01
+    ratio_law_vs_strong=0.126x ratio_seed=0.126x hmax3x=-0.958
+  bfs2               R= 8 bfs2     mean=1.0025 se=0.0014 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+  bfs3               R= 8 bfs3     mean=1.0033 se=0.0017 law=1.0029 waste=7.00 bonus=0.001 corr=0.999 acc=0.003 rej=2.99 disc=4.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+  best2              R= 8 best2    mean=1.0025 se=0.0014 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+ R=32 K=31 chain-onehot mean=1.0000 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=32.0000 law=32.0000 waste=0.00 bonus=1.000 corr=0.000 draws=32.00 | strong law=32.0000
+  chain              R=32 chain    mean=1.0000 se=0.0000 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=30.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+  star               R=32 star     mean=1.0275 se=0.0047 law=1.0303 waste=30.97 bonus=0.028 corr=0.973 acc=0.028 rej=30.15 disc=0.82 draws=1.03 used_rows=1.03
+    ratio_law_vs_strong=0.032x ratio_seed=0.032x hmax3x=-0.989
+  bfs2               R=32 bfs2     mean=1.0025 se=0.0014 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+  bfs3               R=32 bfs3     mean=1.0033 se=0.0017 law=1.0029 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=3.00 disc=28.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+  best2              R=32 best2    mean=1.0025 se=0.0014 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+
+CASE flat_oracleQ mode=unfiltered n=1024 steps=350 b(q)=1.0000 top2=0.0020 top4=0.0039 q_bytes~11034624 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0029 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=8.0000 law=8.0000 waste=0.00 bonus=1.000 corr=0.000 draws=8.00 | strong law=8.0000
+  chain              R= 8 chain    mean=1.0029 se=0.0029 law=1.0010 waste=7.00 bonus=0.000 corr=1.000 acc=0.003 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+  star               R= 8 star     mean=1.0086 se=0.0049 law=1.0068 waste=6.99 bonus=0.009 corr=0.991 acc=0.009 rej=6.94 disc=0.05 draws=1.01 used_rows=1.01
+    ratio_law_vs_strong=0.126x ratio_seed=0.126x hmax3x=-0.958
+  bfs2               R= 8 bfs2     mean=1.0029 se=0.0029 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+  bfs3               R= 8 bfs3     mean=1.0029 se=0.0029 law=1.0029 waste=7.00 bonus=0.000 corr=1.000 acc=0.003 rej=3.00 disc=4.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+  best2              R= 8 best2    mean=1.0029 se=0.0029 law=1.0020 waste=7.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.125x ratio_seed=0.125x hmax3x=-0.958
+ R=32 K=31 chain-onehot mean=1.0029 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=32.0000 law=32.0000 waste=0.00 bonus=1.000 corr=0.000 draws=32.00 | strong law=32.0000
+  chain              R=32 chain    mean=1.0029 se=0.0029 law=1.0010 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=1.00 disc=30.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+  star               R=32 star     mean=1.0371 se=0.0101 law=1.0303 waste=30.96 bonus=0.037 corr=0.963 acc=0.037 rej=29.85 disc=1.11 draws=1.04 used_rows=1.04
+    ratio_law_vs_strong=0.032x ratio_seed=0.032x hmax3x=-0.989
+  bfs2               R=32 bfs2     mean=1.0029 se=0.0029 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+  bfs3               R=32 bfs3     mean=1.0029 se=0.0029 law=1.0029 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=3.00 disc=28.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+  best2              R=32 best2    mean=1.0029 se=0.0029 law=1.0020 waste=31.00 bonus=0.000 corr=1.000 acc=0.003 rej=2.00 disc=29.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=0.031x ratio_seed=0.031x hmax3x=-0.990
+
+CASE plateau8_trunc mode=filtered n=1024 steps=1200 b(q)=0.9826 top2=0.3234 top4=0.5883 q_bytes~253952 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.2100 law=1.2045 waste=6.79 bonus=0.000 corr=1.000 draws=1.21 | exact-q mean=7.5258 law=7.5286 waste=0.47 bonus=0.880 corr=0.120 draws=7.65 | strong law=7.5286
+  chain              R= 8 chain    mean=1.2100 se=0.0144 law=1.2045 waste=6.79 bonus=0.000 corr=1.000 acc=0.210 rej=1.00 disc=5.79 draws=1.21 used_rows=1.21
+    ratio_law_vs_strong=0.160x ratio_seed=0.161x hmax3x=-0.947
+  star               R= 8 star     mean=1.8967 se=0.0088 law=1.8982 waste=6.10 bonus=0.897 corr=0.103 acc=0.897 rej=0.72 disc=5.38 draws=1.90 used_rows=1.90
+    ratio_law_vs_strong=0.252x ratio_seed=0.252x hmax3x=-0.916
+  bfs2               R= 8 bfs2     mean=1.4208 se=0.0198 law=1.4330 waste=6.58 bonus=0.085 corr=0.915 acc=0.421 rej=1.81 disc=4.76 draws=1.42 used_rows=1.42
+    ratio_law_vs_strong=0.190x ratio_seed=0.189x hmax3x=-0.937
+  bfs3               R= 8 bfs3     mean=1.5483 se=0.0196 law=1.5671 waste=6.45 bonus=0.241 corr=0.759 acc=0.548 rej=2.04 disc=4.41 draws=1.55 used_rows=1.55
+    ratio_law_vs_strong=0.208x ratio_seed=0.206x hmax3x=-0.931
+  best2              R= 8 best2    mean=1.4208 se=0.0198 law=1.4330 waste=6.58 bonus=0.085 corr=0.915 acc=0.421 rej=1.81 disc=4.76 draws=1.42 used_rows=1.42
+    ratio_law_vs_strong=0.190x ratio_seed=0.189x hmax3x=-0.937
+ R=32 K=31 chain-onehot mean=1.2100 law=1.2045 waste=30.79 bonus=0.000 corr=1.000 draws=1.21 | exact-q mean=24.8100 law=24.6880 waste=7.19 bonus=0.573 corr=0.427 draws=25.24 | strong law=24.6880
+  chain              R=32 chain    mean=1.2100 se=0.0144 law=1.2045 waste=30.79 bonus=0.000 corr=1.000 acc=0.210 rej=1.00 disc=29.79 draws=1.21 used_rows=1.21
+    ratio_law_vs_strong=0.049x ratio_seed=0.049x hmax3x=-0.984
+  star               R=32 star     mean=1.9742 se=0.0046 law=1.9830 waste=30.03 bonus=0.974 corr=0.026 acc=0.974 rej=0.80 disc=29.23 draws=1.97 used_rows=1.97
+    ratio_law_vs_strong=0.080x ratio_seed=0.080x hmax3x=-0.973
+  bfs2               R=32 bfs2     mean=1.4525 se=0.0229 law=1.4730 waste=30.55 bonus=0.008 corr=0.992 acc=0.453 rej=1.98 disc=28.56 draws=1.45 used_rows=1.45
+    ratio_law_vs_strong=0.060x ratio_seed=0.059x hmax3x=-0.980
+  bfs3               R=32 bfs3     mean=1.7267 se=0.0278 law=1.7495 waste=30.27 bonus=0.117 corr=0.882 acc=0.727 rej=2.61 disc=27.67 draws=1.73 used_rows=1.73
+    ratio_law_vs_strong=0.071x ratio_seed=0.070x hmax3x=-0.976
+  best2              R=32 best2    mean=1.4525 se=0.0229 law=1.4730 waste=30.55 bonus=0.008 corr=0.992 acc=0.453 rej=1.98 disc=28.56 draws=1.45 used_rows=1.45
+    ratio_law_vs_strong=0.060x ratio_seed=0.059x hmax3x=-0.980
+
+CASE plateau8_trunc mode=unfiltered n=1024 steps=400 b(q)=0.9826 top2=0.3234 top4=0.5883 q_bytes~11034624 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.1825 law=1.2045 waste=6.82 bonus=0.000 corr=1.000 draws=1.18 | exact-q mean=7.6425 law=7.5286 waste=0.36 bonus=0.907 corr=0.092 draws=7.74 | strong law=7.5286
+  chain              R= 8 chain    mean=1.1825 se=0.0247 law=1.2045 waste=6.82 bonus=0.000 corr=1.000 acc=0.182 rej=1.00 disc=5.82 draws=1.18 used_rows=1.18
+    ratio_law_vs_strong=0.160x ratio_seed=0.155x hmax3x=-0.947
+  star               R= 8 star     mean=1.9100 se=0.0143 law=1.8982 waste=6.09 bonus=0.910 corr=0.090 acc=0.910 rej=0.63 disc=5.46 draws=1.91 used_rows=1.91
+    ratio_law_vs_strong=0.252x ratio_seed=0.250x hmax3x=-0.916
+  bfs2               R= 8 bfs2     mean=1.4200 se=0.0346 law=1.4330 waste=6.58 bonus=0.080 corr=0.920 acc=0.420 rej=1.81 disc=4.77 draws=1.42 used_rows=1.42
+    ratio_law_vs_strong=0.190x ratio_seed=0.186x hmax3x=-0.937
+  bfs3               R= 8 bfs3     mean=1.5825 se=0.0338 law=1.5671 waste=6.42 bonus=0.263 corr=0.738 acc=0.583 rej=1.93 disc=4.49 draws=1.58 used_rows=1.58
+    ratio_law_vs_strong=0.208x ratio_seed=0.207x hmax3x=-0.931
+  best2              R= 8 best2    mean=1.4200 se=0.0346 law=1.4330 waste=6.58 bonus=0.080 corr=0.920 acc=0.420 rej=1.81 disc=4.77 draws=1.42 used_rows=1.42
+    ratio_law_vs_strong=0.190x ratio_seed=0.186x hmax3x=-0.937
+ R=32 K=31 chain-onehot mean=1.1825 law=1.2045 waste=30.82 bonus=0.000 corr=1.000 draws=1.18 | exact-q mean=24.8475 law=24.6880 waste=7.15 bonus=0.580 corr=0.420 draws=25.27 | strong law=24.6880
+  chain              R=32 chain    mean=1.1825 se=0.0247 law=1.2045 waste=30.82 bonus=0.000 corr=1.000 acc=0.182 rej=1.00 disc=29.82 draws=1.18 used_rows=1.18
+    ratio_law_vs_strong=0.049x ratio_seed=0.048x hmax3x=-0.984
+  star               R=32 star     mean=1.9900 se=0.0050 law=1.9830 waste=30.01 bonus=0.990 corr=0.010 acc=0.990 rej=0.31 disc=29.70 draws=1.99 used_rows=1.99
+    ratio_law_vs_strong=0.080x ratio_seed=0.080x hmax3x=-0.973
+  bfs2               R=32 bfs2     mean=1.4525 se=0.0399 law=1.4730 waste=30.55 bonus=0.007 corr=0.993 acc=0.453 rej=1.98 disc=28.57 draws=1.45 used_rows=1.45
+    ratio_law_vs_strong=0.060x ratio_seed=0.058x hmax3x=-0.980
+  bfs3               R=32 bfs3     mean=1.7475 se=0.0474 law=1.7495 waste=30.25 bonus=0.107 corr=0.892 acc=0.748 rej=2.64 disc=27.61 draws=1.75 used_rows=1.75
+    ratio_law_vs_strong=0.071x ratio_seed=0.070x hmax3x=-0.976
+  best2              R=32 best2    mean=1.4525 se=0.0399 law=1.4730 waste=30.55 bonus=0.007 corr=0.993 acc=0.453 rej=1.98 disc=28.57 draws=1.45 used_rows=1.45
+    ratio_law_vs_strong=0.060x ratio_seed=0.058x hmax3x=-0.980
+
+CASE skew_flat8 mode=filtered n=1024 steps=1200 b(q)=0.2873 top2=0.9624 top4=0.9748 q_bytes~507904 tree_bytes/R~16
+ R=16 K=15 chain-onehot mean=1.3975 law=1.3854 waste=14.60 bonus=0.000 corr=1.000 draws=1.40 | exact-q mean=1.3850 law=1.4032 waste=14.62 bonus=0.000 corr=1.000 draws=2.38 | strong law=1.4032
+  chain              R=16 chain    mean=1.3975 se=0.0228 law=1.3854 waste=14.60 bonus=0.000 corr=1.000 acc=0.398 rej=1.00 disc=13.60 draws=1.40 used_rows=1.40
+    ratio_law_vs_strong=0.987x ratio_seed=1.000x hmax3x=-0.671
+  star               R=16 star     mean=1.9992 se=0.0008 law=1.9997 waste=14.00 bonus=0.999 corr=0.001 acc=0.999 rej=0.01 disc=13.99 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=1.425x ratio_seed=1.431x hmax3x=-0.525
+  bfs2               R=16 bfs2     mean=3.7367 se=0.0221 law=3.7858 waste=12.26 bonus=0.856 corr=0.144 acc=2.737 rej=0.27 disc=11.99 draws=3.74 used_rows=3.74
+    ratio_law_vs_strong=2.698x ratio_seed=2.674x hmax3x=-0.101
+  bfs3               R=16 bfs3     mean=2.9808 se=0.0144 law=2.9817 waste=13.02 bonus=0.932 corr=0.068 acc=1.981 rej=0.20 disc=12.82 draws=2.98 used_rows=2.98
+    ratio_law_vs_strong=2.125x ratio_seed=2.133x hmax3x=-0.292
+  best2              R=16 best2    mean=3.7575 se=0.0229 law=3.8161 waste=12.24 bonus=0.766 corr=0.234 acc=2.757 rej=0.36 disc=11.88 draws=3.76 used_rows=3.76
+    ratio_law_vs_strong=2.720x ratio_seed=2.689x hmax3x=-0.093
+ R=32 K=31 chain-onehot mean=1.3975 law=1.3854 waste=30.60 bonus=0.000 corr=1.000 draws=1.40 | exact-q mean=1.3850 law=1.4032 waste=30.61 bonus=0.000 corr=1.000 draws=2.38 | strong law=1.4032
+  chain              R=32 chain    mean=1.3975 se=0.0228 law=1.3854 waste=30.60 bonus=0.000 corr=1.000 acc=0.398 rej=1.00 disc=29.60 draws=1.40 used_rows=1.40
+    ratio_law_vs_strong=0.987x ratio_seed=1.000x hmax3x=-0.671
+  star               R=32 star     mean=1.9992 se=0.0008 law=1.9997 waste=30.00 bonus=0.999 corr=0.001 acc=0.999 rej=0.03 disc=29.98 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=1.425x ratio_seed=1.431x hmax3x=-0.525
+  bfs2               R=32 bfs2     mean=4.6175 se=0.0288 law=4.6393 waste=27.38 bonus=0.840 corr=0.160 acc=3.618 rej=0.32 disc=27.07 draws=4.62 used_rows=4.62
+    ratio_law_vs_strong=3.306x ratio_seed=3.304x hmax3x=+0.102
+  bfs3               R=32 bfs3     mean=3.7700 se=0.0205 law=3.8101 waste=28.23 bonus=0.889 corr=0.111 acc=2.770 rej=0.33 disc=27.90 draws=3.77 used_rows=3.77
+    ratio_law_vs_strong=2.715x ratio_seed=2.698x hmax3x=-0.095
+  best2              R=32 best2    mean=4.6258 se=0.0292 law=4.6477 waste=27.37 bonus=0.817 corr=0.183 acc=3.626 rej=0.34 disc=27.03 draws=4.63 used_rows=4.63
+    ratio_law_vs_strong=3.312x ratio_seed=3.310x hmax3x=+0.104
+ R=63 K=62 chain-onehot mean=1.3975 law=1.3854 waste=61.60 bonus=0.000 corr=1.000 draws=1.40 | exact-q mean=1.3850 law=1.4032 waste=61.62 bonus=0.000 corr=1.000 draws=2.38 | strong law=1.4032
+  chain              R=63 chain    mean=1.3975 se=0.0228 law=1.3854 waste=61.60 bonus=0.000 corr=1.000 acc=0.398 rej=1.00 disc=60.60 draws=1.40 used_rows=1.40
+    ratio_law_vs_strong=0.987x ratio_seed=1.000x hmax3x=-0.671
+  star               R=63 star     mean=1.9992 se=0.0008 law=1.9997 waste=61.00 bonus=0.999 corr=0.001 acc=0.999 rej=0.05 disc=60.95 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=1.425x ratio_seed=1.431x hmax3x=-0.525
+  bfs2               R=63 bfs2     mean=5.4292 se=0.0385 law=5.4632 waste=57.57 bonus=0.811 corr=0.189 acc=4.429 rej=0.38 disc=57.19 draws=5.43 used_rows=5.43
+    ratio_law_vs_strong=3.893x ratio_seed=3.885x hmax3x=+0.298
+  bfs3               R=63 bfs3     mean=4.0050 se=0.0254 law=4.0683 waste=58.99 bonus=0.873 corr=0.128 acc=3.005 rej=0.38 disc=58.61 draws=4.00 used_rows=4.00
+    ratio_law_vs_strong=2.899x ratio_seed=2.866x hmax3x=-0.034
+  best2              R=63 best2    mean=5.4292 se=0.0385 law=5.4632 waste=57.57 bonus=0.811 corr=0.189 acc=4.429 rej=0.38 disc=57.19 draws=5.43 used_rows=5.43
+    ratio_law_vs_strong=3.893x ratio_seed=3.885x hmax3x=+0.298
+
+CASE skew_flat8 mode=unfiltered n=1024 steps=350 b(q)=0.2873 top2=0.9624 top4=0.9748 q_bytes~11034624 tree_bytes/R~16
+ R=16 K=15 chain-onehot mean=1.3829 law=1.3854 waste=14.62 bonus=0.000 corr=1.000 draws=1.38 | exact-q mean=1.3629 law=1.4032 waste=14.64 bonus=0.000 corr=1.000 draws=2.36 | strong law=1.4032
+  chain              R=16 chain    mean=1.3829 se=0.0411 law=1.3854 waste=14.62 bonus=0.000 corr=1.000 acc=0.383 rej=1.00 disc=13.62 draws=1.38 used_rows=1.38
+    ratio_law_vs_strong=0.987x ratio_seed=1.000x hmax3x=-0.671
+  star               R=16 star     mean=2.0000 se=0.0000 law=1.9997 waste=14.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=14.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=1.425x ratio_seed=1.446x hmax3x=-0.525
+  bfs2               R=16 bfs2     mean=3.7771 se=0.0378 law=3.7858 waste=12.22 bonus=0.880 corr=0.120 acc=2.777 rej=0.23 disc=11.99 draws=3.78 used_rows=3.78
+    ratio_law_vs_strong=2.698x ratio_seed=2.731x hmax3x=-0.101
+  bfs3               R=16 bfs3     mean=3.0029 se=0.0260 law=2.9817 waste=13.00 bonus=0.940 corr=0.060 acc=2.003 rej=0.18 disc=12.82 draws=3.00 used_rows=3.00
+    ratio_law_vs_strong=2.125x ratio_seed=2.171x hmax3x=-0.292
+  best2              R=16 best2    mean=3.8000 se=0.0377 law=3.8161 waste=12.20 bonus=0.777 corr=0.223 acc=2.800 rej=0.33 disc=11.87 draws=3.80 used_rows=3.80
+    ratio_law_vs_strong=2.720x ratio_seed=2.748x hmax3x=-0.093
+ R=32 K=31 chain-onehot mean=1.3829 law=1.3854 waste=30.62 bonus=0.000 corr=1.000 draws=1.38 | exact-q mean=1.3629 law=1.4032 waste=30.64 bonus=0.000 corr=1.000 draws=2.36 | strong law=1.4032
+  chain              R=32 chain    mean=1.3829 se=0.0411 law=1.3854 waste=30.62 bonus=0.000 corr=1.000 acc=0.383 rej=1.00 disc=29.62 draws=1.38 used_rows=1.38
+    ratio_law_vs_strong=0.987x ratio_seed=1.000x hmax3x=-0.671
+  star               R=32 star     mean=2.0000 se=0.0000 law=1.9997 waste=30.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=30.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=1.425x ratio_seed=1.446x hmax3x=-0.525
+  bfs2               R=32 bfs2     mean=4.5943 se=0.0550 law=4.6393 waste=27.41 bonus=0.834 corr=0.166 acc=3.594 rej=0.33 disc=27.08 draws=4.59 used_rows=4.59
+    ratio_law_vs_strong=3.306x ratio_seed=3.322x hmax3x=+0.102
+  bfs3               R=32 bfs3     mean=3.8114 se=0.0335 law=3.8101 waste=28.19 bonus=0.906 corr=0.094 acc=2.811 rej=0.28 disc=27.91 draws=3.81 used_rows=3.81
+    ratio_law_vs_strong=2.715x ratio_seed=2.756x hmax3x=-0.095
+  best2              R=32 best2    mean=4.5943 se=0.0560 law=4.6477 waste=27.41 bonus=0.811 corr=0.189 acc=3.594 rej=0.35 disc=27.05 draws=4.59 used_rows=4.59
+    ratio_law_vs_strong=3.312x ratio_seed=3.322x hmax3x=+0.104
+ R=63 K=62 chain-onehot mean=1.3829 law=1.3854 waste=61.62 bonus=0.000 corr=1.000 draws=1.38 | exact-q mean=1.3629 law=1.4032 waste=61.64 bonus=0.000 corr=1.000 draws=2.36 | strong law=1.4032
+  chain              R=63 chain    mean=1.3829 se=0.0411 law=1.3854 waste=61.62 bonus=0.000 corr=1.000 acc=0.383 rej=1.00 disc=60.62 draws=1.38 used_rows=1.38
+    ratio_law_vs_strong=0.987x ratio_seed=1.000x hmax3x=-0.671
+  star               R=63 star     mean=2.0000 se=0.0000 law=1.9997 waste=61.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=61.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=1.425x ratio_seed=1.446x hmax3x=-0.525
+  bfs2               R=63 bfs2     mean=5.4314 se=0.0697 law=5.4632 waste=57.57 bonus=0.806 corr=0.194 acc=4.431 rej=0.39 disc=57.18 draws=5.43 used_rows=5.43
+    ratio_law_vs_strong=3.893x ratio_seed=3.928x hmax3x=+0.298
+  bfs3               R=63 bfs3     mean=4.0686 se=0.0448 law=4.0683 waste=58.93 bonus=0.889 corr=0.111 acc=3.069 rej=0.33 disc=58.60 draws=4.07 used_rows=4.07
+    ratio_law_vs_strong=2.899x ratio_seed=2.942x hmax3x=-0.034
+  best2              R=63 best2    mean=5.4314 se=0.0697 law=5.4632 waste=57.57 bonus=0.806 corr=0.194 acc=4.431 rej=0.39 disc=57.18 draws=5.43 used_rows=5.43
+    ratio_law_vs_strong=3.893x ratio_seed=3.928x hmax3x=+0.298
+
+CASE overconf_sharp mode=filtered n=1024 steps=1200 b(q)=0.6507 top2=0.8412 top4=0.9619 q_bytes~253952 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=2.5225 law=2.5442 waste=5.48 bonus=0.033 corr=0.967 draws=2.52 | exact-q mean=2.8017 law=2.7710 waste=5.20 bonus=0.058 corr=0.943 draws=3.74 | strong law=2.7710
+  chain              R= 8 chain    mean=2.5225 se=0.0521 law=2.5442 waste=5.48 bonus=0.033 corr=0.967 acc=1.522 rej=0.97 disc=4.51 draws=2.52 used_rows=2.52
+    ratio_law_vs_strong=0.918x ratio_seed=0.900x hmax3x=-0.694
+  star               R= 8 star     mean=1.9950 se=0.0020 law=1.9962 waste=6.00 bonus=0.995 corr=0.005 acc=0.995 rej=0.04 disc=5.97 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.720x ratio_seed=0.712x hmax3x=-0.760
+  bfs2               R= 8 bfs2     mean=2.8142 se=0.0278 law=2.7815 waste=5.19 bonus=0.573 corr=0.427 acc=1.814 rej=0.71 disc=4.48 draws=2.81 used_rows=2.81
+    ratio_law_vs_strong=1.004x ratio_seed=1.004x hmax3x=-0.665
+  bfs3               R= 8 bfs3     mean=2.6308 se=0.0179 law=2.6322 waste=5.37 bonus=0.781 corr=0.219 acc=1.631 rej=0.48 disc=4.89 draws=2.63 used_rows=2.63
+    ratio_law_vs_strong=0.950x ratio_seed=0.939x hmax3x=-0.683
+  best2              R= 8 best2    mean=2.8375 se=0.0373 law=2.8198 waste=5.16 bonus=0.600 corr=0.400 acc=1.837 rej=0.71 disc=4.46 draws=2.84 used_rows=2.84
+    ratio_law_vs_strong=1.018x ratio_seed=1.013x hmax3x=-0.661
+ R=32 K=31 chain-onehot mean=2.5883 law=2.5974 waste=29.41 bonus=0.000 corr=1.000 draws=2.59 | exact-q mean=2.8983 law=2.8631 waste=29.10 bonus=0.000 corr=1.000 draws=3.90 | strong law=2.8631
+  chain              R=32 chain    mean=2.5883 se=0.0582 law=2.5974 waste=29.41 bonus=0.000 corr=1.000 acc=1.588 rej=1.00 disc=28.41 draws=2.59 used_rows=2.59
+    ratio_law_vs_strong=0.907x ratio_seed=0.893x hmax3x=-0.698
+  star               R=32 star     mean=1.9950 se=0.0020 law=1.9962 waste=30.00 bonus=0.995 corr=0.005 acc=0.995 rej=0.15 disc=29.85 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.697x ratio_seed=0.688x hmax3x=-0.768
+  bfs2               R=32 bfs2     mean=3.7600 se=0.0472 law=3.7331 waste=28.24 bonus=0.443 corr=0.557 acc=2.760 rej=1.05 disc=27.19 draws=3.76 used_rows=3.76
+    ratio_law_vs_strong=1.304x ratio_seed=1.297x hmax3x=-0.565
+  bfs3               R=32 bfs3     mean=3.5208 se=0.0265 law=3.5296 waste=28.48 bonus=0.771 corr=0.229 acc=2.521 rej=0.65 disc=27.83 draws=3.52 used_rows=3.52
+    ratio_law_vs_strong=1.233x ratio_seed=1.215x hmax3x=-0.589
+  best2              R=32 best2    mean=3.2125 se=0.0601 law=3.1840 waste=28.79 bonus=0.590 corr=0.410 acc=2.212 rej=0.82 disc=27.97 draws=3.21 used_rows=3.21
+    ratio_law_vs_strong=1.112x ratio_seed=1.108x hmax3x=-0.629
+
+CASE overconf_sharp mode=unfiltered n=1024 steps=400 b(q)=0.6507 top2=0.8412 top4=0.9619 q_bytes~11034624 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=2.4600 law=2.5442 waste=5.54 bonus=0.022 corr=0.978 draws=2.46 | exact-q mean=2.6700 law=2.7710 waste=5.33 bonus=0.055 corr=0.945 draws=3.62 | strong law=2.7710
+  chain              R= 8 chain    mean=2.4600 se=0.0861 law=2.5442 waste=5.54 bonus=0.022 corr=0.978 acc=1.460 rej=0.98 disc=4.56 draws=2.46 used_rows=2.46
+    ratio_law_vs_strong=0.918x ratio_seed=0.921x hmax3x=-0.694
+  star               R= 8 star     mean=1.9975 se=0.0025 law=1.9962 waste=6.00 bonus=0.998 corr=0.003 acc=0.998 rej=0.02 disc=5.99 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.720x ratio_seed=0.748x hmax3x=-0.760
+  bfs2               R= 8 bfs2     mean=2.7550 se=0.0473 law=2.7815 waste=5.25 bonus=0.555 corr=0.445 acc=1.755 rej=0.73 disc=4.51 draws=2.75 used_rows=2.75
+    ratio_law_vs_strong=1.004x ratio_seed=1.032x hmax3x=-0.665
+  bfs3               R= 8 bfs3     mean=2.6075 se=0.0321 law=2.6322 waste=5.39 bonus=0.780 corr=0.220 acc=1.607 rej=0.47 disc=4.92 draws=2.61 used_rows=2.61
+    ratio_law_vs_strong=0.950x ratio_seed=0.977x hmax3x=-0.683
+  best2              R= 8 best2    mean=2.7325 se=0.0621 law=2.8198 waste=5.27 bonus=0.583 corr=0.417 acc=1.732 rej=0.75 disc=4.52 draws=2.73 used_rows=2.73
+    ratio_law_vs_strong=1.018x ratio_seed=1.023x hmax3x=-0.661
+ R=32 K=31 chain-onehot mean=2.4725 law=2.5974 waste=29.53 bonus=0.000 corr=1.000 draws=2.47 | exact-q mean=2.7775 law=2.8631 waste=29.22 bonus=0.000 corr=1.000 draws=3.78 | strong law=2.8631
+  chain              R=32 chain    mean=2.4725 se=0.0917 law=2.5974 waste=29.53 bonus=0.000 corr=1.000 acc=1.472 rej=1.00 disc=28.53 draws=2.47 used_rows=2.47
+    ratio_law_vs_strong=0.907x ratio_seed=0.890x hmax3x=-0.698
+  star               R=32 star     mean=1.9975 se=0.0025 law=1.9962 waste=30.00 bonus=0.998 corr=0.003 acc=0.998 rej=0.08 disc=29.93 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=0.697x ratio_seed=0.719x hmax3x=-0.768
+  bfs2               R=32 bfs2     mean=3.6400 se=0.0837 law=3.7331 waste=28.36 bonus=0.412 corr=0.588 acc=2.640 rej=1.13 disc=27.23 draws=3.64 used_rows=3.64
+    ratio_law_vs_strong=1.304x ratio_seed=1.311x hmax3x=-0.565
+  bfs3               R=32 bfs3     mean=3.5225 se=0.0443 law=3.5296 waste=28.48 bonus=0.770 corr=0.230 acc=2.522 rej=0.64 disc=27.84 draws=3.52 used_rows=3.52
+    ratio_law_vs_strong=1.233x ratio_seed=1.268x hmax3x=-0.589
+  best2              R=32 best2    mean=2.9975 se=0.0963 law=3.1840 waste=29.00 bonus=0.570 corr=0.430 acc=1.998 rej=0.86 disc=28.14 draws=3.00 used_rows=3.00
+    ratio_law_vs_strong=1.112x ratio_seed=1.079x hmax3x=-0.629
+
+CASE unfamiliar_disjoint mode=filtered n=1024 steps=1000 b(q)=0.0000 top2=0.0000 top4=0.0000 q_bytes~57344 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=1.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 draws=2.00 | strong law=1.0000
+  chain              R= 8 chain    mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  star               R= 8 star     mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=7.00 disc=0.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  bfs2               R= 8 bfs2     mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  bfs3               R= 8 bfs3     mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=3.00 disc=4.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  best2              R= 8 best2    mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+
+CASE unfamiliar_disjoint mode=unfiltered n=1024 steps=300 b(q)=0.0000 top2=0.0000 top4=0.0000 q_bytes~11034624 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-q mean=1.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 draws=2.00 | strong law=1.0000
+  chain              R= 8 chain    mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  star               R= 8 star     mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=7.00 disc=0.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  bfs2               R= 8 bfs2     mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  bfs3               R= 8 bfs3     mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=3.00 disc=4.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  best2              R= 8 best2    mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=2.00 disc=5.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+
+CASE greedy_spread mode=greedy n=1024 steps=800 b(q)=0.0000 top2=1.0000 top4=1.0000 q_bytes~11034624 tree_bytes/R~16
+ R= 8 K= 7 chain-onehot mean=1.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 draws=1.00 | exact-greedy mean=1.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 draws=0.00 | strong law=1.0000
+  chain              R= 8 chain    mean=1.0000 se=0.0000 law=1.0000 waste=7.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=6.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  star               R= 8 star     mean=2.0000 se=0.0000 law=2.0000 waste=6.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=6.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=2.000x ratio_seed=2.000x hmax3x=-0.333
+  bfs2               R= 8 bfs2     mean=3.0000 se=0.0000 law=3.0000 waste=5.00 bonus=1.000 corr=0.000 acc=2.000 rej=0.00 disc=5.00 draws=3.00 used_rows=3.00
+    ratio_law_vs_strong=3.000x ratio_seed=3.000x hmax3x=+0.000
+  bfs3               R= 8 bfs3     mean=2.0000 se=0.0000 law=2.0000 waste=6.00 bonus=0.000 corr=1.000 acc=1.000 rej=1.00 disc=5.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=2.000x ratio_seed=2.000x hmax3x=-0.333
+  best2              R= 8 best2    mean=2.0000 se=0.0000 law=2.0000 waste=6.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=6.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=2.000x ratio_seed=2.000x hmax3x=-0.333
+ R=32 K=31 chain-onehot mean=1.0000 law=1.0000 waste=31.00 bonus=0.000 corr=1.000 draws=1.00 | exact-greedy mean=1.0000 law=1.0000 waste=31.00 bonus=0.000 corr=1.000 draws=0.00 | strong law=1.0000
+  chain              R=32 chain    mean=1.0000 se=0.0000 law=1.0000 waste=31.00 bonus=0.000 corr=1.000 acc=0.000 rej=1.00 disc=30.00 draws=1.00 used_rows=1.00
+    ratio_law_vs_strong=1.000x ratio_seed=1.000x hmax3x=-0.667
+  star               R=32 star     mean=2.0000 se=0.0000 law=2.0000 waste=30.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=30.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=2.000x ratio_seed=2.000x hmax3x=-0.333
+  bfs2               R=32 bfs2     mean=5.0000 se=0.0000 law=5.0000 waste=27.00 bonus=1.000 corr=0.000 acc=4.000 rej=0.00 disc=27.00 draws=5.00 used_rows=5.00
+    ratio_law_vs_strong=5.000x ratio_seed=5.000x hmax3x=+0.667
+  bfs3               R=32 bfs3     mean=4.0000 se=0.0000 law=4.0000 waste=28.00 bonus=1.000 corr=0.000 acc=3.000 rej=0.00 disc=28.00 draws=4.00 used_rows=4.00
+    ratio_law_vs_strong=4.000x ratio_seed=4.000x hmax3x=+0.333
+  best2              R=32 best2    mean=2.0000 se=0.0000 law=2.0000 waste=30.00 bonus=1.000 corr=0.000 acc=1.000 rej=0.00 disc=30.00 draws=2.00 used_rows=2.00
+    ratio_law_vs_strong=2.000x ratio_seed=2.000x hmax3x=-0.333
+
+CHECKS failures=0

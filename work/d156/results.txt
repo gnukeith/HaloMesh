@@ -1,0 +1,22 @@
+zip3: decoded_mismatch=0 escaped_bytes=4986 packed_dot_mismatch=0
+traversal: K=5120 period=80 local_last_shift=504 K=256_shift=0 groups=32
+fuzz: pairs=48 rotations=80 bitwise_eq=3840/3840 enclosures=3840/3840 min_normalized_slack=0x1.f5a8c99bd3876p-2
+tail_rounding: meta_tail=0x1p+32 exact_tail=4296277504 actual_max=0x1.0014p+64 bound=[-0x1.004p+64,0x1.004p+64] no_d_hi=0x1p+64
+pivot_limits: min=0x1p-64 max=0x1p+64 signed_zero(bound=-0x0p+0 actual=0x0p+0 sign=0)
+ties_zero_nonfinite: key(+0)=000080000000fff8 key(-0)=000080000000fff8 zero_val_sign=0 inf_dot_finite=0
+world_shapes: M=1,4,6,7,8,9,16 worlds=28 all_equal=1
+zero_world: visited=82/82/82 empty=10755/10755/10747 equal=1
+invalid_worlds: err_visited=1/1/2 out_visited=43104/43104/43072 xnan_visited=43104/43104/43072
+partial_validation: prefix_skip=1 fresh_no_skip=1 actual=0x1p+32 fresh_bounds=[-0x1.004p+32,0x1.004p+32] row_payload_bytes=7680 first_elem_min_bytes=17_or_18_plus_40B_header
+stale_meta: finite_wrong_pick=1 nonfinite_masked=1 fresh_rejects_skip=1
+addmain(K=256): base_pick=1 dot_only_pick=0 bias_aware_pick=1 dot=0x0p+0
+sampled: greedy=0/0 skip_a=1 skip_b=1 p1_a=4.53958078295e-05 p1_b=0.268932495498 delta=0.268887
+block_protocol: done_correct=3 done_early_return=1 proper_wave_pick=0 stale_wave_pick=1
+exact_padding: M=1..9 exact R=M; M=10..15 skip padded row15; M=16 evaluates row15
+rounding_bound: gamma_tail=0.0003052093009 gamma_dot=2.86103113469e-06 endpoint=2.38419e-07 required=0.000308308750614 d=0.0009765625 margin=3.167482x
+cost: raw_row=10240 zip3_base_row=7680 meta_row=8 header=41
+cost: rank0 raw=441384960 zip3_base=331038720 meta=344832 all_vocab raw=1323827200 zip3_base=992870400 meta=1034240
+cost: break_even_skip_fraction raw=0.000781250 (0.078125%) zip3_base=0.001041667 (0.104167%)
+cost: per_decode_formula raw=1+8/10240-p, zip3=1+8/7680-p; per_step_full_validate=1+8/W (>1 always)
+cost: x_summary_read_and_meta M=1 10240+8 M=4 40960+32 M=16 163840+128 bytes (fusable with norm output read)
+RESULT PASS mutant=

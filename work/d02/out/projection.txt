@@ -1,0 +1,136 @@
+## BX16 projection, per role and shape
+|scope|role|N x K|count|raw B|HMZ3 bpw|BF12 bpw|DF11 bpw|BX bpw|BX bytes|BX bits|b3 B|b4 B|representative|
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+|main|attention.w_beta.weight|120x5632|40|54067200|12.2069|12.0152|10.7603|11.2742|38097920|3|38097920|0|layers.0.attention.w_beta.weight|
+|main|attention.w_decay.weight|40x5632|40|18022400|16.0000|12.0273|10.8849|11.3795|12817920|3|12817920|0|layers.0.attention.w_decay.weight|
+|main|attention.wk.weight|15360x5632|40|6920601600|12.1844|12.0098|10.7074|11.2469|4864701440|3|4864701440|0|layers.0.attention.wk.weight|
+|main|attention.wo.weight|5632x2560|40|1153433600|12.1774|12.0183|10.8183|11.2401|810296320|3|810296320|0|layers.0.attention.wo.weight|
+|main|attention.wo_gate.weight|2560x5632|40|1153433600|12.2437|12.0108|10.6859|11.3064|815073280|3|815073280|0|layers.0.attention.wo_gate.weight|
+|main|attention.wq.weight|5120x5632|40|2306867200|12.2053|12.0159|10.7199|11.2679|1624591360|3|1624591360|0|layers.0.attention.wq.weight|
+|main|attention.wv.weight|7680x5632|40|3460300800|12.2078|12.0104|10.7119|11.2704|2437437440|3|2437437440|0|layers.0.attention.wv.weight|
+|main|ffn.ffn.w1.weight|22528x5632|4|1015021568|12.9938|13.2163|11.3016|11.9836|760226176|3|556477952|203748224|layers.1.ffn.ffn.w1.weight|
+|main|ffn.ffn.w2.weight|5632x22528|4|1015021568|12.9977|14.2564|16.0000|12.0432|764006912|3|764006912|0|layers.1.ffn.ffn.w2.weight|
+|main|attention.indexer.weights_proj.weight|8x5632|12|1081344|16.0000|12.0455|10.9474|11.3636|768000|3|768000|0|layers.12.attention.indexer.weights_proj.weight|
+|main|attention.indexer.wk.weight|128x5632|12|17301504|12.1871|12.0128|10.7234|11.2536|12168960|3|12168960|0|layers.12.attention.indexer.wk.weight|
+|main|attention.indexer.wq_b.weight|1024x5632|12|138412032|12.2041|12.0126|10.7074|11.2670|97468416|3|97468416|0|layers.12.attention.indexer.wq_b.weight|
+|main|attention.wk.weight|256x5632|12|34603008|12.2796|12.0163|10.7894|11.3441|24533760|3|24533760|0|layers.12.attention.wk.weight|
+|main|attention.wo.weight|5632x8192|12|1107296256|12.1763|12.0094|10.6686|11.2389|777799680|3|777799680|0|layers.12.attention.wo.weight|
+|main|attention.wq.weight|8192x5632|12|1107296256|12.1852|12.0100|10.7100|11.2478|778414080|3|778414080|0|layers.12.attention.wq.weight|
+|main|attention.wv.weight|256x5632|12|34603008|12.2313|12.0121|10.7419|11.2958|24429312|3|24429312|0|layers.12.attention.wv.weight|
+|main|gate.weight|512x5632|36|207618048|12.1917|12.0117|10.7123|11.2553|146050560|3|146050560|0|layers.12.gate.weight|
+|main|routed_expert_down_proj.weight|1536x5632|36|622854144|12.1967|12.0114|10.7291|11.2595|438315264|3|438315264|0|layers.12.routed_expert_down_proj.weight|
+|main|routed_expert_up_proj.weight|5632x1536|36|622854144|12.1761|12.0263|10.9633|11.2390|437515776|3|437515776|0|layers.12.routed_expert_up_proj.weight|
+|main|shared_experts.w1.weight|7168x5632|36|2906652672|12.6416|12.8317|11.0044|11.6661|2119322304|3|1726266304|393056000|layers.12.shared_experts.w1.weight|
+|main|shared_experts.w2.weight|5632x7168|36|2906652672|12.6210|13.4777|11.0924|11.6836|2122512192|3|2122512192|0|layers.12.shared_experts.w2.weight|
+|mtp|attention.indexer.weights_proj.weight|8x5632|1|90112|16.0000|12.0455|10.8963|11.3864|64128|3|64128|0|mtp_layers.0.attention.indexer.weights_proj.weight|
+|mtp|attention.indexer.wk.weight|128x5632|1|1441792|12.2159|12.0156|10.7568|11.2827|1016704|3|1016704|0|mtp_layers.0.attention.indexer.wk.weight|
+|mtp|attention.indexer.wq_b.weight|1024x5632|1|11534336|12.1963|12.0123|10.6959|11.2593|8116800|3|8116800|0|mtp_layers.0.attention.indexer.wq_b.weight|
+|mtp|attention.wk.weight|256x5632|1|2883584|12.2538|12.0185|10.7662|11.3185|2039872|3|2039872|0|mtp_layers.0.attention.wk.weight|
+|mtp|attention.wo.weight|5632x8192|1|92274688|12.2367|12.0093|10.7238|11.2993|65164736|3|65164736|0|mtp_layers.0.attention.wo.weight|
+|mtp|attention.wq.weight|8192x5632|1|92274688|12.2141|12.0126|10.7319|11.2766|65034112|3|65034112|0|mtp_layers.0.attention.wq.weight|
+|mtp|attention.wv.weight|256x5632|1|2883584|12.1894|12.0114|10.7077|11.2539|2028224|3|2028224|0|mtp_layers.0.attention.wv.weight|
+|mtp|gate.weight|512x5632|1|5767168|12.2803|12.0142|10.7736|11.3438|4088832|3|4088832|0|mtp_layers.0.gate.weight|
+|mtp|routed_expert_down_proj.weight|1536x5632|1|17301504|12.2053|12.0109|10.6796|11.2681|12184704|3|12184704|0|mtp_layers.0.routed_expert_down_proj.weight|
+|mtp|routed_expert_up_proj.weight|5632x1536|1|17301504|12.2002|12.0285|10.9921|11.2631|12179264|3|12179264|0|mtp_layers.0.routed_expert_up_proj.weight|
+|mtp|shared_experts.w1.weight|7168x5632|1|80740352|12.2176|12.0123|10.7404|11.2802|56922752|3|56922752|0|mtp_layers.0.shared_experts.w1.weight|
+|mtp|shared_experts.w2.weight|5632x7168|1|80740352|12.2508|12.0177|10.7526|11.3134|57090560|3|57090560|0|mtp_layers.0.shared_experts.w2.weight|
+|main|mtp_linear.weight|5632x11264|1|126877696|12.1998|12.0116|16.0000|11.2624|89309120|3|89309120|0|mtp_linear.weight|
+|main|output.weight|262144x5632|1|2952790016|12.2490|12.0186|10.7730|11.3115|2087526784|3|2087526784|0|output.weight|
+
+## Totals
+|scope|policy|bytes|bpw|
+|---|---|---:|---:|
+|main|raw BF16|29894834262|16.0000|
+|main|HMZ3|23062381226|12.3432|
+|main|BF12+CSR|23081414102|12.3534|
+|main|DF11|20579376358|11.0143|
+|main|cycle best-of|20349277536|10.8911|
+|main|BX16 everywhere, upper bound|21294554902|11.3970|
+|main|DF11 where eligible, BX16 on wide rows|20290793126|10.8598|
+|main|min(DF11, BX16) per tensor|20290793126|10.8598|
+|mtp|raw BF16|405284352|16.0000|
+|mtp|HMZ3|309742241|12.2281|
+|mtp|BF12+CSR|304317056|12.0140|
+|mtp|DF11|272177884|10.7452|
+|mtp|cycle best-of|272177884|10.7452|
+|mtp|BX16 everywhere, upper bound|285981376|11.2901|
+|mtp|DF11 where eligible, BX16 on wide rows|272177884|10.7452|
+|mtp|min(DF11, BX16) per tensor|272177884|10.7452|
+
+## Escape clustering from the ledger
+|scope|role|N x K|e7 = hm/W|dirty 8-groups|observed/iid|peak 256-tile|
+|---|---|---|---:|---:|---:|---:|
+|main|attention.w_beta.weight|120x5632|0.02580|0.18769|0.9947|3|
+|main|attention.w_decay.weight|40x5632|0.03753|0.24553|0.9313|7|
+|main|attention.wk.weight|15360x5632|0.02304|0.17054|1.0023|1|
+|main|attention.wo.weight|5632x2560|0.02217|0.16455|1.0020|1|
+|main|attention.wo_gate.weight|2560x5632|0.03046|0.21524|0.9819|1|
+|main|attention.wq.weight|5120x5632|0.02566|0.17789|0.9475|2|
+|main|attention.wv.weight|7680x5632|0.02598|0.18668|0.9831|1|
+|main|ffn.ffn.w1.weight|22528x5632|0.25941|0.43295|0.4760|256|
+|main|ffn.ffn.w2.weight|5632x22528|0.20371|0.84440|1.0072|43|
+|main|attention.indexer.weights_proj.weight|8x5632|0.02785|0.20188|0.9980|2|
+|main|attention.indexer.wk.weight|128x5632|0.02333|0.17173|0.9978|1|
+|main|attention.indexer.wq_b.weight|1024x5632|0.02550|0.18637|0.9982|1|
+|main|attention.wk.weight|256x5632|0.03492|0.24674|0.9968|2|
+|main|attention.wo.weight|5632x8192|0.02204|0.16331|1.0000|2|
+|main|attention.wq.weight|8192x5632|0.02315|0.17059|0.9983|2|
+|main|attention.wv.weight|256x5632|0.02889|0.21078|1.0083|2|
+|main|gate.weight|512x5632|0.02395|0.17623|0.9997|2|
+|main|routed_expert_down_proj.weight|1536x5632|0.02458|0.18053|0.9999|2|
+|main|routed_expert_up_proj.weight|5632x1536|0.02201|0.16314|1.0001|3|
+|main|shared_experts.w1.weight|7168x5632|0.21838|0.34355|0.3992|256|
+|main|shared_experts.w2.weight|5632x7168|0.21894|0.86174|1.0003|78|
+|mtp|attention.indexer.weights_proj.weight|8x5632|0.03054|0.22017|1.0020|3|
+|mtp|attention.indexer.wk.weight|128x5632|0.02693|0.19639|1.0010|2|
+|mtp|attention.indexer.wq_b.weight|1024x5632|0.02453|0.17975|0.9974|2|
+|mtp|attention.wk.weight|256x5632|0.03170|0.22747|1.0013|2|
+|mtp|attention.wo.weight|5632x8192|0.02959|0.21097|0.9878|2|
+|mtp|attention.wq.weight|8192x5632|0.02676|0.19476|0.9986|2|
+|mtp|attention.wv.weight|256x5632|0.02364|0.17341|0.9954|2|
+|mtp|gate.weight|512x5632|0.03502|0.24494|0.9872|2|
+|mtp|routed_expert_down_proj.weight|1536x5632|0.02566|0.18914|1.0075|2|
+|mtp|routed_expert_up_proj.weight|5632x1536|0.02502|0.18302|0.9973|1|
+|mtp|shared_experts.w1.weight|7168x5632|0.02720|0.19536|0.9869|2|
+|mtp|shared_experts.w2.weight|5632x7168|0.03135|0.22297|0.9911|4|
+|main|mtp_linear.weight|5632x11264|0.02498|0.18253|0.9963|2|
+|main|output.weight|262144x5632|0.03112|0.22121|0.9898|3|
+
+## DF11 exponent cost as an entropy proxy
+|scope|role|N x K|DF11 bpw|implied exponent bits|
+|---|---|---|---:|---:|
+|main|attention.w_beta.weight|120x5632|10.7603|2.7603|
+|main|attention.w_decay.weight|40x5632|10.8849|2.8849|
+|main|attention.wk.weight|15360x5632|10.7074|2.7074|
+|main|attention.wo.weight|5632x2560|10.8183|2.8183|
+|main|attention.wo_gate.weight|2560x5632|10.6859|2.6859|
+|main|attention.wq.weight|5120x5632|10.7199|2.7199|
+|main|attention.wv.weight|7680x5632|10.7119|2.7119|
+|main|ffn.ffn.w1.weight|22528x5632|11.3016|3.3016|
+|main|attention.indexer.weights_proj.weight|8x5632|10.9474|2.9474|
+|main|attention.indexer.wk.weight|128x5632|10.7234|2.7234|
+|main|attention.indexer.wq_b.weight|1024x5632|10.7074|2.7074|
+|main|attention.wk.weight|256x5632|10.7894|2.7894|
+|main|attention.wo.weight|5632x8192|10.6686|2.6686|
+|main|attention.wq.weight|8192x5632|10.7100|2.7100|
+|main|attention.wv.weight|256x5632|10.7419|2.7419|
+|main|gate.weight|512x5632|10.7123|2.7123|
+|main|routed_expert_down_proj.weight|1536x5632|10.7291|2.7291|
+|main|routed_expert_up_proj.weight|5632x1536|10.9633|2.9633|
+|main|shared_experts.w1.weight|7168x5632|11.0044|3.0044|
+|main|shared_experts.w2.weight|5632x7168|11.0924|3.0924|
+|mtp|attention.indexer.weights_proj.weight|8x5632|10.8963|2.8963|
+|mtp|attention.indexer.wk.weight|128x5632|10.7568|2.7568|
+|mtp|attention.indexer.wq_b.weight|1024x5632|10.6959|2.6959|
+|mtp|attention.wk.weight|256x5632|10.7662|2.7662|
+|mtp|attention.wo.weight|5632x8192|10.7238|2.7238|
+|mtp|attention.wq.weight|8192x5632|10.7319|2.7319|
+|mtp|attention.wv.weight|256x5632|10.7077|2.7077|
+|mtp|gate.weight|512x5632|10.7736|2.7736|
+|mtp|routed_expert_down_proj.weight|1536x5632|10.6796|2.6796|
+|mtp|routed_expert_up_proj.weight|5632x1536|10.9921|2.9921|
+|mtp|shared_experts.w1.weight|7168x5632|10.7404|2.7404|
+|mtp|shared_experts.w2.weight|5632x7168|10.7526|2.7526|
+|main|output.weight|262144x5632|10.7730|2.7730|
+
+json {"main": {"best": 20349277536, "bf": 23081414102, "bits3": 20686578752, "bits4": 596804224, "bx": 21294554902, "bx_df11": 20290793126, "bx_min": 20290793126, "bx_wide": 864487958, "csr": 161579268, "df": 20579376358, "df_ineligible": 1141899264, "hm": 23062381226, "hm_hits": 633666030, "raw": 29894834262, "unpacked": 11171926}, "mtp": {"best": 272177884, "bf": 304317056, "bits3": 285930688, "bits4": 0, "bx": 285981376, "bx_df11": 272177884, "bx_min": 272177884, "bx_wide": 50688, "csr": 48617, "df": 272177884, "df_ineligible": 0, "hm": 309742241, "hm_hits": 5743326, "raw": 405284352, "unpacked": 50688}}

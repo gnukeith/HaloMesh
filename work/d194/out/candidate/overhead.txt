@@ -1,0 +1,8 @@
+mode      frames    bytes   base ms     v4 ms  delta ms  ratio
+normal         2     6493     21.20     24.74      3.53  1.167
+split         52    42324     21.42     25.87      4.45  1.208
+reuse          3     8652     20.21     24.07      3.86  1.191
+throw          2     7725     20.38     23.71      3.33  1.163
+prefill        1     3514     20.28     23.10      2.81  1.139
+median of 7 process runs per reader per mode; worst v4/base ratio 1.208
+validation cost only: not an inference-speed, TTFT or decode claim

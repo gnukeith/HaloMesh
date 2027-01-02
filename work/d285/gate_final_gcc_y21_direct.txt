@@ -1,0 +1,53 @@
+file=bench_gcc.csv metric=direct_us comparison=y21->cand
+PASS bs=1 pat=0 0.9777->0.5518 ratio=0.5643
+PASS bs=1 pat=1 0.9191->0.5158 ratio=0.5612
+GATE rc=1 bs=1 pat=2 0.7956->0.8096 ratio=1.0175
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 0.7956 -> 0.8096  change -1.75% (95% CI -2.49% .. -1.07%, positive = better)
+      baseline noise (CV) 8.95%  min 0.7767 max 1.128  |  candidate min 0.7891 max 0.9457
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=1 pat=3 0.9727->0.9577 ratio=0.9845
+PASS bs=1 pat=4 0.9365->0.5462 ratio=0.5833
+PASS bs=2 pat=0 1.9389->1.1074 ratio=0.5711
+PASS bs=2 pat=1 1.9153->1.0893 ratio=0.5687
+PASS bs=2 pat=2 1.6762->1.6742 ratio=0.9988
+PASS bs=2 pat=3 1.8656->1.8092 ratio=0.9698
+PASS bs=2 pat=4 1.8726->1.4875 ratio=0.7943
+PASS bs=3 pat=0 2.8334->1.5698 ratio=0.5540
+PASS bs=3 pat=1 2.7928->1.6164 ratio=0.5788
+PASS bs=3 pat=2 2.5620->2.5157 ratio=0.9819
+PASS bs=3 pat=3 2.8055->2.7876 ratio=0.9936
+PASS bs=3 pat=4 3.0040->2.5386 ratio=0.8451
+PASS bs=4 pat=0 3.7635->2.0867 ratio=0.5545
+PASS bs=4 pat=1 3.6932->2.1601 ratio=0.5849
+PASS bs=4 pat=2 3.4845->3.4540 ratio=0.9913
+PASS bs=4 pat=3 3.8786->3.8039 ratio=0.9807
+PASS bs=4 pat=4 3.7285->3.2814 ratio=0.8801
+PASS bs=5 pat=0 4.7563->2.7599 ratio=0.5803
+PASS bs=5 pat=1 4.6670->2.7295 ratio=0.5848
+PASS bs=5 pat=2 4.2058->4.0616 ratio=0.9657
+PASS bs=5 pat=3 4.7166->4.5994 ratio=0.9752
+PASS bs=5 pat=4 4.6961->4.2468 ratio=0.9043
+PASS bs=6 pat=0 5.8292->3.3604 ratio=0.5765
+PASS bs=6 pat=1 5.7428->3.3595 ratio=0.5850
+PASS bs=6 pat=2 5.1274->5.0055 ratio=0.9762
+PASS bs=6 pat=3 5.7118->5.6355 ratio=0.9866
+PASS bs=6 pat=4 5.7395->5.2492 ratio=0.9146
+PASS bs=7 pat=0 6.8359->4.0076 ratio=0.5863
+PASS bs=7 pat=1 6.7231->3.9025 ratio=0.5805
+PASS bs=7 pat=2 5.9246->5.7137 ratio=0.9644
+PASS bs=7 pat=3 6.7282->6.6066 ratio=0.9819
+PASS bs=7 pat=4 6.7179->6.1898 ratio=0.9214
+PASS bs=8 pat=0 7.8527->4.6604 ratio=0.5935
+PASS bs=8 pat=1 7.6849->4.4973 ratio=0.5852
+PASS bs=8 pat=2 6.7905->6.7827 ratio=0.9989
+PASS bs=8 pat=3 7.6708->7.4976 ratio=0.9774
+PASS bs=8 pat=4 7.6818->7.2412 ratio=0.9426
+worst median ratio (1.0175250927068993, 1, 2)

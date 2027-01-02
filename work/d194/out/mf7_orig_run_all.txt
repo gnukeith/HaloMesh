@@ -1,0 +1,110 @@
+== 1/9 build the patched producer host
+built /workspace/HaloMesh/work/d194/mf7_orig/out/build/host
+== 2/9 paired repro (d140 modes + 65 controls, base vs repaired reader)
+first_discrepancy_overall: {'mode': 'throw', 'class': 'interrupted', 'field': 'history_len', 'host': 6, 'observed': 4, 'status': 'missing_unknown', 'source': 'frames.steps.committed', 'note': 'failed record committed=null; totals sum completed records only; host history per stream [[4, 2]]; consumer unattributed_commits_unknown=0'}
+client_evidence_rival_disproved: True
+rerun_count_stability: True
+mutations: 65/65 matched expectation; accepted_clean_gaps=36; d90_accepted=65/65, d90_missed_checked=29/29
+failures: 0
+
+== paired repro: base (mf3 v2) vs repaired (mf7 v3) on d140's own inputs ==
+mode        base    v3       valid    elig   base_unattrib  v3_unattrib  v3_run_total  v3_cb_ms   src
+normal      clean   clean    valid    True   0              0            4             0.00011    terminal_frame
+split       clean   clean    valid    True   0              0            96            0.001745   terminal_frame
+reuse       clean   clean    valid    True   0              0            8             0.00017    terminal_frame
+refuse      clean   clean    valid    False  0              0            4             8e-05      terminal_frame
+throw       clean   unknown  valid    False  0              None         None          0.00016    terminal_frame
+absent      clean   clean    valid    False  0              0            4             0.0        terminal_frame
+incomplete  errors  errors   invalid  False  0              0            4             0.00011    step_fold
+prefill     clean   unknown  valid    False  0              0            None          4e-05      terminal_frame
+
+mutations: 65 cases; previously-rejected still rejected: 29; previously-accepted now refused/unknown: 34; still clean: 2
+   still clean: normal_rebuild_control clean
+   still clean: split_rebuild_control clean
+d90 accepted 65/65 mutations
+failures: 0
+== 3/9 mf3 suite against the unpatched pinned producer
+dropped_records_mismatch         negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=0  ok
+ledger_regression                negative  verdict=errors  exit=1  err=2 loss=2 gap=2  d90_exit=0  ok
+unknown_as_zero                  negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+delivery_ok_lie                  negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+cases=37 d90_missed_discriminating=24
+FAILURES:
+  cancelled_failed: verdict unknown (want clean), missing codes []
+  combined: verdict unknown (want clean), missing codes []
+== 4/9 mf3 suite against the MF2-patched producer (current schema)
+dropped_records_mismatch         negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=0  ok
+ledger_regression                negative  verdict=errors  exit=1  err=2 loss=2 gap=2  d90_exit=0  ok
+unknown_as_zero                  negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+delivery_ok_lie                  negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+cases=37 d90_missed_discriminating=24
+FAILURES:
+  cancelled_failed: verdict unknown (want clean), missing codes []
+  combined: verdict unknown (want clean), missing codes []
+== 5/9 compact split-summary delivery control
+  (base reader accepts the inconsistent compact summary: it skips every delivery cross-check)
+compact_unchanged        base=clean   v3=clean   v3_codes= cb=0.001884 (terminal_frame) eligible=True
+compact_accepted_p1      base=clean   v3=errors  v3_codes=run_delivery,snapshot_delivery,total_regression cb=0.001884 (terminal_frame) eligible=False
+failures: 0
+== 6/9 no invented producer fields (inventory, then per-site injection)
+  steps_without_telemetry_record reader_internal=True  producer_sourced=False
+  terminal                     reader_internal=True  producer_sourced=False
+  totals                       reader_internal=True  producer_sourced=False
+  unknown_records              reader_internal=True  producer_sourced=False
+  unverified_partial           reader_internal=True  producer_sourced=False
+failures: 0
+   (site, value type) pairs that refuse an unknown key generically: 1
+     snap () str: count_type :: snapshot zzz_probe_field_absent_from_reader is not a uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.performance_eligible']
+   residue trials in normal: 777
+-- throw: 23 frame sites, 1 snapshot sites, baseline verdict=unknown exit=1
+   (site, value type) pairs that refuse an unknown key generically: 3
+     frame (0, 'unverified') str: census_value :: line 1: unverified.zzz_probe_field_absent_from_reader not uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+     frame (1, 'unverified') str: census_value :: line 2: unverified.zzz_probe_field_absent_from_reader not uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+     snap () str: unknown_record_counts :: 000000000000002a: 1 record(s) (1 failed, 0 cancelled) keep reached/accepted/committed/verified_rows and delivery null; the tokens they 
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+   residue trials in throw: 945
+failures: 0
+== 7/9 validation cost of the repaired reader (not an inference-speed claim)
+mode      frames    bytes   base ms     v3 ms  delta ms  ratio
+normal         2     6493     21.46     24.28      2.82  1.131
+split         52    42324     20.98     24.72      3.75  1.179
+reuse          3     8652     21.10     24.81      3.70  1.175
+throw          2     7725     21.19     23.74      2.55  1.120
+prefill        1     3514     20.84     24.04      3.19  1.153
+median of 7 process runs per reader per mode; worst v3/base ratio 1.179
+validation cost only: not an inference-speed, TTFT or decode claim
+== 8/9 is refusing an unknown key new or inherited?
+mode    site      value    base       v3         origin     what
+normal  snapshot  'ZZZ'    unchanged  changed    new in v3  unknown snapshot key, string
+        base codes=[]
+        v3   codes=['count_type']
+throw   census    'ZZZ'    changed    changed    inherited  unknown unverified-census key, string
+        base codes=['census_value']
+        v3   codes=['census_value', 'unknown_record_counts']
+throw   snapshot  'ZZZ'    unchanged  changed    new in v3  unknown snapshot key, string
+        base codes=[]
+        v3   codes=['count_type', 'unknown_record_counts']
+normal  snapshot  987654   unchanged  unchanged  neither    unknown snapshot key, uint
+        base codes=[]
+        v3   codes=[]
+failures: 0
+== 9/9 patch verification (incremental patch reproduces the repaired reader)
+940f84060c9c5116f77e1b65cc0b015fa7c6c8f5f067c8773ecf75fb9a985b07  /workspace/HaloMesh/work/d194/mf7_orig/consumer/validate_frames_v2.py
+-- 1. dry run on the pristine base (fuzz 0)
+checking file consumer/validate_frames_v2.py
+-- 2. apply and compare bytes
+patched base is byte-identical to validate_frames_v3.py
+cccc936b68ed6edd3a2cf220299e2ae457ae96894007870a79468cd4edfe8140  /workspace/HaloMesh/work/d194/mf7_orig/out/patchcheck/pos/consumer/validate_frames_v2.py
+cccc936b68ed6edd3a2cf220299e2ae457ae96894007870a79468cd4edfe8140  /workspace/HaloMesh/work/d194/mf7_orig/consumer/validate_frames_v3.py
+-- 3. negative control: unrelated reader must reject the patch
+unrelated reader rejected the patch, as required
+-- patch stats
+bytes=45501 hunks=18 +629 -63
+verify_patch_rc=0
+
+paired_repro_rc=0 mf3_suite_base_rc=1 mf3_suite_patched_rc=1 compact_rc=0 field_inventory_rc=0 no_invented_fields_rc=0 overhead_rc=0 unknown_key_control_rc=0 patch_rc=0
+(mf3 suite rc=1 is expected: two of its 37 expectations change on purpose,
+ see REPORT.md; every negative and every other positive is unchanged)

@@ -1,0 +1,13 @@
+# MA18_FROZEN_V1 tasks=8 len=128 users=1,8
+SEEDS edit 600000 600037 600074 600111 600148 600185 600222 600259 600296 600333 600370 600407
+SEEDS code 610000 610037 610074 610111 610148 610185 610222 610259 610296 610333 610370 610407
+SEEDS reason 620000 620037 620074 620111 620148 620185 620222 620259 620296 620333 620370 620407
+SEEDS prose 630000 630037 630074 630111 630148 630185 630222 630259 630296 630333 630370 630407
+WEIGHTS row=1 step=8.0 node=0.25 ent=0.05 probe=0.05 draw=0.15 byte=1/65536 round=2.0 pubbytes=12
+POLICY arms=ord,suffix,k2,k3,tc2,tc3 explore=6 ema=0.7 last_token_forces=ord
+SALT 0x5eedc0de5eed from=64
+PRED winner_edit=suffix winner_code=ord winner_reason=k3 winner_prose=k3
+TCSTRONG edit tc2 calib_rows_tc2=1677 calib_rows_tc3=2073
+TCSTRONG code tc2 calib_rows_tc2=1754 calib_rows_tc3=2211
+TCSTRONG reason tc2 calib_rows_tc2=1469 calib_rows_tc3=1778
+TCSTRONG prose tc2 calib_rows_tc2=1459 calib_rows_tc3=1664

@@ -1,0 +1,2 @@
+base semantic_identical= True lines= 315 315
+cand semantic_identical= True lines= 315 315

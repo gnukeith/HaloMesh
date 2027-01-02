@@ -1,0 +1,196 @@
+== caseA (d52)  V=129280 lattice=2^53
+  shard: p_d=0.49948678415651626 q_d=0.49948678788180262 max_v=0 sum_v=2.0020549428300485 inv_t=0x1p+0
+  shard: r_sums={2.98023224e-08,2.98023224e-08,0} residual_gpu=1
+  cpu  : p_d=0.49948678415651626 q_d=0.49948678788180262 inv_t=1
+  accept counts: shard=9007199187563246 cpu=9007199187563246 of 9007199254740992
+  shard residual law: [0]=4503599627370496 [43104]=4503599627370496  sum=9007199254740992/9007199254740992
+  cpu   residual law: [43104]=8988727799034262 [86208]=18471455706730  sum=9007199254740992/9007199254740992
+  shard bonus law   : [0]=4498976990007548 [43104]=4498977057047530 [86208]=9245207685914  sum=9007199254740992/9007199254740992
+  cpu   bonus law   : [0]=4498976990007548 [43104]=4498977057047530 [86208]=9245207685914  sum=9007199254740992/9007199254740992
+  shard two-draw law: [0]=81129638112065009842599176962048 [43104]=302541671853189828182016  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  cpu   two-draw law: [0]=81129637809523337989409348780032 [43104]=603842472946662697933452 [86208]=1240870759716958430580  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  TV(shard, cpu) emitted row law     = 3.729114e-09
+  TV(shard, cpu) conditional residual = 5.000000e-01
+  TV(shard, cpu) bonus row law        = 0.000000e+00
+  one-draw lower bound TV (shard)     = 0.000000e+00
+  one-draw lower bound TV (cpu)       = 3.650438e-17
+  monotone: shard residual=1 bonus=1
+== caseB (d52)  V=129280 lattice=2^53
+  shard: p_d=0 q_d=1 max_v=0 sum_v=2 inv_t=0x1p+0
+  shard: r_sums={1,0,0} residual_gpu=1
+  cpu  : p_d=0 q_d=1 inv_t=1
+  accept counts: shard=0 cpu=0 of 9007199254740992
+  shard residual law: [0]=4503599493152768 [1]=4503599761588224  sum=9007199254740992/9007199254740992
+  cpu   residual law: [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard bonus law   : [0]=4503599493152768 [1]=4503599761588224  sum=9007199254740992/9007199254740992
+  cpu   bonus law   : [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard two-draw law: [0]=40564817998377521233265327865856 [1]=40564820416229160462523677278208  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  cpu   two-draw law: [0]=40564819207303340847894502572032 [1]=40564819207303340847894502572032  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  TV(shard, cpu) emitted row law     = 1.490116e-08
+  TV(shard, cpu) conditional residual = 1.490116e-08
+  TV(shard, cpu) bonus row law        = 1.490116e-08
+  one-draw lower bound TV (shard)     = 0.000000e+00
+  one-draw lower bound TV (cpu)       = 0.000000e+00
+  monotone: shard residual=1 bonus=1
+== small  V=768 lattice=2^53
+  shard: p_d=0.26871693229474064 q_d=0.39465914682412295 max_v=0.25 sum_v=2.8982199834626785 inv_t=0x1p+0
+  shard: r_sums={0.0177980661,0.105666488,0.0541710705} residual_gpu=1
+  cpu  : p_d=0.26871693586127526 q_d=0.39465913690020354 inv_t=1
+  accept counts: shard=6132854063509395 cpu=6132854299121418 of 9007199254740992
+  shard residual law: [1]=902469468389130 [259]=5357929275861614 [519]=702843613635770 [767]=2043956896854478  sum=9007199254740992/9007199254740992
+  cpu   residual law: [1]=902469798789487 [259]=5357928810610266 [519]=702844185995543 [767]=2043956459345696  sum=9007199254740992/9007199254740992
+  shard bonus law   : [0]=2420386880168322 [1]=1468038983140601 [259]=3107838272353672 [456]=327563928469045 [519]=1143309806884689 [767]=540061383724663  sum=9007199254740992/9007199254740992
+  cpu   bonus law   : [0]=2420386984425962 [1]=1468038914423750 [259]=3107838406223131 [456]=327563758079498 [519]=1143309856132511 [767]=540061335456140  sum=9007199254740992/9007199254740992
+  shard two-draw law: [0]=55239838550277087064219283619840 [1]=2594008776697631553644347340610 [259]=15400538249031822928899996217558 [519]=2020215161041813997469273424690 [767]=5875037677558326151556104541366  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  cpu   two-draw law: [0]=55239840672481525037836749766656 [1]=2594009513749573888603282618538 [259]=15400535649346401933213074946684 [519]=2020216640602834658229567558682 [767]=5875035938426346177906330253504  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  TV(shard, cpu) emitted row law     = 5.348005e-08
+  TV(shard, cpu) conditional residual = 1.002265e-07
+  TV(shard, cpu) bonus row law        = 3.190503e-08
+  one-draw lower bound TV (shard)     = 3.564045e-17
+  one-draw lower bound TV (cpu)       = 5.551115e-17
+  monotone: shard residual=1 bonus=1
+  cross-check cpu residual law (two independent methods): identical
+== exhaust shard V=768 lattice=2^8 (composite 2^16 points)
+  direct enumeration: [0]=44800 [1]=2106 [259]=12312 [519]=1620 [767]=4698  sum=65536/65536
+  factorised law == direct enumeration: yes
+  overlap coupling == unmodified law: yes
+  one-draw fused    : [0]=175 [1]=9 [259]=48 [519]=6 [767]=18  sum=256/256
+  one-draw fused TV vs unmodified = 3.021240e-03 (lower bound 1.953125e-03)
+  residual map monotone over the whole lattice: yes
+== exhaust cpu V=768 lattice=2^8 (composite 2^16 points)
+  direct enumeration: [0]=44800 [1]=2106 [259]=12312 [519]=1620 [767]=4698  sum=65536/65536
+  factorised law == direct enumeration: yes
+  overlap coupling == unmodified law: yes
+  one-draw fused    : [0]=175 [1]=9 [259]=48 [519]=6 [767]=18  sum=256/256
+  one-draw fused TV vs unmodified = 3.021240e-03 (lower bound 1.953125e-03)
+  residual map monotone over the whole lattice: yes
+== exhaust shard V=768 lattice=2^10 (composite 2^20 points)
+  direct enumeration: [0]=714752 [1]=33578 [259]=198534 [519]=26080 [767]=75632  sum=1048576/1048576
+  factorised law == direct enumeration: yes
+  overlap coupling == unmodified law: yes
+  one-draw fused    : [0]=698 [1]=33 [259]=194 [519]=26 [767]=73  sum=1024/1024
+  one-draw fused TV vs unmodified = 8.392334e-04 (lower bound 4.577637e-04)
+  residual map monotone over the whole lattice: yes
+== search: 678 configurations at V=96 lattice=2^53
+  worst emitted-row TV(shard,cpu)   = 1.595543e-07  draft=65 scale_p=1.50 scale_q=1.25 jitter=1 p0=-1.49012e-08 q0=0
+  worst conditional-residual TV     = 3.298969e-01  draft=0 scale_p=1.50 scale_q=1.50 jitter=1 p0=-1.49012e-08 q0=0
+  worst bonus-row TV                = 4.183802e-08  draft=0 scale_p=1.50 scale_q=0.00 jitter=0 p0=0 q0=0
+== replay small shard V=768 lattice=2^8
+  residual mass on the draft token B_d = 0 of 256
+  identical token for the same (k1,k2): 53576/65536 = 0.817505
+  identical count vector (distribution equality): yes
+  engine RNG draws land exactly on k*2^-53 and bracket the reduced lattice: 1024/1024 ok
+  accept count A=175/256, residual atoms=4
+  bitwise identical: no (expected no)
+== replay small shard V=768 lattice=2^10
+  residual mass on the draft token B_d = 0 of 1024
+  identical token for the same (k1,k2): 855521/1048576 = 0.815888
+  identical count vector (distribution equality): yes
+  engine RNG draws land exactly on k*2^-53 and bracket the reduced lattice: 1024/1024 ok
+  accept count A=698/1024, residual atoms=4
+  bitwise identical: no (expected no)
+== replay small shard V=768 lattice=2^12
+  residual mass on the draft token B_d = 0 of 4096
+  identical token for the same (k1,k2): 13680581/16777216 = 0.815426
+  identical count vector (distribution equality): yes
+  engine RNG draws land exactly on k*2^-53 and bracket the reduced lattice: 1024/1024 ok
+  accept count A=2789/4096, residual atoms=4
+  bitwise identical: no (expected no)
+== replay pathological shard V=768 lattice=2^8
+  residual mass on the draft token B_d = 128 of 256
+  identical token for the same (k1,k2): 65536/65536 = 1.000000
+  identical count vector (distribution equality): yes
+  engine RNG draws land exactly on k*2^-53 and bracket the reduced lattice: 1024/1024 ok
+  accept count A=256/256, residual atoms=2
+  bitwise identical: yes (expected yes)
+== terminal mass
+  caseA  cpu   terminal atom: residual=0 bonus=0 of 2^53 (0.000e+00)
+  caseA  shard terminal atom on 2^16: residual=0 bonus=0 (0.000e+00)
+  caseA  shard owner 0: residual local_sum=2.98023224e-08 scan_total=2.98023224e-08 relative gap=0.000e+00
+  caseA  shard owner 1: residual local_sum=2.98023224e-08 scan_total=2.98023224e-08 relative gap=0.000e+00
+  caseA  shard owner 0: bonus    local_sum=1 scan_total=1 relative gap=0.000e+00
+  caseA  shard owner 1: bonus    local_sum=1 scan_total=1 relative gap=0.000e+00
+  caseA  shard owner 2: bonus    local_sum=1 scan_total=1 relative gap=0.000e+00
+  caseB  cpu   terminal atom: residual=0 bonus=0 of 2^53 (0.000e+00)
+  caseB  shard terminal atom on 2^16: residual=0 bonus=0 (0.000e+00)
+  caseB  shard owner 0: residual local_sum=1 scan_total=1 relative gap=0.000e+00
+  caseB  shard owner 0: bonus    local_sum=2 scan_total=2 relative gap=0.000e+00
+  caseB  shard owner 1: bonus    local_sum=43104 scan_total=43104 relative gap=0.000e+00
+  caseB  shard owner 2: bonus    local_sum=43072 scan_total=43072 relative gap=0.000e+00
+  small  cpu   terminal atom: residual=0 bonus=0 of 2^53 (0.000e+00)
+  small  shard terminal atom on 2^16: residual=0 bonus=0 (0.000e+00)
+  small  shard owner 0: residual local_sum=0.0177980661 scan_total=0.0177980661 relative gap=0.000e+00
+  small  shard owner 1: residual local_sum=0.105666488 scan_total=0.105666488 relative gap=0.000e+00
+  small  shard owner 2: residual local_sum=0.0541710705 scan_total=0.0541710705 relative gap=0.000e+00
+  small  shard owner 0: bonus    local_sum=1.60653067 scan_total=1.60653067 relative gap=0.000e+00
+  small  shard owner 1: bonus    local_sum=1.10539925 scan_total=1.10539925 relative gap=0.000e+00
+  small  shard owner 2: bonus    local_sum=1.47236657 scan_total=1.47236657 relative gap=0.000e+00
+-- expf perturbation -1 ulp
+== caseB (d52)  V=129280 lattice=2^53
+  shard: p_d=0 q_d=1.0000000596046483 max_v=0 sum_v=1.9999998807907104 inv_t=0x1p+0
+  shard: r_sums={1,0,0} residual_gpu=1
+  cpu  : p_d=0 q_d=1 inv_t=1
+  accept counts: shard=0 cpu=0 of 9007199254740992
+  shard residual law: [0]=4503599493152768 [1]=4503599761588224  sum=9007199254740992/9007199254740992
+  cpu   residual law: [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard bonus law   : [0]=4503599493152761 [1]=4503599761588231  sum=9007199254740992/9007199254740992
+  cpu   bonus law   : [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard two-draw law: [0]=40564817998377521233265327865856 [1]=40564820416229160462523677278208  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  cpu   two-draw law: [0]=40564819207303340847894502572032 [1]=40564819207303340847894502572032  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  TV(shard, cpu) emitted row law     = 1.490116e-08
+  TV(shard, cpu) conditional residual = 1.490116e-08
+  TV(shard, cpu) bonus row law        = 1.490116e-08
+  one-draw lower bound TV (shard)     = 0.000000e+00
+  one-draw lower bound TV (cpu)       = 0.000000e+00
+  monotone: shard residual=1 bonus=1
+-- expf perturbation +0 ulp
+== caseB (d52)  V=129280 lattice=2^53
+  shard: p_d=0 q_d=1 max_v=0 sum_v=2 inv_t=0x1p+0
+  shard: r_sums={1,0,0} residual_gpu=1
+  cpu  : p_d=0 q_d=1 inv_t=1
+  accept counts: shard=0 cpu=0 of 9007199254740992
+  shard residual law: [0]=4503599493152768 [1]=4503599761588224  sum=9007199254740992/9007199254740992
+  cpu   residual law: [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard bonus law   : [0]=4503599493152768 [1]=4503599761588224  sum=9007199254740992/9007199254740992
+  cpu   bonus law   : [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard two-draw law: [0]=40564817998377521233265327865856 [1]=40564820416229160462523677278208  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  cpu   two-draw law: [0]=40564819207303340847894502572032 [1]=40564819207303340847894502572032  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  TV(shard, cpu) emitted row law     = 1.490116e-08
+  TV(shard, cpu) conditional residual = 1.490116e-08
+  TV(shard, cpu) bonus row law        = 1.490116e-08
+  one-draw lower bound TV (shard)     = 0.000000e+00
+  one-draw lower bound TV (cpu)       = 0.000000e+00
+  monotone: shard residual=1 bonus=1
+-- expf perturbation +1 ulp
+== caseB (d52)  V=129280 lattice=2^53
+  shard: p_d=0 q_d=0.99999988079072466 max_v=0 sum_v=2.0000002384185791 inv_t=0x1p+0
+  shard: r_sums={1,0,0} residual_gpu=1
+  cpu  : p_d=0 q_d=1 inv_t=1
+  accept counts: shard=0 cpu=0 of 9007199254740992
+  shard residual law: [0]=4503599493152768 [1]=4503599761588224  sum=9007199254740992/9007199254740992
+  cpu   residual law: [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard bonus law   : [0]=4503599358935073 [1]=4503599358935072 [43103]=536870847  sum=9007199254740992/9007199254740992
+  cpu   bonus law   : [0]=4503599627370496 [1]=4503599627370496  sum=9007199254740992/9007199254740992
+  shard two-draw law: [0]=40564817998377521233265327865856 [1]=40564820416229160462523677278208  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  cpu   two-draw law: [0]=40564819207303340847894502572032 [1]=40564819207303340847894502572032  sum=81129638414606681695789005144064/81129638414606681695789005144064
+  TV(shard, cpu) emitted row law     = 1.490116e-08
+  TV(shard, cpu) conditional residual = 1.490116e-08
+  TV(shard, cpu) bonus row law        = 5.960464e-08
+  one-draw lower bound TV (shard)     = 0.000000e+00
+  one-draw lower bound TV (cpu)       = 0.000000e+00
+  monotone: shard residual=1 bonus=1
+== bench V=129280 reps=20 (dense pseudo-random rows)
+  host FP32 stats pass (3 shards)      : 0.424 ms
+  host FP32 residual sum (3 shards)    : 0.613 ms
+  host FP32 residual scan (owner)      : 0.309 ms
+  host FP32 bonus scan (owner)         : 0.025 ms
+  host FP64 build_distribution         : 0.564 ms
+  host FP64 residual scan              : 0.052 ms
+  exact 2^53 CPU residual law (audit)  : 35.998 ms, support=37496
+  shard exact law: one 53-probe bisection = 0.330 ms; a dense row with S distinct
+    residual tokens therefore costs S x 0.330 ms (S ~ 37496 for this row)
+  fused coupling prefix build          : 0.744 ms
+  fused coupling emit (binary search)  : 0.000016 ms
+  fused prefix memory                  : 2068496 bytes (129281 x u128)
+  sink=4959852
+failures=0

@@ -1,0 +1,7 @@
+# D253 PLAN — bind two-step+ v2 producer to guarded delivery
+
+Decision: does one combined 3-step MF8 capture (prefill, append throw/AU, cancel, unknown callback, recovery) validated by d236 v5, plus an independent ledger+event tally and explicit Armor allow/deny tape, recover exact per-step committed/AU/callback totals, event order and first reason/first visible, while keeping v1 differential and negative controls (duplicate, reorder, malformed, truncated) closed?
+
+Falsifier: any per-step frame sum != host ground truth, or event order first-reason/first-visible inconsistent, or allow/deny gate leaks an execution/authority check, or a control (duplicate/reorder/malformed/truncated) passes silently. Also list schema fields the format cannot carry and make their absence block `performance_eligible`.
+
+Work: rebuild mf8tree (pinned/f15 + mf2 + mf6c + mf8 patch) and mf2tree; compile local combined host from d165 host.cpp with synthetic step schedule mode `d253_combined`; generate combined v2 capture, healthy v2 baseline and v1 differential capture; independent tally script `tally.py` consumes host.json + capture + snapshot + event tape, invokes d236 v5 (`validate_frames_v5.py --json`), verifies identities/order/controls; `events.py` emits synthetic client/parser/tool tape with allow/deny examples and H source anchors. PORTABLE: copy integration script+host patch into work/d253; run under lock/core 2, one job.

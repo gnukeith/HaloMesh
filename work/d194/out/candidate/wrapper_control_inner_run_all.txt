@@ -1,0 +1,135 @@
+== 1/11 build the patched producer host
+built /workspace/HaloMesh/work/d194/candidate/out/wrapper_control/out/build/host
+== 2/11 paired repro (d140 modes + 65 controls, base vs repaired reader)
+client_evidence_rival_disproved: True
+rerun_count_stability: True
+mutations: 65/65 matched expectation; accepted_clean_gaps=36; d90_accepted=65/65, d90_missed_checked=29/29
+failures: 0
+
+== paired repro: base (mf3 v2) vs repaired (d194 v4) on d140's own inputs ==
+mode        base    v4      valid    elig   exit task  unk  base_unattrib v4_unattrib  v4_run_total src
+normal      clean   clean   valid    True   0    None  0    0             0            4            terminal_frame
+split       clean   clean   valid    True   0    None  0    0             0            96           terminal_frame
+reuse       clean   clean   valid    True   0    None  0    0             0            8            terminal_frame
+refuse      clean   clean   valid    False  0    None  0    0             0            4            terminal_frame
+throw       clean   clean   valid    False  0    None  1    0             None         None         terminal_frame
+absent      clean   clean   valid    False  0    None  0    0             0            4            terminal_frame
+incomplete  errors  errors  invalid  False  1    None  0    0             0            4            step_fold
+prefill     clean   clean   valid    False  0    None  2    0             0            None         terminal_frame
+
+mutations: 65 cases; previously-rejected still rejected: 29; mutated gaps now refused as errors: 33; still clean: 3
+   still clean: normal_rebuild_control clean
+   still clean: split_rebuild_control clean
+   still clean: throw_rebuild_control clean
+d90 accepted 65/65 mutations
+failures: 0
+== 3/11 mf3 suite against the unpatched pinned producer
+step_sum_mismatch                negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+dropped_records_mismatch         negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=0  ok
+ledger_regression                negative  verdict=errors  exit=1  err=2 loss=2 gap=2  d90_exit=0  ok
+unknown_as_zero                  negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+delivery_ok_lie                  negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+cases=37 d90_missed_discriminating=24
+all checks passed
+SIMULATED FAILING 37-CASE SUITE: cancelled_failed and combined unknown vs expect clean
+MF3 SUITE (PINNED PRODUCER) FAILED rc=1
+== 4/11 mf3 suite against the MF2-patched producer (current schema)
+step_sum_mismatch                negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+dropped_records_mismatch         negative  verdict=errors  exit=1  err=1 loss=1 gap=2  d90_exit=0  ok
+ledger_regression                negative  verdict=errors  exit=1  err=2 loss=2 gap=2  d90_exit=0  ok
+unknown_as_zero                  negative  verdict=errors  exit=1  err=1 loss=0 gap=1  d90_exit=0  ok
+delivery_ok_lie                  negative  verdict=errors  exit=1  err=2 loss=0 gap=1  d90_exit=0  ok
+cases=37 d90_missed_discriminating=24
+all checks passed
+SIMULATED FAILING 37-CASE SUITE: cancelled_failed and combined unknown vs expect clean
+MF3 SUITE (MF2-PATCHED PRODUCER) FAILED rc=1
+== 5/11 compact split-summary delivery control
+  (base reader accepts the inconsistent compact summary: it skips every delivery cross-check)
+compact_unchanged        base=clean   v4=clean   v4_codes= cb=0.001816 (terminal_frame) eligible=True
+compact_accepted_p1      base=clean   v4=errors  v4_codes=run_delivery,snapshot_delivery,total_regression cb=0.001816 (terminal_frame) eligible=False
+failures: 0
+== 6/11 no invented producer fields (inventory, then per-site injection)
+  steps_without_telemetry_record reader_internal=True  producer_sourced=False
+  terminal                     reader_internal=True  producer_sourced=False
+  totals                       reader_internal=True  producer_sourced=False
+  unknown_records              reader_internal=True  producer_sourced=False
+  unverified_partial           reader_internal=True  producer_sourced=False
+failures: 0
+   (site, value type) pairs that refuse an unknown key generically: 1
+     snap () str: count_type :: snapshot zzz_probe_field_absent_from_reader is not a uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.performance_eligible']
+   residue trials in normal: 777
+-- throw: 23 frame sites, 1 snapshot sites, baseline verdict=clean exit=0
+   (site, value type) pairs that refuse an unknown key generically: 3
+     frame (0, 'unverified') str: census_value :: line 1: unverified.zzz_probe_field_absent_from_reader not uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+     frame (1, 'unverified') str: census_value :: line 2: unverified.zzz_probe_field_absent_from_reader not uint: 'ZZZ'
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+     snap () str: unknown_record_counts :: 000000000000002a: 1 record(s) (1 failed, 0 cancelled) keep reached/accepted/committed/verified_rows and delivery null; the tokens they 
+        changed: ['.capture_validity', '.eligibility.block_reasons[0].code', '.eligibility.block_reasons[0].message', '.eligibility.block_reasons[1].code']
+   residue trials in throw: 945
+failures: 0
+== 7/11 validation cost of the repaired reader (not an inference-speed claim)
+mode      frames    bytes   base ms     v4 ms  delta ms  ratio
+normal         2     6493     19.46     22.10      2.64  1.136
+split         52    42320     20.44     24.99      4.55  1.223
+reuse          3     8652     19.38     22.57      3.19  1.164
+throw          2     7725     19.80     22.25      2.45  1.123
+prefill        1     3514     19.06     22.16      3.10  1.163
+median of 7 process runs per reader per mode; worst v4/base ratio 1.223
+validation cost only: not an inference-speed, TTFT or decode claim
+== 8/11 is refusing an unknown key new or inherited?
+mode    site      value    base       v4         origin     what
+normal  snapshot  'ZZZ'    unchanged  changed    new in v4  unknown snapshot key, string
+        base codes=[]
+        v4   codes=['count_type']
+throw   census    'ZZZ'    changed    changed    inherited  unknown unverified-census key, string
+        base codes=['census_value']
+        v4   codes=['census_value', 'unknown_record_counts']
+throw   snapshot  'ZZZ'    unchanged  changed    new in v4  unknown snapshot key, string
+        base codes=[]
+        v4   codes=['count_type', 'unknown_record_counts']
+normal  snapshot  987654   unchanged  unchanged  neither    unknown snapshot key, uint
+        base codes=[]
+        v4   codes=[]
+failures: 0
+== 9/11 strict regression: clean telemetry vs task success vs eligibility, invalid success
+mf3suite_cancelled_failed            exit=0 verdict=clean   valid=valid   task=None elig=False unk=1 codes=unknown_record_counts
+mf3suite_combined                    exit=0 verdict=clean   valid=valid   task=None elig=False unk=1 codes=unknown_record_counts
+mf3suite_patched_cancelled_failed    exit=0 verdict=clean   valid=valid   task=None elig=False unk=1 codes=unknown_record_counts
+mf3suite_patched_combined            exit=0 verdict=clean   valid=valid   task=None elig=False unk=1 codes=unknown_record_counts
+mf3_healthy_inline                   exit=0 verdict=clean   valid=valid   task=None elig=False unk=0 codes=
+mf3_delivery_refused                 exit=0 verdict=clean   valid=valid   task=None elig=False unk=0 codes=
+d140_normal                          exit=0 verdict=clean   valid=valid   task=None elig=True  unk=0 codes=
+d140_throw                           exit=0 verdict=clean   valid=valid   task=None elig=False unk=1 codes=unknown_record_counts
+d140_prefill                         exit=0 verdict=clean   valid=valid   task=None elig=False unk=2 codes=callback_time_without_step_record,steps_without_telemetry_record
+cancelled_failed_committed_zero      exit=1 verdict=errors  valid=invalid task=None elig=False unk=1 codes=unknown_as_value,unknown_record_counts
+v1_frame_with_v2_key                 exit=1 verdict=errors  valid=invalid task=None elig=False unk=0 codes=v2_key_on_v1
+v1_snapshot_with_v2_key              exit=1 verdict=errors  valid=invalid task=None elig=False unk=0 codes=v2_key_on_v1_snapshot
+v2_schema_without_key                exit=1 verdict=errors  valid=invalid task=None elig=False unk=0 codes=bad_schema
+mf6c_v2_throw6                       exit=1 verdict=errors  valid=invalid task=None elig=False unk=1 codes=bad_schema,snapshot_schema,unknown_record_counts,v2_key_on_v1_snapshot
+loss_no_allow                        exit=1 verdict=loss    valid=invalid task=None elig=False unk=0 codes=generation_identity,generation_overflow
+loss_allow                           exit=0 verdict=loss    valid=invalid task=None elig=False unk=0 codes=generation_identity,generation_overflow
+incomplete_no_allow                  exit=1 verdict=errors  valid=invalid task=None elig=False unk=0 codes=completeness_unproven,missing_terminal,snapshot_drain,snapshot_incompl
+incomplete_allow                     exit=1 verdict=errors  valid=invalid task=None elig=False unk=0 codes=completeness_unproven,missing_terminal,snapshot_drain,snapshot_incompl
+failures: 0
+== 10/11 patch verification (original v3 patch and v4 delta reproduce byte for byte)
+-- 1. original mf7 patch: pristine mf3 base -> candidate v3
+checking file consumer/validate_frames_v2.py
+patched mf3 base is byte-identical to candidate validate_frames_v3.py
+-- 2. d194 delta patch: pristine v3 -> candidate v4
+checking file consumer/validate_frames_v3.py
+patched v3 is byte-identical to candidate validate_frames_v4.py
+ebca5d0ac92d8d866a6423b96e50f3e6007ce8c5602c0181ca41055c3a65623d  /workspace/HaloMesh/work/d194/candidate/out/wrapper_control/out/patchcheck/v4/consumer/validate_frames_v3.py
+ebca5d0ac92d8d866a6423b96e50f3e6007ce8c5602c0181ca41055c3a65623d  /workspace/HaloMesh/work/d194/candidate/out/wrapper_control/consumer/validate_frames_v4.py
+-- 3. negative control: v4 delta must not apply to an unrelated reader
+unrelated reader rejected the v4 delta, as required
+-- patch stats
+v3: bytes=45501 hunks=18 +629 -63
+v4: bytes=7516 hunks=10 +64 -14
+verify_patch_rc=0
+== 11/11 wrapper invalid-success control (a failing mf3 suite must exit nonzero)
+nested wrapper control skipped
+
+paired_repro_rc=0 mf3_suite_base_rc=1 mf3_suite_patched_rc=1 compact_rc=0 field_inventory_rc=0 no_invented_fields_rc=0 overhead_rc=0 unknown_key_control_rc=0 strict_regression_rc=0 patch_rc=0 wrapper_control_rc=0
+overall_rc=1

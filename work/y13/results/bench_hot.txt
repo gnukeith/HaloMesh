@@ -1,0 +1,9 @@
+cand,shape,rows,nbuf,iters,reps,pinned_med_ns,cand_med_ns,ratio,pinned_min_ns,cand_min_ns
+cand4,random_finite,1,1,2000,7,9106.9,4433.9,2.054,6181.0,4308.0
+cand4,random_finite,8,1,2000,7,96005.2,36534.8,2.628,89679.0,35166.0
+cand4,concentrated,1,1,2000,7,13221.1,8693.0,1.521,8706.0,8316.0
+cand4,concentrated,8,1,2000,7,238741.6,69572.3,3.432,201391.0,65995.0
+cand4,adversarial_ties,1,1,2000,7,13707.3,9470.7,1.447,9017.0,8366.0
+cand4,adversarial_ties,8,1,2000,7,105665.4,71045.1,1.487,86925.0,63139.0
+cand4,sorted_groups,1,1,2000,7,9528.5,6074.6,1.569,8867.0,5961.0
+cand4,sorted_groups,8,1,2000,7,81769.5,49259.7,1.660,76004.0,47641.0

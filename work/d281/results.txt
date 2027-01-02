@@ -1,0 +1,60 @@
+D281 join ME16 rank partials -> affine 5632 -> ME14 write -> D262 read
+ENV lock=5 core=5 strict_fp dev_cpu_only no_device_claim
+CASE t1-k10 T=1 topk=10 slots=10 windows=1
+INPUT_CONTRACT case=t1-k10 T=1 topk=10 ranks=3 N=1536 K=7168 G=224 H=5632 streams=3 shared_S={1,8} eps=1e-5 max_forget=0.1 routed_scale=3.16 gslot=token*topk+k y=[slots][N]f32 partial=[R][T][N]f32 latent=[T][N]f32 up=[H][N]bf16 split=1878/1877/1877 shared=[R][S*T*H]f32 streams=[T][3][H]bf16 read_norm=[T][H]bf16 hex=token_major_word_be32
+STAGE me16_hex case=t1-k10 diff=0 words=1536 merged_fnv=0c5497fbcc12bca8
+REPLAY_HEX_CHECK case=t1-k10 file=/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/me16/d262_input_t1-k10.hex latent_diff=0 normed_diff=0 routed_diff=0 streams_diff=0 read_diff=0 executable='d281-host --from-hex /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/me16/d262_input_t1-k10.hex'
+BASE case=t1-k10 S=1 latent_fnv=0c5497fbcc12bca8 normed_fnv=b7161371daf42378 routed_fnv=ff262c8bb2296b83 shared_fnv=66db30cb01387fdb streams_fnv=6a75dd8c5d620b5a read_fnv=5c1aecfa0cb8dd7f
+BASE case=t1-k10 S=8 latent_fnv=0c5497fbcc12bca8 normed_fnv=b7161371daf42378 routed_fnv=ff262c8bb2296b83 shared_fnv=d7d461606f3e7604 streams_fnv=1f3767a36d202d2d read_fnv=d53024c8390fb738
+STAGE me14_join case=t1-k10 S=1 latent=0 normed=0 routed=0 shared=0 streams=0 (all word-exact)
+STAGE me14_join case=t1-k10 S=8 latent=0 normed=0 routed=0 shared=0 streams=0 (all word-exact)
+STAGE d262_read case=t1-k10 write_fused_diff=0 indep_diff=0 read_fnv=5c1aecfa0cb8dd7f
+SHARED S=1_vs_S=8 shared=d=5628@t0/n0(c01b/c0b2) streams=d=16861@t0/s0/n0(3fc9/bffb) read=d=5619@t0/n0(be7b/3e14)
+CONTROL shared_drop case=t1-k10 streams=d=16849@t0/s0/n0(3fc9/4089) read=d=5613@t0/n0(be7b/bf3c)
+SHARED reduce_update=true_vs_false streams=d=0
+ABLATE case=t1-k10 label=me14_default_slot_bf16 latent=1535@t0/n0(4b1d0000/4b1d6572) normed=394@t0/n0(3ee0/3ee1) routed=3147@t0/n1(bfcf/bfce) shared=0 streams=7381@t0/s0/n1(c0cc/c0cb) read=2376@t0/n1(bf62/bf60)
+ABLATE case=t1-k10 label=rank=slot latent=964@t0/n0(4b1d6571/4b1d6572) normed=0 routed=0 streams=0 read=0
+ABLATE case=t1-k10 label=rank=rotated latent=466@t0/n1(cb470390/cb47038f) normed=0 routed=0 streams=0 read=0
+ABLATE case=t1-k10 label=rank=descending latent=466@t0/n1(cb470390/cb47038f) normed=0 routed=0 streams=0 read=0
+ABLATE case=t1-k10 label=wire=BF16_F32 latent=1535@t0/n0(4b1dd800/4b1d6572) normed=541@t0/n1(3f07/3f06) routed=3095@t0/n1(bfcf/bfce) streams=7195@t0/s0/n1(c0cc/c0cb) read=2353@t0/n1(bf62/bf60)
+ABLATE case=t1-k10 label=wire=F32_BF16 latent=1535@t0/n0(4b1d0000/4b1d6572) normed=394@t0/n0(3ee0/3ee1) routed=3147@t0/n1(bfcf/bfce) streams=7381@t0/s0/n1(c0cc/c0cb) read=2376@t0/n1(bf62/bf60)
+ABLATE case=t1-k10 label=wire=BF16_BF16 latent=1535@t0/n0(4b1e0000/4b1d6572) normed=678@t0/n0(3ee2/3ee1) routed=3385@t0/n0(407a/407b) streams=8111@t0/s0/n0(3fc6/3fc9) read=2611@t0/n0(be79/be7b)
+RMS case=t1-k10 S=1 variant=tree8192 mix_diff=0 normed=0 var_t=0(41409a9c/41409ae0)
+RMS case=t1-k10 S=1 variant=pairH mix_diff=0 normed=0 var_t=0(41409a9c/41409ae0)
+RMS case=t1-k10 S=1 variant=warp512 mix_diff=0 normed=0 var_t=0(41409a9c/41409ae0)
+RMS case=t1-k10 S=1 variant=rsqrt_float normed=0 inv_t=none
+CONTROL scale case=t1-k10 slot=0 expert=0 y_row_diff=1@n0 latent=d=1@t0/n0(4b1d6750/4b1d6572) invalid255_err=12
+CONTROL mask case=t1-k10 union_exact=0 dropped_union_bit=1@z0/g0 slot=0 group=0 y_diff=1158@n0(cbf94045/cbf96a8d) all_live_vs_dense=0
+CONTROL layout case=t1-k10 T=1 stream_major_vs_token_major read=d=0
+CASE t8-k10 T=8 topk=10 slots=80 windows=2
+INPUT_CONTRACT case=t8-k10 T=8 topk=10 ranks=3 N=1536 K=7168 G=224 H=5632 streams=3 shared_S={1,8} eps=1e-5 max_forget=0.1 routed_scale=3.16 gslot=token*topk+k y=[slots][N]f32 partial=[R][T][N]f32 latent=[T][N]f32 up=[H][N]bf16 split=1878/1877/1877 shared=[R][S*T*H]f32 streams=[T][3][H]bf16 read_norm=[T][H]bf16 hex=token_major_word_be32
+STAGE me16_hex case=t8-k10 diff=0 words=12288 merged_fnv=47240179f7be7364
+REPLAY_HEX_CHECK case=t8-k10 file=/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/me16/d262_input_t8-k10.hex latent_diff=0 normed_diff=0 routed_diff=0 streams_diff=0 read_diff=0 executable='d281-host --from-hex /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/me16/d262_input_t8-k10.hex'
+BASE case=t8-k10 S=1 latent_fnv=47240179f7be7364 normed_fnv=4ffb469d43073072 routed_fnv=659a06a6204864f3 shared_fnv=53d50a81180551f5 streams_fnv=e1ede04c62c6a44f read_fnv=23f1055ebf2f95b2
+BASE case=t8-k10 S=8 latent_fnv=47240179f7be7364 normed_fnv=4ffb469d43073072 routed_fnv=659a06a6204864f3 shared_fnv=d209a0e5d701e98a streams_fnv=2ee8602c76a3da2a read_fnv=7a5c3a99d9d6599a
+STAGE me14_join case=t8-k10 S=1 latent=0 normed=0 routed=0 shared=0 streams=0 (all word-exact)
+STAGE me14_join case=t8-k10 S=8 latent=0 normed=0 routed=0 shared=0 streams=0 (all word-exact)
+STAGE d262_read case=t8-k10 write_fused_diff=0 indep_diff=0 read_fnv=23f1055ebf2f95b2
+SHARED S=1_vs_S=8 shared=d=45028@t0/n0(bffe/be64) streams=d=134982@t0/s0/n0(4004/4081) read=d=44956@t0/n0(bea3/beb3)
+CONTROL shared_drop case=t8-k10 streams=d=134858@t0/s0/n0(4004/4089) read=d=44913@t0/n0(bea3/bf3c)
+SHARED reduce_update=true_vs_false streams=d=0
+ABLATE case=t8-k10 label=me14_default_slot_bf16 latent=10751@t0/n0(4b1d0000/4b1d6572) normed=2662@t0/n0(3ee0/3ee1) routed=21521@t0/n1(bfcf/bfce) shared=0 streams=50230@t0/s0/n2(bfd2/bfd6) read=16040@t0/n2(bedb/bedf)
+ABLATE case=t8-k10 label=rank=slot latent=5746@t0/n0(4b1d6571/4b1d6572) normed=0 routed=0 streams=0 read=0
+ABLATE case=t8-k10 label=rank=rotated latent=1813@t0/n1(cb470390/cb47038f) normed=0 routed=0 streams=0 read=0
+ABLATE case=t8-k10 label=rank=descending latent=1813@t0/n1(cb470390/cb47038f) normed=0 routed=0 streams=0 read=0
+ABLATE case=t8-k10 label=wire=BF16_F32 latent=10751@t0/n0(4b1dd800/4b1d6572) normed=3883@t0/n1(3f07/3f06) routed=21602@t0/n1(bfcf/bfce) streams=50400@t0/s0/n4(c07e/c07f) read=16204@t0/n4(be9e/be9f)
+ABLATE case=t8-k10 label=wire=F32_BF16 latent=10751@t0/n0(4b1d0000/4b1d6572) normed=2662@t0/n0(3ee0/3ee1) routed=21521@t0/n1(bfcf/bfce) streams=50230@t0/s0/n2(bfd2/bfd6) read=16040@t0/n2(bedb/bedf)
+ABLATE case=t8-k10 label=wire=BF16_BF16 latent=10751@t0/n0(4b1e0000/4b1d6572) normed=4745@t0/n0(3ee2/3ee1) routed=23505@t0/n0(407a/407b) streams=56681@t0/s0/n0(4003/4004) read=18321@t0/n0(bea1/bea3)
+RMS case=t8-k10 S=1 variant=tree8192 mix_diff=0 normed=11@t0/n198(be15/be16) var_t=0(413bcc8d/413bccc3)
+RMS case=t8-k10 S=1 variant=pairH mix_diff=0 normed=11@t0/n198(be15/be16) var_t=0(413bcc8d/413bccc3)
+RMS case=t8-k10 S=1 variant=warp512 mix_diff=0 normed=11@t0/n198(be15/be16) var_t=0(413bcc8d/413bccc3)
+RMS case=t8-k10 S=1 variant=rsqrt_float normed=0 inv_t=6(3e9a6eac/3e9a6ead)
+CONTROL scale case=t8-k10 slot=0 expert=0 y_row_diff=1@n0 latent=d=1@t0/n0(4b1d6750/4b1d6572) invalid255_err=12
+CONTROL mask case=t8-k10 union_exact=0 dropped_union_bit=1@z0/g0 slot=0 group=0 y_diff=1158@n0(cbf94045/cbf96a8d) all_live_vs_dense=0
+CONTROL layout case=t8-k10 T=8 stream_major_vs_token_major read=d=44964@t0/n0(beb5/bea3)
+SUMMARY order_slot: t1-k10:slot=964@t0/n0 t8-k10:slot=5746@t0/n0
+SUMMARY wire_read_diffs: t1-k10:BF16_F32=2353@t0/n1 t1-k10:F32_BF16=2376@t0/n1 t1-k10:BF16_BF16=2611@t0/n0 t8-k10:BF16_F32=16204@t0/n4 t8-k10:F32_BF16=16040@t0/n2 t8-k10:BF16_BF16=18321@t0/n0
+SUMMARY rms_normed_diffs T=1: tree8192=0 pairH=0 warp512=0 T=8: tree8192=11@t0/n198 pairH=11@t0/n198 warp512=11@t0/n198 any_diff=1
+NATIVE_QUALIFICATION: REFUSED unresolved=wire_mode(4 modes), rmsnorm_variance_reduction_order(seq vs tree8192/pair/warp; D262 T2 3/11264), device_exp_rsqrt, routed_expert_up_proj_gemm_order
+EARLIEST_UNRESOLVED wire=see ABLATE wire=* read rows; rms=see RMS tree8192/pairH/warp512 rows; order=see ABLATE rank=slot
+RESULT: PASS checks=148 failures=0

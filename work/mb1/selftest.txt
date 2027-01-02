@@ -1,0 +1,28 @@
+self test: anchors transcribed from H src/scheduler.rs tests
+  [PASS] slack(now,16ms,24ms,false)==20ms
+  [PASS] slack(now+1ns)==20ms-1ns
+  [PASS] after record(now,1) slack==60ms
+  [PASS] after record(now,MAX) slack==250ms
+  [PASS] slack(now+251ms)==0
+  [PASS] grant([fast,slow],age=0)==50
+  [PASS] grant(age=225ms)==50
+  [PASS] grant(age=236ms)==None
+  [PASS] grant(age=225ms,other=true)==None
+  [PASS] grant([fast;8],reserve=true)==376
+  [PASS] grant([fast;2])==512
+  [PASS] grant([])==None
+  [PASS] begin_step(2) slack==250ms
+  [PASS] begin_step(4) clears -> slack==25ms
+  [PASS] row=0 -> None
+  [PASS] row=MAX -> None
+  [PASS] decode=44ms -> None
+  [PASS] decode=MAX -> None
+  [PASS] cap=0 -> None
+  [PASS] default budget -> 50
+  [PASS] shipped priors: gate refuses, why=floor*window
+  [PASS] mutation A (no floor gate): still refuses, reason moves 1->3
+  [PASS] mutation B (no floor gate, no slack/age limit): grants -> harness discriminates
+  [PASS] H gate at 1 token/step refuses (floor*window)
+  [PASS] G gate at 4 tokens/step grants the same budget
+    H rows=0 (refused, why=1) | G rows=127 (granted)
+self test: 0 failure(s)

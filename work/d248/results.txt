@@ -1,0 +1,315 @@
+# D248 source-extracted dependency witness
+PINS kVocab=129280 kMaxRows=8192 kAttnBatchRows=4096 kGatherBytes=10485760 kMaxBatchLogitsRows=20 kSpecBatchRows=576 kMaxDraftBlock=8 kDspine2Block=8 kSpecQSlabRows=64 kMaxShardedRuns=64 kMaxShardedRows=128 kInlinePicks=16 kPickBytes=6 kRdmaInlineMaxBytes=96 kWorld=3 kHeadChunkRows=256 kIndexLogitsBytes=134217728 spec_max_active=3 spec_multi_k=2 dspine2_k=8 suffix_limit=128 adaptive=1 dspine2_min_cum_prob=0.30
+BRANCH_MAP G-multi=baseline_short_circuits_greedy_commit_count;prepare_exchange_all_rows;G-single=baseline_short_circuits_chunk;verify_one_hot=baseline_short_circuits_row;S=row_stats_all_rows_one_chunk_then_acceptance_break;L-seq=sequential_loop_breaks_at_stop;L-cyc=owned_rows_precomputed_before_exchange_candidate_local_skip;L-qdefer=fallback_q_prebuild_candidate_defers_build_keeps_gathers;cancel/rollback/EOS/partial_offers/state=unchanged_side_effects
+CHECK name=L-cyc_bs1_full_unfiltered status=PASS
+CHECK name=L-cyc_bs1_full_filtered status=PASS
+CHECK name=L-cyc_bs1_first_unfiltered status=PASS
+CHECK name=L-cyc_bs1_first_filtered status=PASS
+CHECK name=L-cyc_bs1_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs1_middle_filtered status=PASS
+CHECK name=L-cyc_bs1_last_unfiltered status=PASS
+CHECK name=L-cyc_bs1_last_filtered status=PASS
+CHECK name=L-cyc_bs1_eos_first_unfiltered status=PASS
+CHECK name=L-cyc_bs1_eos_first_filtered status=PASS
+CHECK name=L-cyc_bs1_eos_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs1_eos_middle_filtered status=PASS
+CHECK name=L-cyc_bs1_eos_last_unfiltered status=PASS
+CHECK name=L-cyc_bs1_eos_last_filtered status=PASS
+CHECK name=L-cyc_bs1_clip_unfiltered status=PASS
+CHECK name=L-cyc_bs1_clip_filtered status=PASS
+CHECK name=L-cyc_bs2_full_unfiltered status=PASS
+CHECK name=L-cyc_bs2_full_filtered status=PASS
+CHECK name=L-cyc_bs2_first_unfiltered status=PASS
+CHECK name=L-cyc_bs2_first_filtered status=PASS
+CHECK name=L-cyc_bs2_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs2_middle_filtered status=PASS
+CHECK name=L-cyc_bs2_last_unfiltered status=PASS
+CHECK name=L-cyc_bs2_last_filtered status=PASS
+CHECK name=L-cyc_bs2_eos_first_unfiltered status=PASS
+CHECK name=L-cyc_bs2_eos_first_filtered status=PASS
+CHECK name=L-cyc_bs2_eos_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs2_eos_middle_filtered status=PASS
+CHECK name=L-cyc_bs2_eos_last_unfiltered status=PASS
+CHECK name=L-cyc_bs2_eos_last_filtered status=PASS
+CHECK name=L-cyc_bs2_clip_unfiltered status=PASS
+CHECK name=L-cyc_bs2_clip_filtered status=PASS
+CHECK name=L-cyc_bs3_full_unfiltered status=PASS
+CHECK name=L-cyc_bs3_full_filtered status=PASS
+CHECK name=L-cyc_bs3_first_unfiltered status=PASS
+CHECK name=L-cyc_bs3_first_filtered status=PASS
+CHECK name=L-cyc_bs3_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs3_middle_filtered status=PASS
+CHECK name=L-cyc_bs3_last_unfiltered status=PASS
+CHECK name=L-cyc_bs3_last_filtered status=PASS
+CHECK name=L-cyc_bs3_eos_first_unfiltered status=PASS
+CHECK name=L-cyc_bs3_eos_first_filtered status=PASS
+CHECK name=L-cyc_bs3_eos_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs3_eos_middle_filtered status=PASS
+CHECK name=L-cyc_bs3_eos_last_unfiltered status=PASS
+CHECK name=L-cyc_bs3_eos_last_filtered status=PASS
+CHECK name=L-cyc_bs3_clip_unfiltered status=PASS
+CHECK name=L-cyc_bs3_clip_filtered status=PASS
+CHECK name=L-cyc_bs8_full_unfiltered status=PASS
+CHECK name=L-cyc_bs8_full_filtered status=PASS
+CHECK name=L-cyc_bs8_first_unfiltered status=PASS
+CHECK name=L-cyc_bs8_first_filtered status=PASS
+CHECK name=L-cyc_bs8_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs8_middle_filtered status=PASS
+CHECK name=L-cyc_bs8_last_unfiltered status=PASS
+CHECK name=L-cyc_bs8_last_filtered status=PASS
+CHECK name=L-cyc_bs8_eos_first_unfiltered status=PASS
+CHECK name=L-cyc_bs8_eos_first_filtered status=PASS
+CHECK name=L-cyc_bs8_eos_middle_unfiltered status=PASS
+CHECK name=L-cyc_bs8_eos_middle_filtered status=PASS
+CHECK name=L-cyc_bs8_eos_last_unfiltered status=PASS
+CHECK name=L-cyc_bs8_eos_last_filtered status=PASS
+CHECK name=L-cyc_bs8_clip_unfiltered status=PASS
+CHECK name=L-cyc_bs8_clip_filtered status=PASS
+CHECK name=S_bs1_full status=PASS
+CHECK name=S_bs1_first status=PASS
+CHECK name=S_bs1_middle status=PASS
+CHECK name=S_bs1_last status=PASS
+CHECK name=S_bs1_eos_first status=PASS
+CHECK name=S_bs1_eos_middle status=PASS
+CHECK name=S_bs1_eos_last status=PASS
+CHECK name=S_bs1_clip status=PASS
+CHECK name=S_bs2_full status=PASS
+CHECK name=S_bs2_first status=PASS
+CHECK name=S_bs2_middle status=PASS
+CHECK name=S_bs2_last status=PASS
+CHECK name=S_bs2_eos_first status=PASS
+CHECK name=S_bs2_eos_middle status=PASS
+CHECK name=S_bs2_eos_last status=PASS
+CHECK name=S_bs2_clip status=PASS
+CHECK name=S_bs3_full status=PASS
+CHECK name=S_bs3_first status=PASS
+CHECK name=S_bs3_middle status=PASS
+CHECK name=S_bs3_last status=PASS
+CHECK name=S_bs3_eos_first status=PASS
+CHECK name=S_bs3_eos_middle status=PASS
+CHECK name=S_bs3_eos_last status=PASS
+CHECK name=S_bs3_clip status=PASS
+CHECK name=S_bs8_full status=PASS
+CHECK name=S_bs8_first status=PASS
+CHECK name=S_bs8_middle status=PASS
+CHECK name=S_bs8_last status=PASS
+CHECK name=S_bs8_eos_first status=PASS
+CHECK name=S_bs8_eos_middle status=PASS
+CHECK name=S_bs8_eos_last status=PASS
+CHECK name=S_bs8_clip status=PASS
+CHECK name=G-multi_bs1_full status=PASS
+CHECK name=G-multi_bs1_first status=PASS
+CHECK name=G-multi_bs1_middle status=PASS
+CHECK name=G-multi_bs1_last status=PASS
+CHECK name=G-multi_bs2_full status=PASS
+CHECK name=G-multi_bs2_first status=PASS
+CHECK name=G-multi_bs2_middle status=PASS
+CHECK name=G-multi_bs2_last status=PASS
+CHECK name=G-multi_bs3_full status=PASS
+CHECK name=G-multi_bs3_first status=PASS
+CHECK name=G-multi_bs3_middle status=PASS
+CHECK name=G-multi_bs3_last status=PASS
+CHECK name=G-multi_bs8_full status=PASS
+CHECK name=G-multi_bs8_first status=PASS
+CHECK name=G-multi_bs8_middle status=PASS
+CHECK name=G-multi_bs8_last status=PASS
+CHECK name=G-single_full status=PASS
+CHECK name=G-single_first status=PASS
+CHECK name=G-single_middle status=PASS
+CHECK name=G-single_last status=PASS
+CHECK name=O_full status=PASS
+CHECK name=O_first status=PASS
+CHECK name=O_middle status=PASS
+CHECK name=O_last status=PASS
+CHECK name=partial_offers_unequal_depths_mixed_patterns status=PASS
+CHECK name=cancellation_mixed_slot status=PASS
+CHECK name=L-qdefer_dense_prebuild_first_middle status=PASS
+CHECK name=adversarial_peer_links_perm0 status=PASS
+CHECK name=adversarial_peer_links_perm1 status=PASS
+CHECK name=adversarial_peer_links_perm2 status=PASS
+CHECK name=adversarial_invalid_draft_case0 status=PASS
+CHECK name=adversarial_invalid_draft_case1 status=PASS
+CONTROL name=mutation_token_state status=FAIL_EXPECTED
+CONTROL name=mutation_early_peer_return_detected status=FAIL_EXPECTED
+CONTROL name=mutation_early_peer_return_case_detected status=FAIL_EXPECTED
+CONTROL name=source_extracted_constants_match status=FAIL_EXPECTED
+TIMING_CSV branch,bs,depth,count,pattern,filtered,pairs,base_crit_med_us,base_crit_q25_us,base_crit_q75_us,cand_crit_med_us,cand_crit_q25_us,cand_crit_q75_us,paired_crit_med_saved_us,paired_crit_q25_saved_us,paired_crit_q75_saved_us,slower_pairs,paired_crit_med_ratio,base_sum_med_us,cand_sum_med_us,base_work_units,cand_work_units,state_equal,exchanges_ok,geometry_ok
+L-cyc,1,8,9,full,0,15,3629.668,3567.561,3709.027,3667.117,3608.577,3714.908,7.875,-122.119,54.272,7,0.9979,9359.856,9337.232,9,9,1,1,1
+L-cyc,1,8,9,first,0,15,3744.213,3661.888,3794.536,3710.458,3597.318,3760.482,44.141,-25.328,77.926,6,0.9879,10239.594,8368.866,9,7,1,1,1
+L-cyc,1,8,9,middle,0,15,3825.546,3744.904,3846.955,3629.638,3566.919,3736.749,185.998,-1.654,280.036,4,0.9516,10407.270,9430.398,9,8,1,1,1
+L-cyc,1,8,9,last,0,15,3809.355,3763.950,3824.603,3754.311,3705.931,3778.728,82.854,-0.941,92.663,4,0.9785,10371.082,10360.563,9,9,1,1,1
+L-cyc,2,8,9,full,0,15,7321.492,7206.535,7400.289,7390.191,7262.060,7465.322,-32.690,-220.483,103.373,8,1.0044,18921.246,18942.818,18,18,1,1,1
+L-cyc,2,8,9,first,0,15,7442.589,7386.803,7506.818,7389.600,7076.774,7430.455,113.944,-5.731,423.756,4,0.9844,20407.084,16665.245,18,14,1,1,1
+L-cyc,2,8,9,middle,0,15,7571.201,7512.310,7756.317,7424.976,7230.961,7538.209,202.269,132.299,391.132,2,0.9731,20844.756,18870.520,18,16,1,1,1
+L-cyc,2,8,9,last,0,15,7591.469,7397.535,7837.269,7518.310,7424.245,7664.606,-73.137,-166.642,184.356,9,1.0096,20718.019,20557.479,18,18,1,1,1
+L-cyc,3,8,9,full,0,15,10738.702,10645.516,10878.001,10834.781,10707.031,11029.286,-42.971,-335.619,112.302,9,1.0040,27715.813,27973.806,27,27,1,1,1
+L-cyc,3,8,9,first,0,15,11379.041,11158.820,11628.621,10974.794,10709.357,11094.058,384.100,70.183,767.379,2,0.9657,31242.491,24842.535,27,21,1,1,1
+L-cyc,3,8,9,middle,0,15,11089.959,10996.095,11187.252,10911.415,10737.269,11046.479,185.106,43.480,426.026,2,0.9837,30637.460,27815.249,27,24,1,1,1
+L-cyc,3,8,9,last,0,15,11231.936,11049.113,11350.901,11176.630,11040.457,11230.503,66.083,-179.719,191.071,5,0.9941,30663.333,30697.474,27,27,1,1,1
+L-cyc,8,8,9,full,0,15,29140.256,28816.018,29921.036,28976.696,28859.888,29386.508,37.530,-246.252,721.504,7,0.9987,75445.341,75047.517,72,72,1,1,1
+L-cyc,8,8,9,first,0,15,30247.171,29994.586,30381.851,29237.217,29135.255,29805.384,935.727,564.446,1356.643,2,0.9691,83188.649,66999.515,72,56,1,1,1
+L-cyc,8,8,9,middle,0,15,30049.319,29790.632,30602.127,29146.196,28780.451,29657.195,844.291,405.581,1531.049,1,0.9718,82228.989,74158.410,72,64,1,1,1
+L-cyc,8,8,9,last,0,15,29680.084,29481.633,30694.280,30120.170,29830.599,31128.592,-364.619,-790.723,4.648,11,1.0120,82631.141,82457.312,72,72,1,1,1
+L-cyc,1,8,9,full,1,15,328.957,324.559,336.080,327.445,325.190,330.731,1.473,-0.360,4.610,6,0.9955,882.164,879.721,9,9,1,1,1
+L-cyc,1,8,9,first,1,15,389.801,388.469,401.533,326.713,324.799,327.083,63.459,60.374,77.715,0,0.8371,996.238,811.832,9,7,1,1,1
+L-cyc,1,8,9,middle,1,15,389.471,388.298,391.113,326.332,323.587,329.749,64.000,59.864,65.805,0,0.8356,990.908,901.973,9,8,1,1,1
+L-cyc,1,8,9,last,1,15,392.085,389.280,402.546,390.732,388.698,403.476,1.664,-0.962,12.325,5,0.9957,994.825,992.742,9,9,1,1,1
+S,1,8,9,full,0,15,2.425,2.153,2.656,2.174,1.362,2.424,0.271,0.001,0.802,3,0.8148,4.539,3.879,10,10,1,1,1
+S,1,8,9,first,0,15,2.194,1.954,3.035,2.645,1.963,2.905,-0.121,-0.551,0.400,8,1.0542,4.069,4.770,10,10,1,1,1
+S,1,8,9,middle,0,15,2.405,2.234,2.775,2.305,1.814,2.554,0.191,-0.010,0.833,4,0.9291,4.397,4.329,10,10,1,1,1
+S,1,8,9,last,0,15,2.425,2.334,2.535,2.515,2.433,2.594,-0.020,-0.362,0.149,8,1.0078,4.599,4.720,10,10,1,1,1
+S,2,8,9,full,0,15,5.050,4.890,5.541,5.351,4.919,6.012,-0.301,-0.661,0.079,10,1.0596,9.676,10.010,20,20,1,1,1
+S,2,8,9,first,0,15,4.548,3.317,4.889,3.937,3.797,5.340,-0.009,-1.212,0.570,8,1.0018,8.478,8.137,20,20,1,1,1
+S,2,8,9,middle,0,15,4.168,3.937,4.588,4.098,3.767,4.329,0.171,-0.201,0.321,7,0.9609,8.234,8.044,20,20,1,1,1
+S,2,8,9,last,0,15,3.617,3.216,4.248,4.037,2.845,4.809,0.011,-0.540,0.602,7,0.9966,7.434,7.924,20,20,1,1,1
+S,3,8,9,full,0,15,7.024,5.910,7.945,7.425,6.983,8.517,-0.792,-1.734,0.621,10,1.1212,13.135,13.115,30,30,1,1,1
+S,3,8,9,first,0,15,7.795,6.573,9.087,8.075,7.494,8.857,-0.972,-1.643,0.841,10,1.1233,13.606,13.797,30,30,1,1,1
+S,3,8,9,middle,0,15,5.841,5.391,6.021,5.631,4.809,6.972,0.091,-1.572,0.832,6,0.9846,11.080,11.020,30,30,1,1,1
+S,3,8,9,last,0,15,7.395,6.943,8.697,7.103,6.572,7.915,0.501,-0.622,1.303,5,0.9305,13.596,13.073,30,30,1,1,1
+S,8,8,9,full,0,15,16.121,14.907,16.842,18.524,17.012,19.056,-1.662,-4.118,-0.221,13,1.1080,30.990,34.227,80,80,1,1,1
+S,8,8,9,first,0,15,15.009,14.146,16.511,14.588,13.285,15.459,0.831,-0.520,2.426,7,0.9449,29.134,28.565,80,80,1,1,1
+S,8,8,9,middle,0,15,13.405,12.723,17.212,13.755,13.065,15.949,0.261,-1.032,1.314,7,0.9814,27.802,27.900,80,80,1,1,1
+S,8,8,9,last,0,15,14.758,14.006,15.610,14.617,14.278,16.290,0.402,-1.994,1.474,6,0.9728,29.877,30.026,80,80,1,1,1
+G-multi,1,8,9,full,0,15,575.880,570.139,578.816,575.580,567.304,578.165,-0.581,-3.267,1.712,8,1.0010,1725.706,1720.176,27,27,1,1,1
+G-multi,1,8,9,first,0,15,577.804,577.433,578.475,577.834,577.243,578.725,-0.201,-0.591,0.420,9,1.0003,1729.544,1729.264,27,27,1,1,1
+G-multi,1,8,9,middle,0,15,580.158,579.046,581.681,580.528,579.126,582.492,-0.090,-2.104,0.752,8,1.0002,1733.702,1737.599,27,27,1,1,1
+G-multi,1,8,9,last,0,15,579.016,577.463,581.471,578.515,577.523,580.670,-0.069,-1.593,3.878,8,1.0001,1733.631,1731.126,27,27,1,1,1
+G-multi,2,8,9,full,0,15,1161.088,1156.058,1163.281,1161.027,1154.746,1162.250,0.712,-5.190,5.601,6,0.9994,3472.213,3469.527,54,54,1,1,1
+G-multi,2,8,9,first,0,15,1161.348,1156.318,1163.492,1161.639,1158.703,1165.516,-0.822,-4.298,3.466,8,1.0007,3471.481,3468.947,54,54,1,1,1
+G-multi,2,8,9,middle,0,15,1159.445,1157.200,1160.026,1158.313,1156.920,1160.096,1.493,-0.651,3.327,6,0.9987,3467.934,3467.624,54,54,1,1,1
+G-multi,2,8,9,last,0,15,1162.420,1158.763,1164.274,1161.879,1158.403,1163.803,-0.451,-4.158,6.943,8,1.0004,3472.994,3472.874,54,54,1,1,1
+G-multi,3,8,9,full,0,15,1740.274,1729.854,1921.834,1737.388,1730.386,1744.212,6.282,-3.938,144.882,5,0.9964,5196.767,5198.940,81,81,1,1,1
+G-multi,3,8,9,first,0,15,1735.695,1730.836,1835.032,1736.347,1733.742,1748.068,0.000,-22.021,102.542,7,1.0000,5189.804,5195.885,81,81,1,1,1
+G-multi,3,8,9,middle,0,15,1733.912,1730.606,1735.445,1736.166,1731.417,1836.875,-5.370,-104.646,-1.403,12,1.0031,5190.735,5189.232,81,81,1,1,1
+G-multi,3,8,9,last,0,15,1732.970,1728.953,1736.386,1734.053,1732.840,1734.643,-0.361,-5.690,3.285,8,1.0002,5190.575,5189.723,81,81,1,1,1
+G-multi,8,8,9,full,0,15,4611.920,4602.643,4620.426,4608.113,4602.592,4620.295,3.306,-5.470,9.328,5,0.9993,13810.331,13797.548,216,216,1,1,1
+G-multi,8,8,9,first,0,15,4610.237,4606.740,4619.194,4611.679,4608.353,4622.139,-3.407,-12.463,4.098,8,1.0007,13816.985,13811.454,216,216,1,1,1
+G-multi,8,8,9,middle,0,15,4623.853,4614.184,4627.409,4619.223,4611.209,4634.933,2.174,-15.008,11.462,7,0.9995,13840.739,13841.541,216,216,1,1,1
+G-multi,8,8,9,last,0,15,4620.196,4616.970,4628.902,4621.808,4613.703,4624.804,1.062,-9.177,7.084,7,0.9998,13829.719,13834.197,216,216,1,1,1
+G-single,1,8,9,full,0,15,577.864,576.250,579.688,578.214,577.013,582.182,0.089,-6.060,2.435,7,0.9998,1729.144,1728.562,27,27,1,1,1
+G-single,1,8,9,first,0,15,579.406,576.071,582.853,578.756,577.413,579.788,0.650,-3.817,4.689,7,0.9989,1731.308,1729.804,27,27,1,1,1
+G-single,1,8,9,middle,0,15,578.896,576.782,580.940,578.014,576.592,579.658,-0.732,-2.636,2.304,8,1.0013,1726.808,1727.710,27,27,1,1,1
+G-single,1,8,9,last,0,15,578.765,576.411,581.972,579.667,577.143,584.667,-1.833,-4.568,1.183,9,1.0032,1729.222,1732.019,27,27,1,1,1
+O,1,8,9,full,1,15,1284.399,1273.629,1303.054,1287.325,1276.705,1298.686,5.821,-20.648,27.241,7,0.9954,3817.030,3819.023,27,27,1,1,1
+O,1,8,9,first,1,15,147.616,141.135,155.862,145.593,141.535,156.062,0.381,-4.798,7.745,7,0.9973,432.722,426.981,3,3,1,1,1
+O,1,8,9,middle,1,15,583.665,569.768,597.160,591.429,564.008,657.202,-0.752,-61.666,19.817,8,1.0011,1702.724,1751.675,12,12,1,1,1
+O,1,8,9,last,1,15,1186.776,1164.945,1223.154,1199.560,1156.860,1234.786,-12.784,-53.451,54.332,8,1.0108,3460.750,3474.107,24,24,1,1,1
+L-seq,1,8,9,full,0,15,9651.111,9476.353,9972.845,9789.591,9485.170,10164.935,-47.820,-359.194,154.199,9,1.0050,28491.387,28456.071,27,27,1,1,1
+L-seq,1,8,9,first,0,15,1953.163,1881.399,2086.663,1965.346,1869.436,2144.402,5.891,-63.569,93.645,7,0.9971,5664.484,5678.970,3,3,1,1,1
+L-seq,1,8,9,middle,0,15,4850.708,4786.377,4927.541,4841.530,4756.060,4941.077,58.650,-21.040,98.164,4,0.9878,14174.685,14112.719,12,12,1,1,1
+L-seq,1,8,9,last,0,15,8871.478,8690.930,8963.050,8705.627,8538.435,8851.902,115.427,-88.977,257.423,5,0.9870,25956.222,25554.408,24,24,1,1,1
+L-seq,2,8,9,full,0,15,19142.573,19053.536,19328.471,18998.413,18881.203,19345.614,63.338,-232.897,255.300,6,0.9967,57051.223,56546.936,54,54,1,1,1
+L-seq,2,8,9,first,0,15,3721.029,3656.949,3786.672,3741.147,3669.131,3804.245,22.954,-112.852,98.384,7,0.9938,10877.831,10880.588,6,6,1,1,1
+L-seq,2,8,9,middle,0,15,9599.153,9474.731,9848.071,9689.033,9539.862,9793.818,-40.036,-254.167,173.966,9,1.0041,28408.671,28435.872,24,24,1,1,1
+L-seq,2,8,9,last,0,15,17307.441,17099.181,17570.303,17256.556,17067.741,17462.432,127.820,-55.343,485.600,5,0.9926,51200.327,51088.097,48,48,1,1,1
+L-seq,3,8,9,full,0,15,28146.320,21448.246,29174.818,27886.812,18356.458,28693.787,-218.267,-705.403,1603.678,8,1.0077,82057.323,82665.975,81,81,1,1,1
+L-seq,3,8,9,first,0,15,5610.282,5526.234,5690.302,5646.771,5607.216,5704.469,-3.245,-155.119,76.845,8,1.0006,16554.728,16593.601,9,9,1,1,1
+L-seq,3,8,9,middle,0,15,14194.873,13293.853,14348.672,14229.248,14008.754,14284.221,6.573,-390.711,319.382,7,0.9995,41933.075,42146.799,36,36,1,1,1
+L-seq,3,8,9,last,0,15,25631.564,23938.117,26593.166,25595.907,22513.475,25975.279,23.675,-1957.090,1564.284,7,0.9991,74087.656,75921.384,72,72,1,1,1
+L-seq,8,8,9,full,0,15,77587.621,75743.532,80005.304,77179.276,75959.506,79757.276,181.601,-586.157,1539.825,4,0.9978,228025.333,228841.184,216,216,1,1,1
+L-seq,8,8,9,first,0,15,14996.346,14810.487,15465.990,14853.416,14665.905,15082.667,37.480,-61.305,464.631,5,0.9975,44615.006,44194.217,24,24,1,1,1
+L-seq,8,8,9,middle,0,15,37652.588,37399.184,37864.346,37826.696,37477.901,38024.336,62.758,-494.265,454.222,7,0.9983,112453.232,112451.259,96,96,1,1,1
+L-seq,8,8,9,last,0,15,68734.896,68432.430,69201.762,68643.233,68250.479,69313.081,329.486,-625.644,713.430,6,0.9952,204835.798,204439.055,192,192,1,1,1
+L-qdefer,1,8,9,full,0,15,40361.119,39692.415,41355.053,23774.510,23560.128,24591.753,16353.392,15822.636,17388.393,0,0.5880,119773.110,70345.586,75,51,1,1,1
+L-qdefer,1,8,9,first,0,15,19888.873,19686.884,19925.571,4221.418,3729.985,4364.937,15968.610,15297.301,16191.488,0,0.2075,58485.532,11543.701,30,6,1,1,1
+L-qdefer,1,8,9,middle,0,15,27979.568,27805.190,28394.596,12206.304,11868.510,12653.181,15891.004,15464.664,16058.048,0,0.4363,83087.865,35531.841,48,24,1,1,1
+L-qdefer,1,8,9,last,0,15,39322.672,38792.668,39772.535,23118.691,22727.296,23393.246,16065.372,15797.109,16459.210,0,0.5880,116352.735,68169.445,72,48,1,1,1
+L-cyc,1,3,4,full,0,15,2810.923,2703.711,2940.035,2759.185,2672.864,2812.024,56.668,0.099,240.871,3,0.9807,4855.998,4750.009,4,4,1,1,1
+L-cyc,1,3,4,first,0,15,3648.933,3618.186,3707.995,1864.147,1826.907,1894.884,1799.153,1678.668,1881.088,0,0.5122,5605.413,3774.339,4,3,1,1,1
+L-cyc,1,3,4,middle,0,15,2678.925,2622.429,2770.988,2745.489,2651.364,2758.804,-34.795,-92.884,106.862,8,1.0126,5471.634,5539.299,4,4,1,1,1
+L-cyc,1,3,4,last,0,15,2722.917,2650.642,2739.929,2629.331,2532.250,2731.984,36.991,2.353,194.885,3,0.9861,5484.759,5404.108,4,4,1,1,1
+L-cyc,1,6,7,full,0,15,3646.109,3579.334,3749.822,3693.027,3619.469,3732.551,-57.708,-128.942,78.937,9,1.0153,7463.328,7547.337,7,7,1,1,1
+L-cyc,1,6,7,first,0,15,4509.988,4433.946,4644.080,1945.890,1935.379,1982.559,2577.954,2480.792,2668.705,0,0.4292,8407.528,5701.514,7,5,1,1,1
+L-cyc,1,6,7,middle,0,15,3651.418,3611.813,3753.489,3701.131,3611.244,3719.717,35.707,-49.713,111.668,5,0.9902,8372.865,7403.803,7,6,1,1,1
+L-cyc,1,6,7,last,0,15,3699.949,3579.433,3747.038,3664.834,3578.552,3774.970,34.936,-242.866,82.896,7,0.9908,8296.368,8284.008,7,7,1,1,1
+TIMING_ROWS total=88 pairs=15
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=7.875 saved_q25_us=-122.119 ratio=0.9979 work_base=9 work_cand=9 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=44.141 saved_q25_us=-25.328 ratio=0.9879 work_base=9 work_cand=7 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=185.998 saved_q25_us=-1.654 ratio=0.9516 work_base=9 work_cand=8 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=82.854 saved_q25_us=-0.941 ratio=0.9785 work_base=9 work_cand=9 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=2 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-32.690 saved_q25_us=-220.483 ratio=1.0044 work_base=18 work_cand=18 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=2 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=113.944 saved_q25_us=-5.731 ratio=0.9844 work_base=18 work_cand=14 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=2 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=202.269 saved_q25_us=132.299 ratio=0.9731 work_base=18 work_cand=16 disposition=REDUCED
+VERDICT branch=L-cyc bs=2 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-73.137 saved_q25_us=-166.642 ratio=1.0096 work_base=18 work_cand=18 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=3 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-42.971 saved_q25_us=-335.619 ratio=1.0040 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=3 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=384.100 saved_q25_us=70.183 ratio=0.9657 work_base=27 work_cand=21 disposition=REDUCED
+VERDICT branch=L-cyc bs=3 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=185.106 saved_q25_us=43.480 ratio=0.9837 work_base=27 work_cand=24 disposition=REDUCED
+VERDICT branch=L-cyc bs=3 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=66.083 saved_q25_us=-179.719 ratio=0.9941 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=8 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=37.530 saved_q25_us=-246.252 ratio=0.9987 work_base=72 work_cand=72 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=8 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=935.727 saved_q25_us=564.446 ratio=0.9691 work_base=72 work_cand=56 disposition=REDUCED
+VERDICT branch=L-cyc bs=8 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=844.291 saved_q25_us=405.581 ratio=0.9718 work_base=72 work_cand=64 disposition=REDUCED
+VERDICT branch=L-cyc bs=8 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-364.619 saved_q25_us=-790.723 ratio=1.0120 work_base=72 work_cand=72 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=full filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=1.473 saved_q25_us=-0.360 ratio=0.9955 work_base=9 work_cand=9 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=first filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=63.459 saved_q25_us=60.374 ratio=0.8371 work_base=9 work_cand=7 disposition=REDUCED
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=middle filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=64.000 saved_q25_us=59.864 ratio=0.8356 work_base=9 work_cand=8 disposition=REDUCED
+VERDICT branch=L-cyc bs=1 depth=8 count=9 pattern=last filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=1.664 saved_q25_us=-0.962 ratio=0.9957 work_base=9 work_cand=9 disposition=NO_REDUCTION
+VERDICT branch=S bs=1 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.271 saved_q25_us=0.001 ratio=0.8148 work_base=10 work_cand=10 disposition=NO_REDUCTION
+VERDICT branch=S bs=1 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.121 saved_q25_us=-0.551 ratio=1.0542 work_base=10 work_cand=10 disposition=NO_REDUCTION
+VERDICT branch=S bs=1 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.191 saved_q25_us=-0.010 ratio=0.9291 work_base=10 work_cand=10 disposition=NO_REDUCTION
+VERDICT branch=S bs=1 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.020 saved_q25_us=-0.362 ratio=1.0078 work_base=10 work_cand=10 disposition=NO_REDUCTION
+VERDICT branch=S bs=2 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.301 saved_q25_us=-0.661 ratio=1.0596 work_base=20 work_cand=20 disposition=NO_REDUCTION
+VERDICT branch=S bs=2 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.009 saved_q25_us=-1.212 ratio=1.0018 work_base=20 work_cand=20 disposition=NO_REDUCTION
+VERDICT branch=S bs=2 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.171 saved_q25_us=-0.201 ratio=0.9609 work_base=20 work_cand=20 disposition=NO_REDUCTION
+VERDICT branch=S bs=2 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.011 saved_q25_us=-0.540 ratio=0.9966 work_base=20 work_cand=20 disposition=NO_REDUCTION
+VERDICT branch=S bs=3 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.792 saved_q25_us=-1.734 ratio=1.1212 work_base=30 work_cand=30 disposition=NO_REDUCTION
+VERDICT branch=S bs=3 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.972 saved_q25_us=-1.643 ratio=1.1233 work_base=30 work_cand=30 disposition=NO_REDUCTION
+VERDICT branch=S bs=3 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.091 saved_q25_us=-1.572 ratio=0.9846 work_base=30 work_cand=30 disposition=NO_REDUCTION
+VERDICT branch=S bs=3 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.501 saved_q25_us=-0.622 ratio=0.9305 work_base=30 work_cand=30 disposition=NO_REDUCTION
+VERDICT branch=S bs=8 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-1.662 saved_q25_us=-4.118 ratio=1.1080 work_base=80 work_cand=80 disposition=NO_REDUCTION
+VERDICT branch=S bs=8 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.831 saved_q25_us=-0.520 ratio=0.9449 work_base=80 work_cand=80 disposition=NO_REDUCTION
+VERDICT branch=S bs=8 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.261 saved_q25_us=-1.032 ratio=0.9814 work_base=80 work_cand=80 disposition=NO_REDUCTION
+VERDICT branch=S bs=8 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.402 saved_q25_us=-1.994 ratio=0.9728 work_base=80 work_cand=80 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=1 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.581 saved_q25_us=-3.267 ratio=1.0010 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=1 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.201 saved_q25_us=-0.591 ratio=1.0003 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=1 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.090 saved_q25_us=-2.104 ratio=1.0002 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=1 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.069 saved_q25_us=-1.593 ratio=1.0001 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=2 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.712 saved_q25_us=-5.190 ratio=0.9994 work_base=54 work_cand=54 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=2 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.822 saved_q25_us=-4.298 ratio=1.0007 work_base=54 work_cand=54 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=2 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=1.493 saved_q25_us=-0.651 ratio=0.9987 work_base=54 work_cand=54 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=2 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.451 saved_q25_us=-4.158 ratio=1.0004 work_base=54 work_cand=54 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=3 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=6.282 saved_q25_us=-3.938 ratio=0.9964 work_base=81 work_cand=81 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=3 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.000 saved_q25_us=-22.021 ratio=1.0000 work_base=81 work_cand=81 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=3 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-5.370 saved_q25_us=-104.646 ratio=1.0031 work_base=81 work_cand=81 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=3 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.361 saved_q25_us=-5.690 ratio=1.0002 work_base=81 work_cand=81 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=8 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=3.306 saved_q25_us=-5.470 ratio=0.9993 work_base=216 work_cand=216 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=8 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-3.407 saved_q25_us=-12.463 ratio=1.0007 work_base=216 work_cand=216 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=8 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=2.174 saved_q25_us=-15.008 ratio=0.9995 work_base=216 work_cand=216 disposition=NO_REDUCTION
+VERDICT branch=G-multi bs=8 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=1.062 saved_q25_us=-9.177 ratio=0.9998 work_base=216 work_cand=216 disposition=NO_REDUCTION
+VERDICT branch=G-single bs=1 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.089 saved_q25_us=-6.060 ratio=0.9998 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-single bs=1 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.650 saved_q25_us=-3.817 ratio=0.9989 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-single bs=1 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.732 saved_q25_us=-2.636 ratio=1.0013 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=G-single bs=1 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-1.833 saved_q25_us=-4.568 ratio=1.0032 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=O bs=1 depth=8 count=9 pattern=full filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=5.821 saved_q25_us=-20.648 ratio=0.9954 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=O bs=1 depth=8 count=9 pattern=first filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=0.381 saved_q25_us=-4.798 ratio=0.9973 work_base=3 work_cand=3 disposition=NO_REDUCTION
+VERDICT branch=O bs=1 depth=8 count=9 pattern=middle filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-0.752 saved_q25_us=-61.666 ratio=1.0011 work_base=12 work_cand=12 disposition=NO_REDUCTION
+VERDICT branch=O bs=1 depth=8 count=9 pattern=last filtered=1 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-12.784 saved_q25_us=-53.451 ratio=1.0108 work_base=24 work_cand=24 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=1 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-47.820 saved_q25_us=-359.194 ratio=1.0050 work_base=27 work_cand=27 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=1 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=5.891 saved_q25_us=-63.569 ratio=0.9971 work_base=3 work_cand=3 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=1 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=58.650 saved_q25_us=-21.040 ratio=0.9878 work_base=12 work_cand=12 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=1 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=115.427 saved_q25_us=-88.977 ratio=0.9870 work_base=24 work_cand=24 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=2 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=63.338 saved_q25_us=-232.897 ratio=0.9967 work_base=54 work_cand=54 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=2 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=22.954 saved_q25_us=-112.852 ratio=0.9938 work_base=6 work_cand=6 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=2 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-40.036 saved_q25_us=-254.167 ratio=1.0041 work_base=24 work_cand=24 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=2 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=127.820 saved_q25_us=-55.343 ratio=0.9926 work_base=48 work_cand=48 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=3 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-218.267 saved_q25_us=-705.403 ratio=1.0077 work_base=81 work_cand=81 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=3 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-3.245 saved_q25_us=-155.119 ratio=1.0006 work_base=9 work_cand=9 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=3 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=6.573 saved_q25_us=-390.711 ratio=0.9995 work_base=36 work_cand=36 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=3 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=23.675 saved_q25_us=-1957.090 ratio=0.9991 work_base=72 work_cand=72 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=8 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=181.601 saved_q25_us=-586.157 ratio=0.9978 work_base=216 work_cand=216 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=8 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=37.480 saved_q25_us=-61.305 ratio=0.9975 work_base=24 work_cand=24 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=8 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=62.758 saved_q25_us=-494.265 ratio=0.9983 work_base=96 work_cand=96 disposition=NO_REDUCTION
+VERDICT branch=L-seq bs=8 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=329.486 saved_q25_us=-625.644 ratio=0.9952 work_base=192 work_cand=192 disposition=NO_REDUCTION
+VERDICT branch=L-qdefer bs=1 depth=8 count=9 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=16353.392 saved_q25_us=15822.636 ratio=0.5880 work_base=75 work_cand=51 disposition=REDUCED
+VERDICT branch=L-qdefer bs=1 depth=8 count=9 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=15968.610 saved_q25_us=15297.301 ratio=0.2075 work_base=30 work_cand=6 disposition=REDUCED
+VERDICT branch=L-qdefer bs=1 depth=8 count=9 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=15891.004 saved_q25_us=15464.664 ratio=0.4363 work_base=48 work_cand=24 disposition=REDUCED
+VERDICT branch=L-qdefer bs=1 depth=8 count=9 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=16065.372 saved_q25_us=15797.109 ratio=0.5880 work_base=72 work_cand=48 disposition=REDUCED
+VERDICT branch=L-cyc bs=1 depth=3 count=4 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=56.668 saved_q25_us=0.099 ratio=0.9807 work_base=4 work_cand=4 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=3 count=4 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=1799.153 saved_q25_us=1678.668 ratio=0.5122 work_base=4 work_cand=3 disposition=REDUCED
+VERDICT branch=L-cyc bs=1 depth=3 count=4 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-34.795 saved_q25_us=-92.884 ratio=1.0126 work_base=4 work_cand=4 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=3 count=4 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=36.991 saved_q25_us=2.353 ratio=0.9861 work_base=4 work_cand=4 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=6 count=7 pattern=full filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=-57.708 saved_q25_us=-128.942 ratio=1.0153 work_base=7 work_cand=7 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=6 count=7 pattern=first filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=2577.954 saved_q25_us=2480.792 ratio=0.4292 work_base=7 work_cand=5 disposition=REDUCED
+VERDICT branch=L-cyc bs=1 depth=6 count=7 pattern=middle filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=35.707 saved_q25_us=-49.713 ratio=0.9902 work_base=7 work_cand=6 disposition=NO_REDUCTION
+VERDICT branch=L-cyc bs=1 depth=6 count=7 pattern=last filtered=0 state_equal=1 exchanges_ok=1 geometry_ok=1 saved_med_us=34.936 saved_q25_us=-242.866 ratio=0.9908 work_base=7 work_cand=7 disposition=NO_REDUCTION
+SUMMARY checks_passed=132 checks_failed=0 timing_cells=88 reduced=13 no_reduction=75 invalid=0
+CHECKS failures=0; RESULT: REJECT

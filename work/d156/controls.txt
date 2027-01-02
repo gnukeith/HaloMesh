@@ -1,0 +1,8 @@
+CONTROL_REJECTED wrong_rotation :: FAIL lane model matches reference order bitwise
+CONTROL_REJECTED wrong_reduce :: FAIL lane model matches reference order bitwise
+CONTROL_REJECTED no_d_margin :: FAIL adversarial tail-rounding dot inside bound
+CONTROL_REJECTED no_zero :: FAIL shortlist key canonicalizes signed zero
+CONTROL_REJECTED tie_ge :: FAIL overlapping interval not skipped
+CONTROL_REJECTED stale_honored :: FAIL stale-honored mutation must be rejected
+CONTROL_REJECTED addmain_pruned :: FAIL AddMain dot-only mutation must be rejected
+CONTROL_REJECTED sampled_pruned :: FAIL sampled-pruned mutation must be rejected

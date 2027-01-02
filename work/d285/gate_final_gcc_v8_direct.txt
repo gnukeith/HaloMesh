@@ -1,0 +1,196 @@
+file=bench_gcc.csv metric=direct_us comparison=v8->cand
+PASS bs=1 pat=0 0.9281->0.5518 ratio=0.5945
+PASS bs=1 pat=1 0.8805->0.5158 ratio=0.5858
+GATE rc=1 bs=1 pat=2 0.7796->0.8096 ratio=1.0384
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 0.7796 -> 0.8096  change -3.84% (95% CI -4.85% .. -1.74%, positive = better)
+      baseline noise (CV) 7.63%  min 0.76 max 1.032  |  candidate min 0.7891 max 0.9457
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+GATE rc=1 bs=1 pat=3 0.9187->0.9577 ratio=1.0425
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 0.9187 -> 0.9577  change -4.25% (95% CI -6.51% .. -3.27%, positive = better)
+      baseline noise (CV) 2.60%  min 0.8905 max 1.009  |  candidate min 0.9362 max 1.096
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=1 pat=4 0.8932->0.5462 ratio=0.6116
+PASS bs=2 pat=0 1.8568->1.1074 ratio=0.5964
+PASS bs=2 pat=1 1.8188->1.0893 ratio=0.5989
+GATE rc=1 bs=2 pat=2 1.6220->1.6742 ratio=1.0322
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 1.622 -> 1.674  change -3.22% (95% CI -4.05% .. -2.64%, positive = better)
+      baseline noise (CV) 6.74%  min 1.585 max 2.174  |  candidate min 1.637 max 2.234
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+GATE rc=1 bs=2 pat=3 1.7435->1.8092 ratio=1.0377
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 1.743 -> 1.809  change -3.77% (95% CI -4.62% .. -2.32%, positive = better)
+      baseline noise (CV) 13.77%  min 1.714 max 2.435  |  candidate min 1.761 max 2.65
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=2 pat=4 1.8240->1.4875 ratio=0.8155
+PASS bs=3 pat=0 2.6884->1.5698 ratio=0.5839
+PASS bs=3 pat=1 2.6814->1.6164 ratio=0.6028
+GATE rc=1 bs=3 pat=2 2.4459->2.5157 ratio=1.0285
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 2.446 -> 2.516  change -2.85% (95% CI -4.70% .. -1.24%, positive = better)
+      baseline noise (CV) 2.84%  min 2.402 max 2.691  |  candidate min 2.462 max 2.71
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=3 pat=3 2.7618->2.7876 ratio=1.0094
+PASS bs=3 pat=4 2.9238->2.5386 ratio=0.8683
+PASS bs=4 pat=0 3.5706->2.0867 ratio=0.5844
+PASS bs=4 pat=1 3.5701->2.1601 ratio=0.6051
+GATE rc=1 bs=4 pat=2 3.3690->3.4540 ratio=1.0252
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 3.369 -> 3.454  change -2.52% (95% CI -3.20% .. -1.89%, positive = better)
+      baseline noise (CV) 2.19%  min 3.305 max 3.701  |  candidate min 3.372 max 3.89
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+GATE rc=1 bs=4 pat=3 3.7336->3.8039 ratio=1.0188
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 3.734 -> 3.804  change -1.88% (95% CI -2.97% .. -0.54%, positive = better)
+      baseline noise (CV) 3.36%  min 3.637 max 4.349  |  candidate min 3.666 max 4.15
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=4 pat=4 3.6340->3.2814 ratio=0.9030
+PASS bs=5 pat=0 4.5148->2.7599 ratio=0.6113
+PASS bs=5 pat=1 4.4691->2.7295 ratio=0.6108
+GATE rc=1 bs=5 pat=2 3.9680->4.0616 ratio=1.0236
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 3.968 -> 4.062  change -2.36% (95% CI -2.88% .. -1.56%, positive = better)
+      baseline noise (CV) 1.89%  min 3.905 max 4.389  |  candidate min 3.998 max 4.417
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+GATE rc=1 bs=5 pat=3 4.5184->4.5994 ratio=1.0179
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 4.518 -> 4.599  change -1.79% (95% CI -2.63% .. -1.04%, positive = better)
+      baseline noise (CV) 2.01%  min 4.427 max 4.904  |  candidate min 4.532 max 4.894
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=5 pat=4 4.5440->4.2468 ratio=0.9346
+PASS bs=6 pat=0 5.5774->3.3604 ratio=0.6025
+PASS bs=6 pat=1 5.5112->3.3595 ratio=0.6096
+GATE rc=1 bs=6 pat=2 4.8561->5.0055 ratio=1.0308
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 4.856 -> 5.006  change -3.08% (95% CI -4.35% .. -1.56%, positive = better)
+      baseline noise (CV) 5.11%  min 4.739 max 6.02  |  candidate min 4.831 max 5.385
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+GATE rc=1 bs=6 pat=3 5.5183->5.6355 ratio=1.0212
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 5.518 -> 5.636  change -2.12% (95% CI -4.54% .. -0.23%, positive = better)
+      baseline noise (CV) 6.45%  min 5.341 max 7.159  |  candidate min 5.459 max 7.356
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=6 pat=4 5.5591->5.2492 ratio=0.9443
+PASS bs=7 pat=0 6.5680->4.0076 ratio=0.6102
+PASS bs=7 pat=1 6.4711->3.9025 ratio=0.6031
+GATE rc=1 bs=7 pat=2 5.5949->5.7137 ratio=1.0212
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 5.595 -> 5.714  change -2.12% (95% CI -5.59% .. -0.90%, positive = better)
+      baseline noise (CV) 7.93%  min 5.476 max 8.388  |  candidate min 5.557 max 7.558
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+INCONCLUSIVE bs=7 pat=3 6.5103->6.6066 ratio=1.0148 ['median 6.51 -> 6.607  change -1.48% (95% CI -2.78% .. +0.06%, positive = better)']
+PASS bs=7 pat=4 6.5864->6.1898 ratio=0.9398
+PASS bs=8 pat=0 7.5614->4.6604 ratio=0.6163
+PASS bs=8 pat=1 7.4017->4.4973 ratio=0.6076
+GATE rc=1 bs=8 pat=2 6.6629->6.7827 ratio=1.0180
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 6.663 -> 6.783  change -1.80% (95% CI -3.25% .. -0.26%, positive = better)
+      baseline noise (CV) 3.70%  min 6.349 max 7.788  |  candidate min 6.45 max 9.895
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+GATE rc=1 bs=8 pat=3 7.3444->7.4976 ratio=1.0209
+[Local workflow details omitted.]
+baseline:  a.jsonl (48 runs)
+candidate: b.jsonl (48 runs)
+
+FAIL  REGRESSED: us (lower is better)
+      median 7.344 -> 7.498  change -2.09% (95% CI -3.22% .. -0.65%, positive = better)
+      baseline noise (CV) 3.97%  min 7.195 max 8.77  |  candidate min 7.255 max 8.298
+
+RESULT: FAIL. Don't merge this as a speedup. Fix it, or report the regression with numbers.
+
+
+PASS bs=8 pat=4 7.5637->7.2412 ratio=0.9574
+worst median ratio (1.0424636538389982, 1, 3)

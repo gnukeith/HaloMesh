@@ -1,0 +1,136 @@
+d197 fork state path -- synthetic CPU host model, V geometry
+constants: layers=40 window=128 window_bytes=528 spec_batch_rows=576 slots=256
+== A. V constants, offsets, and compression-state equivalence ==
+  [PASS] A0 V geometry constants                              layers=40 window=128 bytes=528 rows=576 drafts=512 maxrows=513 slots=256 kvdim=512 comprows=576
+  [PASS] A1 ring size kSpecSnapWinBytes                       40*128*528=2703360
+  [PASS] A2 journal bytes kJournalBytes                       40*576*528=12165120
+  [PASS] A3 comp snapshot bytes                               3*4*512*4=24576
+  [PASS] A4 kSpecSnapCompSaveOff                              align256(12165120 + 256*24576) = 18456576
+  [PASS] A5 kSpecSnapBytes                                    =25534464 <= 26214400
+  [PASS] A6 page layout asserts                               320*288=92160 92160+320*68=113920
+  [PASS] A7 ring global offset slot 3                         ((3*40+2)*128+2)*528=8246304
+  [PASS] A8 journal offset layer 39 row 575 ends at kJournalBytes =(39*576+575)*528+528=12165120
+  [PASS] A9 comp snapshot offset slot_index 5                 offset=12288000 end=12312576
+  [PASS] A10 spec_comp_save gate(2) ends at kSpecSnapBytes    end=25534464
+  [PASS] A11 fork scratch fits reclaimed comp-save region     rec_off=18456576 child_off=18980864 max_records=1472
+  [PASS] A12 state update == last row of each parity          literal v_compression_state_update vs state_slices_from_rows, rows 0..8, starts 0/1/125/127
+  [PASS] A13 V restore clamp and valid_rows floor             clamp=128; spec_valid_rows(8,0)=1
+
+== B. exactness and contiguous vs scattered rollback matrix ==
+  case=first_reject             p0=200 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=4
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=4
+  case=last_reject              p0=200 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12369, 4616, 46752], [43522, 12369, 46752]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(205, 205, 203),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12369, 4616, 46752], [43522, 12369, 46752]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(205, 205, 203),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=4
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26409, 18656, 60792], [15426, 49809, 18656]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(205, 205, 202),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26409, 18656, 60792], [15426, 49809, 18656]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(205, 205, 202),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=4
+  case=full_accept              p0=200 C=1 S=4 kept=6
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([2993, 45129, 37376], [41899, 10746, 45129]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(206, 206, 203),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([2993, 45129, 37376], [41899, 10746, 45129]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(206, 206, 203),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=295680 v_comp=344064 v_pages=8900 v_launches=4
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([17033, 59169, 51416], [13803, 48186, 17033]),pos_tokens=(206, 206, 202),ring_slices=160  Vabs=comp_bytes=24576,eng_hist=([17033, 59169, 51416], [13803, 48186, 17033]),pos_tokens=(206, 206, 202),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=295680 v_comp=344064 v_pages=8900 v_launches=4
+  case=eos_trunk                p0=200 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=4
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=4
+  case=eos_first_suffix         p0=200 C=1 S=4 kept=3
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=359040 v_comp=258048 v_pages=8900 v_launches=4
+    w=B new=exact/exact  Vrow=comp_bytes=12288,eng_hist=([28000, 12353, 35200], [51400, 12353, 35200]),page_payload_bytes=3204,page_payload_records=9,pos_tokens=(203, 203, 202),ring_slices=40  Vabs=comp_bytes=12288,eng_hist=([28000, 12353, 35200], [51400, 12353, 35200]),page_payload_bytes=3204,page_payload_records=9,pos_tokens=(203, 203, 202),ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=359040 v_comp=258048 v_pages=8900 v_launches=4
+  case=trunk_mid_reject         p0=200 C=1 S=4 kept=1
+    w=A new=exact/exact  Vrow=page_payload_bytes=4984,page_payload_records=14  Vabs=page_payload_bytes=4984,page_payload_records=14,ring_slices=160  new_j=84480 new_ring=274560 new_comp=61440 new_pages=14596 new_launches=1  v_j=211200 v_ring=401280 v_comp=196608 v_pages=8900 v_launches=4
+    w=B new=exact/exact  Vrow=page_payload_bytes=4984,page_payload_records=14  Vabs=page_payload_bytes=4984,page_payload_records=14,ring_slices=160  new_j=84480 new_ring=274560 new_comp=61440 new_pages=14596 new_launches=1  v_j=211200 v_ring=401280 v_comp=196608 v_pages=8900 v_launches=4
+  case=seam120_first_reject     p0=120 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=6
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=6
+  case=seam120_last_reject      p0=120 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12321, 4568, 46704], [43474, 12321, 46704]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(125, 125, 123),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12321, 4568, 46704], [43474, 12321, 46704]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(125, 125, 123),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=6
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26361, 18608, 60744], [15378, 49761, 18608]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(125, 125, 122),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26361, 18608, 60744], [15378, 49761, 18608]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(125, 125, 122),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=1  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=6
+  case=seam126_first_reject     p0=126 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=exact  Vabs=ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=12460 new_launches=3  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=6
+    w=B new=exact/exact  Vrow=exact  Vabs=ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=12460 new_launches=3  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=6
+  case=seam126_last_reject      p0=126 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12305, 4552, 46688], [43458, 12305, 46688]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(131, 131, 129),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12305, 4552, 46688], [43458, 12305, 46688]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(131, 131, 129),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26345, 18592, 60728], [15362, 49745, 18592]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(131, 131, 128),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26345, 18592, 60728], [15362, 49745, 18592]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(131, 131, 128),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=5
+  case=seam127_first_reject     p0=127 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+  case=seam127_last_reject      p0=127 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12289, 4536, 46672], [43442, 12289, 46672]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(132, 132, 130),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12289, 4536, 46672], [43442, 12289, 46672]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(132, 132, 130),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=331776 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26329, 18576, 60712], [15346, 49729, 18576]),page_payload_bytes=356,page_payload_records=1,pos_tokens=(132, 132, 129),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26329, 18576, 60712], [15346, 49729, 18576]),page_payload_bytes=356,page_payload_records=1,pos_tokens=(132, 132, 129),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=331776 v_pages=8900 v_launches=5
+  case=seam128_first_reject     p0=128 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+  case=seam128_last_reject      p0=128 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12273, 4520, 46656], [43426, 12273, 46656]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(133, 133, 131),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12273, 4520, 46656], [43426, 12273, 46656]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(133, 133, 131),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26313, 18560, 60696], [15330, 49713, 18560]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(133, 133, 130),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26313, 18560, 60696], [15330, 49713, 18560]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(133, 133, 130),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=5
+  case=seam255_first_reject     p0=255 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+  case=seam255_last_reject      p0=255 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12257, 4504, 46640], [43410, 12257, 46640]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(260, 260, 258),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12257, 4504, 46640], [43410, 12257, 46640]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(260, 260, 258),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=331776 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26297, 18544, 60680], [15314, 49697, 18544]),page_payload_bytes=356,page_payload_records=1,pos_tokens=(260, 260, 257),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26297, 18544, 60680], [15314, 49697, 18544]),page_payload_bytes=356,page_payload_records=1,pos_tokens=(260, 260, 257),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=331776 v_pages=8900 v_launches=5
+  case=seam256_first_reject     p0=256 C=1 S=4 kept=2
+    w=A new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=page_payload_bytes=3560,page_payload_records=10  Vabs=page_payload_bytes=3560,page_payload_records=10,ring_slices=160  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=380160 v_comp=245760 v_pages=8900 v_launches=5
+  case=seam256_last_reject      p0=256 C=1 S=4 kept=5
+    w=A new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([12241, 4488, 46624], [43394, 12241, 46624]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(261, 261, 259),ring_slices=80  Vabs=comp_bytes=24576,eng_hist=([12241, 4488, 46624], [43394, 12241, 46624]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(261, 261, 259),ring_slices=80  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=5
+    w=B new=exact/exact  Vrow=comp_bytes=24576,eng_hist=([26281, 18528, 60664], [15298, 49681, 18528]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(261, 261, 258),ring_slices=120  Vabs=comp_bytes=24576,eng_hist=([26281, 18528, 60664], [15298, 49681, 18528]),page_payload_bytes=1424,page_payload_records=4,pos_tokens=(261, 261, 258),ring_slices=120  new_j=84480 new_ring=295680 new_comp=73728 new_pages=16020 new_launches=2  v_j=211200 v_ring=316800 v_comp=307200 v_pages=8900 v_launches=5
+  case=cancellation             p0=200 C=1 S=4 kept=0
+    w=A new=exact/exact  Vrow=page_payload_bytes=5340,page_payload_records=15  Vabs=page_payload_bytes=5340,page_payload_records=15,ring_slices=160  new_j=84480 new_ring=253440 new_comp=49152 new_pages=14240 new_launches=1  v_j=211200 v_ring=422400 v_comp=172032 v_pages=8900 v_launches=1
+    w=B new=exact/exact  Vrow=page_payload_bytes=5340,page_payload_records=15  Vabs=page_payload_bytes=5340,page_payload_records=15,ring_slices=160  new_j=84480 new_ring=253440 new_comp=49152 new_pages=14240 new_launches=1  v_j=211200 v_ring=422400 v_comp=172032 v_pages=8900 v_launches=1
+  case=all_lost                 p0=200 C=1 S=4 kept=0
+    w=A new=exact/exact  Vrow=page_payload_bytes=5340,page_payload_records=15  Vabs=page_payload_bytes=5340,page_payload_records=15,ring_slices=160  new_j=84480 new_ring=253440 new_comp=49152 new_pages=14240 new_launches=1  v_j=211200 v_ring=422400 v_comp=172032 v_pages=8900 v_launches=1
+    w=B new=exact/exact  Vrow=page_payload_bytes=5340,page_payload_records=15  Vabs=page_payload_bytes=5340,page_payload_records=15,ring_slices=160  new_j=84480 new_ring=253440 new_comp=49152 new_pages=14240 new_launches=1  v_j=211200 v_ring=422400 v_comp=172032 v_pages=8900 v_launches=1
+  [PASS] B1 new scattered path exact on all fork/EOS/seam/cancel/lost cases 40 states checked, failures=0
+  [PASS] B2 common-prefix invariants hold on every new-path case prefix eval+final checked 40/40
+  [PASS] B3 V contiguous row-pos path fails fork cases        38/40 states mismatch
+  [PASS] B4 V contiguous abs-pos path fails fork cases (journal/sibling) 40/40 states mismatch
+  [PASS] B5 kept=0 cancellation/all-lost equals parent exactly (new) all kept=0 records exact
+
+== C. counted state-path cost: contiguous V vs fork suffix path ==
+  -- trunk-length sweep (S=4, p0=200, full_accept kept=T+S): journal depends on S only --
+  C=0 trunk_rows=1 R=9 rows | V journal entries=9 bytes=190080 | new journal entries=4 bytes=84480 | ratio=2.25x | new exact=True V exact=False
+  C=1 trunk_rows=2 R=10 rows | V journal entries=10 bytes=211200 | new journal entries=4 bytes=84480 | ratio=2.50x | new exact=True V exact=False
+  C=2 trunk_rows=3 R=11 rows | V journal entries=11 bytes=232320 | new journal entries=4 bytes=84480 | ratio=2.75x | new exact=True V exact=False
+  [PASS] C1 new journal bytes depend only on sibling-private S, not trunk C C=0,1,2 all S=4 journal=84480 B; V grows 190080/211200/232320 B
+
+  -- base shape p0=200 C=1 S=4 (R=10 rows, T=2 trunk, S=4 private suffix) --
+  case               kept |   VjSaveW      VrgW      VcpB      VpgB   Vcp   Vln      VwrB     VmvdB |   NjSaveW      NrgW      NcpB      NpgB   Ncp   Nln      NwrB     NmvdB | ratio
+  first_reject       2    |    211200    380160    245760      8900     2     4    821444   1226184 |     84480    295680     73728     16020     0     1    469908    645992 | 1.90x
+  last_reject        5    |    211200    316800    307200      8900     2     4    782660   1160904 |     84480    295680     73728     16020     0     1    469908    580496 | 2.00x
+  full_accept        6    |    211200    295680    344064      8900     2     4    786116   1155528 |     84480    295680     73728     16020     0     1    469908    557952 | 2.07x
+  eos_trunk          2    |    211200    380160    245760      8900     2     4    821444   1226184 |     84480    295680     73728     16020     0     1    469908    645992 | 1.90x
+  eos_first_suffix   3    |    211200    359040    258048      8900     2     4    800324   1196232 |     84480    295680     73728     16020     0     1    469908    624516 | 1.92x
+  trunk_mid_reject   1    |    211200    401280    196608      8900     2     4    805700   1219272 |     84480    274560     61440     14596     0     1    435076    611160 | 2.00x
+  cancellation       0    |    211200    422400    172032      8900     2     1    814532   1236936 |     84480    253440     49152     14240     0     1    401312    577396 | 2.14x
+  all_lost           0    |    211200    422400    172032      8900     2     1    814532   1236936 |     84480    253440     49152     14240     0     1    401312    577396 | 2.14x
+  [PASS] C2 new path cost independent of which child wins (deterministic slot writes) winner A/B same bytes and launches across 20 cases
+
+== D. negative controls and falsification ==
+  [PASS] D1 V row-indexed journal saves sibling A into B's slot (not pre-step) journal[B row 3 layer0]==A:True !=pre:True; Vabs mismatch=comp_bytes=24576,eng_hist=([31009, 7609, 65392], [4379, 38762, 7609]),page_payload_bytes=3560,page_payload_records=10,pos_tokens=(206, 206, 203),ring_slices=80
+  [PASS] D2 new first-touch journal equals pre-step, not sibling; state exact jrow=0 ==pre:True !=A:True exact:True
+  [PASS] D3 promotion of A after sibling B wrote has zero B leakage at suffix leaked slots=0
+  [PASS] D4 stale per-step journal map reuse is detected      clean exact=True stale mismatch=ring_slices=160
+  [PASS] D5 suffix offset ignoring C overwrites committed common trunk (detected) bug mismatch=ring_slices=240
+  [PASS] D6 V row-span SpecPages over-counts and reads past page table over=32768/1048576 positions, OOB=9, table=8192
+  [PASS] D7 V spec_valid_rows(rows,0)=1 advances processed with 0 emitted processed=(201, 200) emitted_tokens=None(unchanged) pos_tokens=(201, 200, 200)
+  [PASS] D8 dirty workspace reuse across steps                3 consecutive steps exact
+
+== E. worst-case measured (S=127 R=255, S=287 R=575) and analytic bound ==
+  S=127 w=A first_reject kept=1   R=255 | new: jSave=2682240 ringW=8067840 compW=61440 pgRec=390532 pages 1/1 copies=0 launches=3 wr=11202052 mvd=16729588 | V: jSave=5385600 ringW=8088960 compW=3207168 pgRec=227484 copies=2 launches=8 wr=16896924 mvd=24998184 | V exact=False
+  S=127 w=A full_accept  kept=128 R=255 | new: jSave=2682240 ringW=8067840 compW=73728 pgRec=454612 pages 1/0 copies=0 launches=2 wr=11278420 mvd=14074232 | V: jSave=5385600 ringW=8067840 compW=6352896 pgRec=227484 copies=2 launches=7 wr=18460956 mvd=28101672 | V exact=False
+  S=127 w=A all_lost     kept=0   R=255 | new: jSave=2682240 ringW=8046720 compW=49152 pgRec=390176 pages 1/1 copies=0 launches=3 wr=11168288 mvd=16695824 | V: jSave=5385600 ringW=8088960 compW=3182592 pgRec=227484 copies=2 launches=5 wr=16884636 mvd=24973608 | V exact=False
+  S=127 w=B first_reject kept=1   R=255 | new: jSave=2682240 ringW=8067840 compW=61440 pgRec=390532 pages 1/1 copies=0 launches=3 wr=11202052 mvd=16729588 | V: jSave=5385600 ringW=8088960 compW=3207168 pgRec=227484 copies=2 launches=8 wr=16896924 mvd=24998184 | V exact=False
+  S=127 w=B full_accept  kept=128 R=255 | new: jSave=2682240 ringW=8067840 compW=73728 pgRec=454612 pages 1/0 copies=0 launches=2 wr=11278420 mvd=14074232 | V: jSave=5385600 ringW=8067840 compW=6352896 pgRec=227484 copies=2 launches=7 wr=18460956 mvd=28101672 | V exact=False
+  S=127 w=B all_lost     kept=0   R=255 | new: jSave=2682240 ringW=8046720 compW=49152 pgRec=390176 pages 1/1 copies=0 launches=3 wr=11168288 mvd=16695824 | V: jSave=5385600 ringW=8088960 compW=3182592 pgRec=227484 copies=2 launches=5 wr=16884636 mvd=24973608 | V exact=False
+  S=287 w=A first_reject kept=1   R=575 | new: jSave=2703360 ringW=14826240 compW=61440 pgRec=817732 pages 2/2 copies=0 launches=5 wr=18408772 mvd=24099832 | V: jSave=12144000 ringW=14847360 compW=7139328 pgRec=512284 copies=2 launches=14 wr=34630684 mvd=49490356 | V exact=False
+  S=287 w=A full_accept  kept=288 R=575 | new: jSave=2703360 ringW=14826240 compW=73728 pgRec=1024212 pages 2/0 copies=0 launches=3 wr=18627540 mvd=21586876 | V: jSave=12144000 ringW=14847360 compW=14217216 pgRec=512284 copies=2 launches=12 wr=38181916 mvd=56568244 | V exact=False
+  S=287 w=A all_lost     kept=0   R=575 | new: jSave=2703360 ringW=14826240 compW=49152 pgRec=817376 pages 2/2 copies=0 launches=5 wr=18396128 mvd=24108308 | V: jSave=12144000 ringW=14847360 compW=7114752 pgRec=512284 copies=2 launches=11 wr=34618396 mvd=49465780 | V exact=False
+  S=287 w=B first_reject kept=1   R=575 | new: jSave=2703360 ringW=14826240 compW=61440 pgRec=817732 pages 2/2 copies=0 launches=5 wr=18408772 mvd=24099832 | V: jSave=12144000 ringW=14847360 compW=7139328 pgRec=512284 copies=2 launches=14 wr=34630684 mvd=49490356 | V exact=False
+  S=287 w=B full_accept  kept=288 R=575 | new: jSave=2703360 ringW=14826240 compW=73728 pgRec=1024212 pages 2/0 copies=0 launches=3 wr=18627540 mvd=21586876 | V: jSave=12144000 ringW=14847360 compW=14217216 pgRec=512284 copies=2 launches=12 wr=38181916 mvd=56568244 | V exact=False
+  S=287 w=B all_lost     kept=0   R=575 | new: jSave=2703360 ringW=14826240 compW=49152 pgRec=817376 pages 2/2 copies=0 launches=5 wr=18396128 mvd=24108308 | V: jSave=12144000 ringW=14847360 compW=7114752 pgRec=512284 copies=2 launches=11 wr=34618396 mvd=49465780 | V exact=False
+  [PASS] E1 measured S=127 (R=255) and S=287 (R=575) worst cases exact for both winners first_reject/full_accept/all_lost, 128 ring slots, 12 runs
+  analytic S=287: R=575 rows = kSpecBatchRows-1; journal V=12144000 B vs new=2703360 B (4.49x);
+    comp save V=7065600 B vs new eval+promote<=73728 B (95.8x); ring writes V<=14847360 B vs new<=14826240 B (1.001x);
+    fork record journal max=722 records=257032 B <= 524288 B; whole-page COW 2 children x 3 pages= 683520 B;
+    V worst launches: 1 ring restore + 3 comp replay + page store(u32); new: 1 ring scatter + page store(u32) only for changed pages; comp copies 2->0.
+  [PASS] E2 analytic worst bounds fit workspace and beat V    records=257032 B<=524288; journal 4.49x; comp 95.8x; ring 1.001x
+
+CHECKS total=31 failures=0
+result_sha256=7c6ca69e231be2dbb155bba2523bce7e4667bab37f0ba7833eaad7017cf91ead

@@ -1,0 +1,44 @@
+D176 routed W2 split math challenge
+g++: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+clang++: clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+cross_compiler_identical=yes
+ENV binary32 RNE denormals=on
+CERT W1_fp32_3group row=0
+  terms g0=3f808000 g2=00000000 g76=33800000 g80=00000000 g82=33800000 g156=00000000
+  wave lanes 3f808000 00000000 33800000 00000000 33800000 00000000 00000000 00000000
+  wave v0=3f808000 v1=00000000 v2=33800000 v3=00000000 z=3f808000 seq=3f808000
+  rank y0=3f808000 y1=34000000 y2=00000000 fp32_sum=3f808001/3f808001/3f808001
+  bf16 canonical_fp32=3f80 fp32sum_r0=3f81 bf16part_r0=3f80
+  canonical_wave_fp32_to_bf16=3f80 canonical_seq_fp32_to_bf16=3f80
+CERT W2_bf16_2group row=0
+  terms g0=3f808000 g2=00000000 g76=3b800000 g80=00000000 g82=00000000 g156=00000000
+  wave lanes 3f808000 00000000 00000000 00000000 3b800000 00000000 00000000 00000000
+  wave v0=3f810000 v1=00000000 v2=00000000 v3=00000000 z=3f810000 seq=3f810000
+  rank y0=3f808000 y1=3b800000 y2=00000000 fp32_sum=3f810000/3f810000/3f810000
+  bf16 canonical_fp32=3f81 fp32sum_r0=3f81 bf16part_r0=3f80
+  canonical_wave_fp32_to_bf16=3f81 canonical_seq_fp32_to_bf16=3f81
+CERT W3_all3_ranks row=0
+  terms g0=00000000 g2=3f808000 g76=00000000 g80=33800000 g82=00000000 g156=33800000
+  wave lanes 33800000 00000000 3f808000 00000000 33800000 00000000 00000000 00000000
+  wave v0=34000000 v1=00000000 v2=3f808000 v3=00000000 z=3f808001 seq=3f808000
+  rank y0=3f808000 y1=33800000 y2=33800000 fp32_sum=3f808000/3f808000/3f808001
+  bf16 canonical_fp32=3f81 fp32sum_r0=3f80 bf16part_r0=3f80
+  canonical_wave_fp32_to_bf16=3f81 canonical_seq_fp32_to_bf16=3f80
+WIRE ordered_seq_chain_fp32_to_bf16             msgs= 4 payload=  18432 header=  96 total=  18528 sent_r0=  6168 sent_r1=  6168 sent_r2=  6192
+WIRE ordered_wave_chain_fp32_to_bf16            msgs= 4 payload= 104448 header=  96 total= 104544 sent_r0= 49176 sent_r1= 49176 sent_r2=  6192
+WIRE naive_fp32_all2all                         msgs= 6 payload=  36864 header= 144 total=  37008 sent_r0= 12336 sent_r1= 12336 sent_r2= 12336
+WIRE naive_fp32_ring                            msgs=12 payload=  24576 header= 288 total=  24864 sent_r0=  8288 sent_r1=  8288 sent_r2=  8288
+WIRE naive_fp32_gather_bcast_bf16               msgs= 4 payload=  18432 header=  96 total=  18528 sent_r0=  6192 sent_r1=  6168 sent_r2=  6168
+WIRE naive_fp32_gather_bcast_fp32               msgs= 4 payload=  24576 header=  96 total=  24672 sent_r0= 12336 sent_r1=  6168 sent_r2=  6168
+WIRE naive_bf16_all2all                         msgs= 6 payload=  18432 header= 144 total=  18576 sent_r0=  6192 sent_r1=  6192 sent_r2=  6192
+WIRE naive_bf16_ring                            msgs=12 payload=  12288 header= 288 total=  12576 sent_r0=  4192 sent_r1=  4192 sent_r2=  4192
+WIRE naive_bf16_gather_bcast                    msgs= 4 payload=  12288 header=  96 total=  12384 sent_r0=  6192 sent_r1=  3096 sent_r2=  3096
+WIRE central_terms_fp32_owner_only              msgs= 2 payload= 915456 header=  48 total= 915504 sent_r0=     0 sent_r1=460824 sent_r2=454680
+WIRE central_terms_fp32_then_bf16_bcast         msgs= 4 payload= 921600 header=  96 total= 921696 sent_r0=  6192 sent_r1=460824 sent_r2=454680
+EQUALITY cases zero=1 one_group=66 two_group_pairs=3024 fp32_partial_tree_independent_under_3_terms
+SIGNED_ZERO_WITNESS native_dense=80000000 native_sparse=80000000 zero_fill=00000000
+RANDOM trials=32 active_rows=64 fp32_sum_mismatch_vs_wave=42 vs_seq=54 bf16_part_mismatch_vs_wave=26 vs_seq=26
+PASS all d176 checks
+MUTATION 1 CAUGHT ordered_seq_chain row0=3f808001 canonical_seq=3f808000
+MUTATION 2 CAUGHT ordered_wave_chain row0=3f808001 canonical_wave=3f808000
+MUTATION 3 CAUGHT bf16_partial_equals=3f81 canonical=3f81

@@ -1,0 +1,79 @@
+hazards non-zero: [('q06-no-retire-panel', 'routed F r16 padded tailK /full', 3), ('q06-no-retire-panel', 'routed F r16 padded tailK /tail', 3), ('q06-no-retire-panel', 'routed F r32 padded split /full', 117), ('q06-no-retire-panel', 'routed F r32 padded split /tail', 117), ('q06-no-retire-panel', 'routed S r16 padded wide1 /full', 78)]
+assertion failures: 0
+
+== selected per-tile work + payload bytes ==
+
+routed F r32 padded split /full
+ stock len2 rows[32, 32] panel= 350720B act= 348160B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar= 80.0 wmmaOps=640.0 jobs= 9.0 unpack= 0.0
+ q05   len2 rows[32, 32] panel= 350720B act= 348160B fetch= 163840B stagePl= 80.0 stageW= 80.0 fetchW= 40.0 bar= 81.0 wmmaOps=640.0 jobs=48.0 unpack= 0.0
+ q06   len2 rows[32, 32] panel= 175360B act= 348160B fetch= 163840B stagePl= 40.0 stageW= 40.0 fetchW= 40.0 bar= 81.0 wmmaOps=640.0 jobs= 9.0 unpack= 0.0
+
+routed F r32 padded split /tail
+ stock len2 rows[32, 13] panel= 350720B act= 348160B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar= 80.0 wmmaOps=640.0 jobs= 9.0 unpack= 0.0
+ q05   len2 rows[32, 13] panel= 350720B act= 348160B fetch= 163840B stagePl= 80.0 stageW= 80.0 fetchW= 40.0 bar= 81.0 wmmaOps=640.0 jobs=47.5 unpack= 0.0
+ q06   len2 rows[32, 13] panel= 175360B act= 348160B fetch= 163840B stagePl= 40.0 stageW= 40.0 fetchW= 40.0 bar= 81.0 wmmaOps=640.0 jobs= 8.5 unpack= 0.0
+
+routed S r32 padded wide2 /full
+ stock len2 rows[32, 32] panel= 349440B act= 348160B fetch= 327680B stagePl= 40.0 stageW= 80.0 fetchW= 80.0 bar= 79.0 wmmaOps=2560.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[32, 32] panel= 349440B act= 348160B fetch= 163840B stagePl= 40.0 stageW= 80.0 fetchW= 40.0 bar= 79.5 wmmaOps=2560.0 jobs= 8.0 unpack= 0.0
+ q06   len2 rows[32, 32] panel= 174720B act= 348160B fetch= 163840B stagePl= 20.0 stageW= 40.0 fetchW= 40.0 bar= 79.5 wmmaOps=2560.0 jobs= 8.0 unpack= 0.0
+
+routed S r32 padded wide2 /tail
+ stock len2 rows[32, 13] panel= 349440B act= 348160B fetch= 327680B stagePl= 40.0 stageW= 80.0 fetchW= 80.0 bar= 79.0 wmmaOps=2560.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[32, 13] panel= 349440B act= 348160B fetch= 163840B stagePl= 40.0 stageW= 80.0 fetchW= 40.0 bar= 79.5 wmmaOps=2560.0 jobs= 7.5 unpack= 0.0
+ q06   len2 rows[32, 13] panel= 174720B act= 348160B fetch= 163840B stagePl= 20.0 stageW= 40.0 fetchW= 40.0 bar= 79.5 wmmaOps=2560.0 jobs= 7.5 unpack= 0.0
+
+routed F r64 padded phased /full
+ stock len2 rows[64, 64] panel= 350720B act= 696320B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar=159.0 wmmaOps=1280.0 jobs=17.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel= 350720B act= 696320B fetch= 163840B stagePl= 80.0 stageW= 80.0 fetchW= 40.0 bar=159.5 wmmaOps=1280.0 jobs=56.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel= 350720B act= 696320B fetch= 163840B stagePl= 80.0 stageW= 80.0 fetchW= 40.0 bar=159.5 wmmaOps=1280.0 jobs=17.0 unpack= 0.0
+
+routed F r64 padded phased tailK /full
+ stock len2 rows[64, 64] panel=  17536B act=  34816B fetch=  16384B stagePl=  4.0 stageW=  4.0 fetchW=  4.0 bar=  7.0 wmmaOps= 40.0 jobs=17.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel=  17536B act=  34816B fetch=   8192B stagePl=  4.0 stageW=  4.0 fetchW=  2.0 bar=  7.5 wmmaOps= 40.0 jobs=18.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel=  17536B act=  34816B fetch=   8192B stagePl=  4.0 stageW=  4.0 fetchW=  2.0 bar=  7.5 wmmaOps= 40.0 jobs=17.0 unpack= 0.0
+
+routed F r64 padded phased tailK /tail
+ stock len2 rows[64, 37] panel=  17536B act=  34816B fetch=  16384B stagePl=  4.0 stageW=  4.0 fetchW=  4.0 bar=  7.0 wmmaOps= 40.0 jobs=17.0 unpack= 0.0
+ q05   len2 rows[64, 37] panel=  17536B act=  34816B fetch=   8192B stagePl=  4.0 stageW=  4.0 fetchW=  2.0 bar=  7.5 wmmaOps= 40.0 jobs=18.0 unpack= 0.0
+ q06   len2 rows[64, 37] panel=  17536B act=  34816B fetch=   8192B stagePl=  4.0 stageW=  4.0 fetchW=  2.0 bar=  7.5 wmmaOps= 40.0 jobs=17.0 unpack= 0.0
+
+routed S r64 padded /full
+ stock len2 rows[64, 64] panel= 175360B act= 696320B fetch= 163840B stagePl= 40.0 stageW= 40.0 fetchW= 40.0 bar= 79.0 wmmaOps=640.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel= 175360B act= 696320B fetch=  81920B stagePl= 40.0 stageW= 40.0 fetchW= 20.0 bar= 79.5 wmmaOps=640.0 jobs= 8.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel=  87680B act= 696320B fetch=  81920B stagePl= 20.0 stageW= 20.0 fetchW= 20.0 bar= 79.5 wmmaOps=640.0 jobs= 8.0 unpack= 0.0
+
+routed F r64 padded u2 /full
+ stock len2 rows[64, 64] panel=  17536B act=  34816B fetch=  16384B stagePl=  4.0 stageW=  4.0 fetchW=  4.0 bar=  7.0 wmmaOps= 40.0 jobs=17.0 unpack= 4.0
+ q05   len2 rows[64, 64] panel=  17536B act=  34816B fetch=   8192B stagePl=  4.0 stageW=  4.0 fetchW=  2.0 bar=  7.5 wmmaOps= 40.0 jobs=18.0 unpack= 4.0
+ q06   len2 rows[64, 64] panel=  17536B act=  34816B fetch=   8192B stagePl=  4.0 stageW=  4.0 fetchW=  2.0 bar=  7.5 wmmaOps= 40.0 jobs=17.0 unpack= 4.0
+
+shared F r64 padded rowtail /full
+ stock len2 rows[64, 64] panel=  26304B act=  26112B fetch=  24576B stagePl=  6.0 stageW=  6.0 fetchW=  6.0 bar=  5.0 wmmaOps= 40.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel=  26304B act=  26112B fetch=  12288B stagePl=  6.0 stageW=  6.0 fetchW=  3.0 bar=  5.5 wmmaOps= 40.0 jobs= 8.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel=  13152B act=  26112B fetch=  12288B stagePl=  3.0 stageW=  3.0 fetchW=  3.0 bar=  5.5 wmmaOps= 40.0 jobs= 8.0 unpack= 0.0
+
+shared F r64 padded rowtail /tail
+ stock len2 rows[64, 1]  panel=  26304B act=  26112B fetch=  24576B stagePl=  6.0 stageW=  6.0 fetchW=  6.0 bar=  5.0 wmmaOps= 40.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[64, 1]  panel=  26304B act=  26112B fetch=  12288B stagePl=  6.0 stageW=  6.0 fetchW=  3.0 bar=  5.5 wmmaOps= 40.0 jobs= 4.5 unpack= 0.0
+ q06   len2 rows[64, 1]  panel=  13152B act=  26112B fetch=  12288B stagePl=  3.0 stageW=  3.0 fetchW=  3.0 bar=  5.5 wmmaOps= 40.0 jobs= 4.5 unpack= 0.0
+
+shared F r64 padded full /full
+ stock len2 rows[64, 64] panel= 701440B act= 696320B fetch= 655360B stagePl=160.0 stageW=160.0 fetchW=160.0 bar=159.0 wmmaOps=1280.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel= 701440B act= 696320B fetch= 327680B stagePl=160.0 stageW=160.0 fetchW= 80.0 bar=159.5 wmmaOps=1280.0 jobs= 8.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel= 350720B act= 696320B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar=159.5 wmmaOps=1280.0 jobs= 8.0 unpack= 0.0
+
+shared F r64 padded full /tail
+ stock len2 rows[64, 64] panel= 701440B act= 696320B fetch= 655360B stagePl=160.0 stageW=160.0 fetchW=160.0 bar=159.0 wmmaOps=1280.0 jobs= 8.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel= 701440B act= 696320B fetch= 327680B stagePl=160.0 stageW=160.0 fetchW= 80.0 bar=159.5 wmmaOps=1280.0 jobs= 8.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel= 350720B act= 696320B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar=159.5 wmmaOps=1280.0 jobs= 8.0 unpack= 0.0
+
+shared S r64 padded rowtail /full
+ stock len2 rows[64, 64] panel= 350720B act= 696320B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar=159.0 wmmaOps=640.0 jobs= 0.0 unpack= 0.0
+ q05   len2 rows[64, 64] panel= 350720B act= 696320B fetch= 163840B stagePl= 80.0 stageW= 80.0 fetchW= 40.0 bar=159.5 wmmaOps=640.0 jobs= 0.0 unpack= 0.0
+ q06   len2 rows[64, 64] panel= 175360B act= 696320B fetch= 163840B stagePl= 40.0 stageW= 40.0 fetchW= 40.0 bar=159.5 wmmaOps=640.0 jobs= 0.0 unpack= 0.0
+
+shared S r64 padded rowtail /tail
+ stock len2 rows[64, 1]  panel= 350720B act= 696320B fetch= 327680B stagePl= 80.0 stageW= 80.0 fetchW= 80.0 bar=159.0 wmmaOps=640.0 jobs= 0.0 unpack= 0.0
+ q05   len2 rows[64, 1]  panel= 350720B act= 696320B fetch= 163840B stagePl= 80.0 stageW= 80.0 fetchW= 40.0 bar=159.5 wmmaOps=640.0 jobs= 0.0 unpack= 0.0
+ q06   len2 rows[64, 1]  panel= 175360B act= 696320B fetch= 163840B stagePl= 40.0 stageW= 40.0 fetchW= 40.0 bar=159.5 wmmaOps=640.0 jobs= 0.0 unpack= 0.0

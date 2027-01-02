@@ -1,0 +1,216 @@
+=== SECTION 1: PINS AND SOURCE-EXTRACTED FACTS ===
+Y20_CANDIDATE_DSPINE2_SHA256_EXPECTED=32d1685fa78009bb1aa58cce11a5be99acf3ba224972db52615ec23366c75c10
+Y20_BASE_V_DSPINE2_SHA256_EXPECTED=6484628161e11b5bd3a3a088d5879bcc0aed65bb79b8f83731a9fc933b1e0cab
+CONSTANTS kDspine2Block=8 kDspine2Rows=8 kDspine2TopM=16 kDspine2Pass1TopK=1024 kDspine2Slots=16 kDspine2MaxP1=131072 kDspine2HybridMaxRows=16
+CONSTANTS kMaxDraftBlock=8 kSpecBatchRows=576 kSpecMaxDrafts=512 kSpecMaxRows=513 kSpecSlots=256 kVocab=129280 kMtpBlock=5 kDflyRows=6
+PREDICATES fast_kout_floor=64 fast_rank_mult=3 probe_k=1 suffix_multi_cap=16 ema_low_thresh=1.75 ema_low_k=1 ema_mid_thresh=2.3 ema_mid_k=2 ema_min_k=2 ema_mult=2 backoff_rejects=3 probe_steps=4 backoff_ema=1.25
+DEFAULTS suffix_limit=128 suffix_min=4 dspine2_k=8 dspine2_min_cum_prob=0.3 dspine2_batch_save=0 spec_max_active=3 spec_multi_k=2 adaptive=1 hip_graphs=1 cp_graph=0 rdma_zero_copy=1
+H_DEFAULTS spec_enabled=0 mixed_batch=1 suffix_max_k=128 max_suffix_k=512 max_batch_seqs=64 temperature_default=1 temperature_range=[0,2] top_p_default=1 top_k_default=0 top_k_max=129280
+ENV_RANGES HALOMESH_BATCH_SPEC_ADAPTIVE=[0,1] HALOMESH_CP_GRAPH=[0,1] HALOMESH_DSPINE2_K=[1,8] HALOMESH_HIP_GRAPHS=[0,1] HALOMESH_RDMA_ZEROCOPY=[0,1] HALOMESH_SPEC_MAX_ACTIVE=[1,256] HALOMESH_SPEC_MULTI_K=[0,8] HALOMESH_SUFFIX_MAX_K=[0,512] HALOMESH_SUFFIX_MIN_MATCH=[4,12]
+SOURCE_CITATIONS coll_allgather_call=733 coll_allgather_cap=723 coll_allgather_eq=720 coll_allgather_local_copy=732 coll_allgather_offsets=729 dsp_allgather_cap=39 dsp_allgather_merge_call=64 dsp_allgather_n=37 dsp_allgather_per_rank=38 dsp_default_ordered=36 dsp_fast_call=776 dsp_fast_cap=628 dsp_fast_elig=630 dsp_fast_exceptional=673 dsp_fast_exceptional2=674 dsp_fast_n_valid=629 dsp_fast_return_row=684 dsp_merge_loop=846 dsp_merge_run=775 dsp_ordered_args=239 dsp_ordered_site=236 dsp_snd_rows=178 dsp_spine_call=1901 dsp_spine_loop=1882 dsp_topk_isfinite=4105 dsp_topk_k_eff=4094 dsp_topk_sentinel=4130 dsp_topk_sentinel_val=4131 dsp_unordered_args=1988 dsp_unordered_k=1947 dsp_unordered_site=1987 eng_batch_draft_counts=1688 eng_cp_graph_gate=1304 eng_deferred=1878 eng_dspine2_batch_save_env=1201 eng_dspine2_min_prob_env=1192 eng_hip_graphs_branch=1309 eng_mr_ffn_branch=1312 eng_mr_ffn_parse=1165 eng_single_verify=1868 fwd_batch_draft=3324 fwd_propose=3036 fwd_resolve_call=2772 fwd_resolve_gate=2771 h_decode_flags=3913 h_decode_kind=3912 h_eco_def=414 h_flags=2820 h_max_batch=116 h_mixed_default=295 h_seed_fn=3384 h_seed_gate=1994 h_seed_gate2=1995 h_spec_default=292 h_suffix_default=39 h_suffix_max=40 h_supports_seed=4826 h_wire_temp=237 h_wire_temp_range=238 h_wire_topk=245 h_wire_topk_range=246 h_wire_topp=241 h_wire_topp_range=242 hdr_HM_STEP_MAX_SLOTS=16 loader_bind_ds2=2246 loader_dfly_index=2030 loader_ds2_index=2032 loader_mutex=2038 loader_use_ds2=2039 mrg_parse_mr=37 mrg_parse_mr_body=43 rdma_exchange=4632 rdma_links=56 rdma_loop_links=4759 rdma_max_payload=64 rdma_own_memmove=4828 rdma_rx_copy=4927 rdma_tx_copy=4812 rdma_wire_bytes_begin=4715 rdma_world=55 rt_Dspine2Batch_add=812 rt_Dspine2Batch_rows=810 rt_default_cp_graph=1523 rt_default_dspine2_batch_save=1519 rt_default_dspine2_k=1517 rt_default_dspine2_min_cum_prob=1518 rt_default_graphs_adaptive=1530 rt_default_rdma_zero=1527 rt_default_spec=1520 rt_default_suffix=1515 rt_draft_cap=657 rt_draft_cap_early=659 rt_draft_cap_ema_hi=677 rt_draft_cap_ema_low=675 rt_draft_cap_ema_mid=676 rt_draft_cap_limit=666 rt_draft_cap_probe=660 rt_draft_cap_probe_ret=662 rt_draft_cap_suffix_cap=663 rt_kDflyRows=70 rt_kDraftBackoffEma=127 rt_kDraftBackoffRejects=128 rt_kDraftProbeSteps=129 rt_kDspine2Block=71 rt_kDspine2HybridMaxRows=86 rt_kDspine2MaxP1=88 rt_kDspine2Pass1TopK=83 rt_kDspine2Rows=72 rt_kDspine2Slots=85 rt_kDspine2TopM=77 rt_kMaxDraftBlock=102 rt_kMtpBlock=69 rt_kSpecBatchRows=110 rt_kSpecMaxDrafts=123 rt_kSpecMaxRows=124 rt_kSpecSlots=190 rt_kVocab=37 spec_flags_gate=1152 spec_greedy=24 spec_pack_skip=1124 spec_pack_slot=1128 spec_plan_defer=1212 spec_plan_guard1=1181 spec_plan_guard2=1182 spec_plan_k1=1179 spec_plan_k2=1180 spec_plan_ngram=1167 spec_plan_pack=1190 spec_plan_seed=1162 spec_plan_suffix=1159 spec_resolve_deferred=1243 spec_resolve_learned=1242 spec_run_call1=1455 spec_run_call2=1465 spec_run_chunk=1451 spec_run_greedy=1435 spec_run_group_add=1447 spec_run_group_skip=1443
+ECO_SPEC_H_DEPTH_CHECK: eco_spec_select defined in H/src/speculation.rs; no call in ffi/http/scheduler/main -> not wired to live backend
+GRAPH_CONTROLS_IN_DSPINE2_CPP: none (verified no hip_graphs/cp_graph/multirun_ffn tokens)
+
+=== SECTION 2: PRODUCTION MERGE CALL DOMAIN (bs=1..kDspine2Slots) ===
+kind,bs,rows,k_per_rank,k_out,ordered,fast_width_eligible,path,d2h_per_rank_bytes,gather_per_rank_bytes,gather_buf_3x_bytes,wire_unique_fabric_bytes,wire_tx_per_rank_bytes,wire_rx_per_rank_bytes,host_copy_bytes,out_bytes
+unordered_pass1,1,8,1024,1024,0,1,Y20_fast_all_rows,65536,65536,196608,393216,131072,131072,524288,65536
+ordered_spine,1,7,16,16,1,0,generic_all(ordered=true),896,896,2688,5376,1792,1792,7168,896
+unordered_pass1,2,16,1024,1024,0,1,Y20_fast_all_rows,131072,131072,393216,786432,262144,262144,1048576,131072
+ordered_spine,2,14,16,16,1,0,generic_all(ordered=true),1792,1792,5376,10752,3584,3584,14336,1792
+unordered_pass1,3,24,1024,1024,0,1,Y20_fast_all_rows,196608,196608,589824,1179648,393216,393216,1572864,196608
+ordered_spine,3,21,16,16,1,0,generic_all(ordered=true),2688,2688,8064,16128,5376,5376,21504,2688
+unordered_pass1,4,32,1024,1024,0,1,Y20_fast_all_rows,262144,262144,786432,1572864,524288,524288,2097152,262144
+ordered_spine,4,28,16,16,1,0,generic_all(ordered=true),3584,3584,10752,21504,7168,7168,28672,3584
+unordered_pass1,5,40,1024,1024,0,1,Y20_fast_all_rows,327680,327680,983040,1966080,655360,655360,2621440,327680
+ordered_spine,5,35,16,16,1,0,generic_all(ordered=true),4480,4480,13440,26880,8960,8960,35840,4480
+unordered_pass1,6,48,1024,1024,0,1,Y20_fast_all_rows,393216,393216,1179648,2359296,786432,786432,3145728,393216
+ordered_spine,6,42,16,16,1,0,generic_all(ordered=true),5376,5376,16128,32256,10752,10752,43008,5376
+unordered_pass1,7,56,1024,1024,0,1,Y20_fast_all_rows,458752,458752,1376256,2752512,917504,917504,3670016,458752
+ordered_spine,7,49,16,16,1,0,generic_all(ordered=true),6272,6272,18816,37632,12544,12544,50176,6272
+unordered_pass1,8,64,1024,1024,0,1,Y20_fast_all_rows,524288,524288,1572864,3145728,1048576,1048576,4194304,524288
+ordered_spine,8,56,16,16,1,0,generic_all(ordered=true),7168,7168,21504,43008,14336,14336,57344,7168
+unordered_pass1,9,72,1024,1024,0,1,Y20_fast_all_rows,589824,589824,1769472,3538944,1179648,1179648,4718592,589824
+ordered_spine,9,63,16,16,1,0,generic_all(ordered=true),8064,8064,24192,48384,16128,16128,64512,8064
+unordered_pass1,10,80,1024,1024,0,1,Y20_fast_all_rows,655360,655360,1966080,3932160,1310720,1310720,5242880,655360
+ordered_spine,10,70,16,16,1,0,generic_all(ordered=true),8960,8960,26880,53760,17920,17920,71680,8960
+unordered_pass1,11,88,1024,1024,0,1,Y20_fast_all_rows,720896,720896,2162688,4325376,1441792,1441792,5767168,720896
+ordered_spine,11,77,16,16,1,0,generic_all(ordered=true),9856,9856,29568,59136,19712,19712,78848,9856
+unordered_pass1,12,96,1024,1024,0,1,Y20_fast_all_rows,786432,786432,2359296,4718592,1572864,1572864,6291456,786432
+ordered_spine,12,84,16,16,1,0,generic_all(ordered=true),10752,10752,32256,64512,21504,21504,86016,10752
+unordered_pass1,13,104,1024,1024,0,1,Y20_fast_all_rows,851968,851968,2555904,5111808,1703936,1703936,6815744,851968
+ordered_spine,13,91,16,16,1,0,generic_all(ordered=true),11648,11648,34944,69888,23296,23296,93184,11648
+unordered_pass1,14,112,1024,1024,0,1,Y20_fast_all_rows,917504,917504,2752512,5505024,1835008,1835008,7340032,917504
+ordered_spine,14,98,16,16,1,0,generic_all(ordered=true),12544,12544,37632,75264,25088,25088,100352,12544
+unordered_pass1,15,120,1024,1024,0,1,Y20_fast_all_rows,983040,983040,2949120,5898240,1966080,1966080,7864320,983040
+ordered_spine,15,105,16,16,1,0,generic_all(ordered=true),13440,13440,40320,80640,26880,26880,107520,13440
+unordered_pass1,16,128,1024,1024,0,1,Y20_fast_all_rows,1048576,1048576,3145728,6291456,2097152,2097152,8388608,1048576
+ordered_spine,16,112,16,16,1,0,generic_all(ordered=true),14336,14336,43008,86016,28672,28672,114688,14336
+DOMAIN_CHECKS max_pass1_n=131072 kDspine2MaxP1=131072 max_gather_buf_3x=3145728 HM_RDMA_MAX_PAYLOAD_BYTES=83886080
+
+=== SECTION 3: PLANNER-DERIVED PRODUCTION SCENARIOS ===
+profile,S,depths,temps,top_k,suffix_limit,phase,dspine2_calls,bs_list,ordered_merges,unordered_merges,pass1_rows,ordered_rows,gather_per_rank_total,gather_buf_total,wire_unique_total,d2h_total,fast_rows,generic_rows,fast_to_generic,generic_to_fast,paths,reason
+default_initial_S1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,8,7,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+default_initial_S2,2,2;2,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+default_initial_S4,4,0;0;0;0,G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,no_learned_drafts_eligible
+default_initial_S8,8,0;0;0;0;0;0;0;0,G;G;G;G;G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,no_learned_drafts_eligible
+default_solo_remaining3,1,3,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,8,7,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+default_S2_ema1p5,2,1;1,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+default_S2_backoff_probe,2,1;1,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+default_S2_backoff_no_probe,2,0;0,G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,no_learned_drafts_eligible
+default_S2_mixed_temp,2,2;2,G;S,0,128,resolve_drafts@forward_execute_start(deferred offers),2,1+1,4,2,8+8,7+7,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+H_spec_enabled_false_S4,4,0;0;0;0,G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,H_SPEC_ENABLED_false_flags_bit0_clear
+nonadaptive_S1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,8,7,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+nonadaptive_S2,2,8;8,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+nonadaptive_S4,4,8;8;8;8,G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,269312,32,28,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+nonadaptive_S8,8,8;8;8;8;8;8;8;8,G;G;G;G;G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,538624,64,56,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+multi3_S4,4,3;3;3;3,G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,269312,32,28,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+multi3_S8,8,3;3;3;3;3;3;3;3,G;G;G;G;G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,538624,64,56,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+multi0_S1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,8,7,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+multi0_S2,2,0;0,G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,no_learned_drafts_eligible
+multi0_S4,4,0;0;0;0,G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,no_learned_drafts_eligible
+multi0_S8,8,0;0;0;0;0;0;0;0,G;G;G;G;G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,no_learned_drafts_eligible
+suffix0_nonadaptive_S4_unequal,4,1;2;3;0,G;G;G;G,0,0,propose_batch@forward_execute_end(immediate pack),1,3,2,1,24,21,201984,605952,1211904,201984,24,21,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+suffix128_nonadaptive_S4_unequal,4,1;2;3;0,G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,3,2,1,24,21,201984,605952,1211904,201984,24,21,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+seed_subset_S4,4,0;2;3;1,G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,3,2,1,24,21,201984,605952,1211904,201984,24,21,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+suffix_hit_S4,4,0;0;3;1,G;G;G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+dfly_S4,4,0;0;0;0,G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,dfly_loaded_no_dspine2_call
+mtp_only_S4,4,0;0;0;0,G;G;G;G,0,128,none,0,-,0,0,-,-,0,0,0,0,0,0,0,0,-,dspine2_not_loaded
+input_normal_S1_bs1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,8,7,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+input_subnormal_mid_S1_bs1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,7,8,1,1,ord:generic_all(ordered=true),unord:Y20_fast_with_generic_fallback,ok
+input_sentinel_padding_S1_bs1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,0,15,8,0,ord:generic_all(ordered=true),unord:generic_all(all_rows_exceptional),ok
+input_high_id_mid_S1_bs1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,7,8,1,1,ord:generic_all(ordered=true),unord:Y20_fast_with_generic_fallback,ok
+input_nonfinite_mid_S1_bs1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,7,8,1,1,ord:generic_all(ordered=true),unord:Y20_fast_with_generic_fallback,ok
+input_alternating_S1_bs1,1,8,G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,67328,4,11,4,3,ord:generic_all(ordered=true),unord:Y20_fast_with_generic_fallback,ok
+input_normal_S2_bs2,2,2;2,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,16,14,0,0,ord:generic_all(ordered=true),unord:Y20_fast_all_rows,ok
+input_subnormal_mid_S2_bs2,2,2;2,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,15,15,1,1,ord:generic_all(ordered=true),unord:Y20_fast_with_generic_fallback,ok
+input_sentinel_padding_S2_bs2,2,2;2,G;G,0,128,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,134656,0,30,16,0,ord:generic_all(ordered=true),unord:generic_all(all_rows_exceptional),ok
+
+=== SECTION 4: REQUESTED GRID S=1/2/4/8 x DEPTH 0/1/2/3 + UNEQUAL LEVELS ===
+grid,profile,S,depths,temps,top_k,attainable,phase,dspine2_calls,bs_list,ordered_merges,unordered_merges,pass1_rows,ordered_rows,gather_per_rank_total,gather_buf_total,wire_unique_total,fast_rows,generic_rows,paths
+grid_uniform0/greedy,grid_adaptive_off,1,0,G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/sampled,grid_adaptive_off,1,0,S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/mixed,grid_adaptive_off,1,0,G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform1/greedy,grid_adaptive_off,1,1,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/sampled,grid_adaptive_off,1,1,S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/mixed,grid_adaptive_off,1,1,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/greedy,grid_adaptive_off,1,2,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/sampled,grid_adaptive_off,1,2,S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/mixed,grid_adaptive_off,1,2,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/greedy,grid_adaptive_off,1,3,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/sampled,grid_adaptive_off,1,3,S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/mixed,grid_adaptive_off,1,3,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/greedy,grid_adaptive_off,1,0,G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_unequal_asc/sampled,grid_adaptive_off,1,0,S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_unequal_asc/mixed,grid_adaptive_off,1,0,G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_unequal_desc/greedy,grid_adaptive_off,1,3,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/sampled,grid_adaptive_off,1,3,S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/mixed,grid_adaptive_off,1,3,G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform0/greedy,grid_adaptive_off,2,0;0,G;G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/sampled,grid_adaptive_off,2,0;0,S;S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/mixed,grid_adaptive_off,2,0;0,G;S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform1/greedy,grid_adaptive_off,2,1;1,G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/sampled,grid_adaptive_off,2,1;1,S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/mixed,grid_adaptive_off,2,1;1,G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,1+1,4,2,8+8,7+7,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/greedy,grid_adaptive_off,2,2;2,G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/sampled,grid_adaptive_off,2,2;2,S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/mixed,grid_adaptive_off,2,2;2,G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,1+1,4,2,8+8,7+7,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/greedy,grid_adaptive_off,2,3;3,G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/sampled,grid_adaptive_off,2,3;3,S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/mixed,grid_adaptive_off,2,3;3,G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,1+1,4,2,8+8,7+7,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/greedy,grid_adaptive_off,2,0;1,G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/sampled,grid_adaptive_off,2,0;1,S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/mixed,grid_adaptive_off,2,0;1,G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,1,2,1,8,7,67328,201984,403968,8,7,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/greedy,grid_adaptive_off,2,3;2,G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/sampled,grid_adaptive_off,2,3;2,S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,2,2,1,16,14,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/mixed,grid_adaptive_off,2,3;2,G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,1+1,4,2,8+8,7+7,134656,403968,807936,16,14,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform0/greedy,grid_adaptive_off,4,0;0;0;0,G;G;G;G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/sampled,grid_adaptive_off,4,0;0;0;0,S;S;S;S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/mixed,grid_adaptive_off,4,0;0;0;0,G;S;G;S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform1/greedy,grid_adaptive_off,4,1;1;1;1,G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/sampled,grid_adaptive_off,4,1;1;1;1,S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/mixed,grid_adaptive_off,4,1;1;1;1,G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,2+2,4,2,16+16,14+14,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/greedy,grid_adaptive_off,4,2;2;2;2,G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/sampled,grid_adaptive_off,4,2;2;2;2,S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/mixed,grid_adaptive_off,4,2;2;2;2,G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,2+2,4,2,16+16,14+14,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/greedy,grid_adaptive_off,4,3;3;3;3,G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/sampled,grid_adaptive_off,4,3;3;3;3,S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,4,2,1,32,28,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/mixed,grid_adaptive_off,4,3;3;3;3,G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,2+2,4,2,16+16,14+14,269312,807936,1615872,32,28,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/greedy,grid_adaptive_off,4,0;1;2;3,G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,3,2,1,24,21,201984,605952,1211904,24,21,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/sampled,grid_adaptive_off,4,0;1;2;3,S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,3,2,1,24,21,201984,605952,1211904,24,21,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/mixed,grid_adaptive_off,4,0;1;2;3,G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,1+2,4,2,8+16,7+14,201984,605952,1211904,24,21,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/greedy,grid_adaptive_off,4,3;2;1;0,G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,3,2,1,24,21,201984,605952,1211904,24,21,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/sampled,grid_adaptive_off,4,3;2;1;0,S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,3,2,1,24,21,201984,605952,1211904,24,21,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/mixed,grid_adaptive_off,4,3;2;1;0,G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,2+1,4,2,16+8,14+7,201984,605952,1211904,24,21,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform0/greedy,grid_adaptive_off,8,0;0;0;0;0;0;0;0,G;G;G;G;G;G;G;G,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/sampled,grid_adaptive_off,8,0;0;0;0;0;0;0;0,S;S;S;S;S;S;S;S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform0/mixed,grid_adaptive_off,8,0;0;0;0;0;0;0;0,G;S;G;S;G;S;G;S,0,1,none,0,-,0,0,-,-,0,0,0,0,0,-
+grid_uniform1/greedy,grid_adaptive_off,8,1;1;1;1;1;1;1;1,G;G;G;G;G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/sampled,grid_adaptive_off,8,1;1;1;1;1;1;1;1,S;S;S;S;S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform1/mixed,grid_adaptive_off,8,1;1;1;1;1;1;1;1,G;S;G;S;G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,4+4,4,2,32+32,28+28,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/greedy,grid_adaptive_off,8,2;2;2;2;2;2;2;2,G;G;G;G;G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/sampled,grid_adaptive_off,8,2;2;2;2;2;2;2;2,S;S;S;S;S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform2/mixed,grid_adaptive_off,8,2;2;2;2;2;2;2;2,G;S;G;S;G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,4+4,4,2,32+32,28+28,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/greedy,grid_adaptive_off,8,3;3;3;3;3;3;3;3,G;G;G;G;G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/sampled,grid_adaptive_off,8,3;3;3;3;3;3;3;3,S;S;S;S;S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,8,2,1,64,56,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_uniform3/mixed,grid_adaptive_off,8,3;3;3;3;3;3;3;3,G;S;G;S;G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,4+4,4,2,32+32,28+28,538624,1615872,3231744,64,56,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/greedy,grid_adaptive_off,8,0;1;2;3;0;1;2;3,G;G;G;G;G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,6,2,1,48,42,403968,1211904,2423808,48,42,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/sampled,grid_adaptive_off,8,0;1;2;3;0;1;2;3,S;S;S;S;S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,6,2,1,48,42,403968,1211904,2423808,48,42,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_asc/mixed,grid_adaptive_off,8,0;1;2;3;0;1;2;3,G;S;G;S;G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,2+4,4,2,16+32,14+28,403968,1211904,2423808,48,42,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/greedy,grid_adaptive_off,8,3;2;1;0;3;2;1;0,G;G;G;G;G;G;G;G,0,1,resolve_drafts@forward_execute_start(deferred offers),1,6,2,1,48,42,403968,1211904,2423808,48,42,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/sampled,grid_adaptive_off,8,3;2;1;0;3;2;1;0,S;S;S;S;S;S;S;S,0,1,resolve_drafts@forward_execute_start(deferred offers),1,6,2,1,48,42,403968,1211904,2423808,48,42,ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+grid_unequal_desc/mixed,grid_adaptive_off,8,3;2;1;0;3;2;1;0,G;S;G;S;G;S;G;S,0,1,resolve_drafts@forward_execute_start(deferred offers),2,4+2,4,2,32+16,28+14,403968,1211904,2423808,48,42,ord:generic_all(ordered=true),unord:Y20_fast_all_rows|ord:generic_all(ordered=true),unord:Y20_fast_all_rows
+
+=== SECTION 5: CONTROLS, INVARIANTS, NEGATIVE CASES ===
+GRAPH_MODE_INVARIANCE base_signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT hip_graphs=0 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT cp_graph=1 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT mr_ffn=1 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT mr_ffn=2 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT dspine2_batch_save=1 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT min_cum_prob=0 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT min_cum_prob=1 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GRAPH_MODE_INVARIANT rdma_zero_copy=0 signature=1|3|2|1|201984|1211904|resolve_drafts@forward_execute_start(deferred offers)
+GROUPING_CONTROLS
+GROUPING temp_mode=all_greedy_topk0 top_k=0 calls=1 bs=4 ordered=2 unordered=1 gather_per_rank=269312
+GROUPING temp_mode=all_greedy_topk40 top_k=40 calls=1 bs=4 ordered=2 unordered=1 gather_per_rank=269312
+GROUPING temp_mode=all_greedy_topkmax top_k=129280 calls=1 bs=4 ordered=2 unordered=1 gather_per_rank=269312
+GROUPING temp_mode=all_sampled_topk0 top_k=0 calls=1 bs=4 ordered=2 unordered=1 gather_per_rank=269312
+GROUPING temp_mode=all_sampled_topk40 top_k=40 calls=1 bs=4 ordered=2 unordered=1 gather_per_rank=269312
+GROUPING temp_mode=mixed_topk0 top_k=0 calls=2 bs=2+2 ordered=4 unordered=2 gather_per_rank=269312
+GROUPING temp_mode=mixed_topk40 top_k=40 calls=2 bs=2+2 ordered=4 unordered=2 gather_per_rank=269312
+NEGATIVE_REJECTED sessions=0 reason=illegal: sessions outside 1..kSpecSlots
+NEGATIVE_REJECTED sessions=257 reason=illegal: sessions outside 1..kSpecSlots
+NEGATIVE_REJECTED depth=-1 reason=illegal: negative depth
+NEGATIVE_REJECTED depth=9 reason=illegal: depth > kMaxDraftBlock
+NEGATIVE_REJECTED depth3_under_default_S2 reason=illegal: depth > min(kMaxDraftBlock,spec_multi_k) for active>1
+NEGATIVE_REJECTED k_per_rank=1025 reason=illegal: k_per_rank > kDspine2Pass1TopK
+NEGATIVE_REJECTED k_out=1025 reason=illegal: k_out > kDspine2Pass1TopK
+NEGATIVE_REJECTED k_out=3*k_per_rank reason=illegal: k_out >= 3*k_per_rank (no boundary winner)
+NEGATIVE_REJECTED k_per_rank=0 reason=illegal: zero k
+NEGATIVE_REJECTED k_out=0 reason=illegal: zero k
+NEGATIVE_REJECTED rows=0 reason=illegal: rows=0
+NEGATIVE_REJECTED unordered_rows=7 reason=unreachable: unordered rows != 8*bs
+NEGATIVE_REJECTED narrow_k_out=128_rows8 reason=unreachable: unordered pass1 merge is k=kDspine2Pass1TopK=1024
+NEGATIVE_REJECTED ordered_k1024_rows8 reason=unreachable: ordered production merge is k=kDspine2TopM=16
+NEGATIVE_REJECTED ordered_rows8_k16 reason=unreachable: ordered rows != 7*bs
+NEGATIVE_REJECTED cp_graph_without_hip_graphs reason=illegal: cp_graph requires hip_graphs=1 (engine.cpp:1304)
+NEGATIVE_REJECTED both_dspine2_and_dfly reason=illegal: both DSpine2 and DFly loaded (loader.cpp:2038)
+NEGATIVE_REJECTED spec_multi_k=9 reason=illegal: spec_multi_k > kMaxDraftBlock
+NEGATIVE_REJECTED dspine2_k=9 reason=illegal: dspine2_k out of [1,kDspine2Block]
+NEGATIVE_REJECTED temperature=2.5 reason=illegal: temperature outside [0,2] (wire.rs:238)
+NEGATIVE_REJECTED top_k=129281 reason=illegal: top_k > 129280 (wire.rs:246)
+NEGATIVE_REJECTED top_p=0 reason=illegal: top_p outside (0,1] (wire.rs:242)
+NEGATIVE_REJECTED suffix_limit=513 reason=illegal: suffix_limit > kSpecMaxDrafts
+NEGATIVE_REJECTED seed_depth_nonzero reason=illegal: learned depth on suffix/external-seed session
+NEGATIVE_CONTROLS 24/24 rejected as required
+Y12_ARCHIVE_CHECK rows=612 files=3 arms=3 clocks=2 strata=102 source_base_matches_V=1 source_candidate_differs_Y20=1
+
+=== SECTION 6: REACHABILITY DISPOSITION ===
+REACHABLE_UNORDERED_PASS1 k_per_rank=1024 k_out=1024 rows=8*bs bs=1..16 ordered=false fast_width_eligible=1 normal_path=Y20_fast_all_rows
+REACHABLE_ORDERED_SPINE k_per_rank=16 k_out=16 rows=7*bs bs=1..16 ordered=true fast_width_eligible=0 path=generic_all(ordered=true)
+NARROW_SHORTLIST_WIDTHS_UNREACHABLE k_out<1024 (k_cand is const kDspine2Pass1TopK; no runtime env changes it)
+DEPTH_EFFECT depth=0 excludes session; depth=1..8 changes per-slot count only; rows always 8*bs where bs is participating sessions per greedy group
+MAX_CALL_BYTES bs=16 gather_per_rank=1077248 gather_buf_3x=3231744 wire_unique=6463488 d2h=1077248 host_copy=8617984
+SCOPE_NOTE host merge timing is P7/A scope; this artifact proves reachability and bytes only; reject any ~0.35ms claim requiring narrow k_out, ordered fast path, or rows outside 8*bs/7*bs
+
+CHECKS failures=0; RESULT: PASS

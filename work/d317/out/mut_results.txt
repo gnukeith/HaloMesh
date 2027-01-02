@@ -1,0 +1,5 @@
+MUT no_duplicate: repeated_seq_duplicate_negative FAILED as required
+MUT no_missing_rank: missing_rank_silence_negative FAILED as required
+MUT no_reuse: identical_prefix_claimed_reuse_mismatch FAILED as required
+MUT no_callback: callback_census_mismatch_negative FAILED as required
+MUT no_eos: eos_hit_mismatch_negative FAILED as required

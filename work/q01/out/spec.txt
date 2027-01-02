@@ -1,0 +1,13 @@
+
+=== rows per layer visit is the only lever: speculative breakeven at 8 sessions ===
+ drafts   rows   routed   reads/row acc to break even
+      0      8       48       6.000             0.00
+      1     16       91       5.688             0.90
+      2     24      126       5.250             1.62
+      3     32      156       4.875             2.25
+      5     48      204       4.250             3.25
+      8     72      269       3.736             4.60
+
+reads/token = routed / (8 * (1 + accepted)). At 8 sessions the grouped path
+saturates the expert set, so drafting only pays above the printed acceptance.
+Below it, more drafts cost more expert reads per emitted token.

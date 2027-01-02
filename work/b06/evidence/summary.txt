@@ -1,0 +1,8 @@
+stock exit=101 passed=9  failed=4  OK
+      failed=['b06_abandoned_preparation_plus_intervening_step', 'b06_every_path_records_participation', 'b06_exhaustive_ledger', 'b06_repeated_preparation_and_intervening_ids']
+d67   exit=101 passed=10 failed=3  OK
+      failed=['b06_abandoned_preparation_plus_intervening_step', 'b06_exhaustive_ledger', 'b06_repeated_preparation_and_intervening_ids']
+b06   exit=0   passed=13 failed=0  OK
+      failed=[]
+lint  exit=0   OK
+scratch leftovers=[] OK

@@ -1,0 +1,152 @@
+d255 integrated one-fork journal + exact causal visibility (CPU host witness)
+constants: layers=40 window=128 window_bytes=528 page_bytes=113920 page_tokens=128
+evidence: L1 math + L2 simulation + L3 CPU host; synthetic words; no device/sampled claim
+  [PASS] SHA-256 self-test abc actual=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  [PASS] minimal delta packs 7 ancestor masks into 56 of existing 64 ABI bits
+DELTA_PACK rows=7 bits_per_row=8 used_bits=56 roundtrip=EXACT packed=0x552b150b050301
+  [PASS] current V issue path refuses 1+2x3 shape with 7 source-grounded blockers
+V_INTERFACE_REFUSAL accepted=0 code=HM_ENGINE_E_PROTOCOL blockers=7
+V_REFUSAL blocker[0]=engine.cpp:1589 valid_spec_batch requires row.abs_pos==slot.pos+j; fork siblings share p0+depth
+V_REFUSAL blocker[1]=forward.cpp:2826 forward_execute requires plan.rows[k].abs_pos==run.p0+k-i
+V_REFUSAL blocker[2]=runtime_internal.hpp:852 StepPlan/hm_step_batch_t carry only 64 mask bits; kernel tree[M] is uint16_t (needs packed-mask delta)
+V_REFUSAL blocker[3]=forward.cpp:1330-1364 shared verify bank is position-indexed and sets pa.tree=nullptr
+V_REFUSAL blocker[4]=forward.cpp:3239-3285 rollback is row-indexed/row-prefix; D228 fork transaction is absent
+V_REFUSAL blocker[5]=runtime_internal.hpp:1671-1676 spec_valid_rows(0) floors to 1
+V_REFUSAL blocker[6]=hip/attention.hip:380-392 tree with packed pages shares sibling record; guard required
+EARLY_EOS_FIXTURE hist=0 p0=127
+PREPARED parents=6 histories=0,1,2 p0=127,128
+== BF16 attention bank bytes (rows x 512 BF16 = rows x 1024 B) ==
+BF16_TABLE p0=127 layer=2 serial_branch_rows=196 serial_branch_bytes=200704 two_choice_rows=201 two_choice_bytes=205824 one_fork_rows=200 one_fork_bytes=204800 cow_state_copy_bytes=455680
+BF16_TABLE p0=127 layer=20 serial_branch_rows=262 serial_branch_bytes=268288 two_choice_rows=269 two_choice_bytes=275456 one_fork_rows=268 one_fork_bytes=274432 cow_state_copy_bytes=455680
+BF16_TABLE p0=127 layer=0 serial_branch_rows=131 serial_branch_bytes=134144 two_choice_rows=135 two_choice_bytes=138240 one_fork_rows=134 one_fork_bytes=137216 cow_state_copy_bytes=455680
+BF16_TABLE p0=128 layer=2 serial_branch_rows=197 serial_branch_bytes=201728 two_choice_rows=203 two_choice_bytes=207872 one_fork_rows=202 one_fork_bytes=206848 cow_state_copy_bytes=227840
+BF16_TABLE p0=128 layer=20 serial_branch_rows=263 serial_branch_bytes=269312 two_choice_rows=270 two_choice_bytes=276480 one_fork_rows=269 one_fork_bytes=275456 cow_state_copy_bytes=227840
+BF16_TABLE p0=128 layer=0 serial_branch_rows=131 serial_branch_bytes=134144 two_choice_rows=135 two_choice_bytes=138240 one_fork_rows=134 one_fork_bytes=137216 cow_state_copy_bytes=227840
+== integrated D229 parity on state-derived bank ==
+PARITY p0=127 hist=0 layer=2 heads=24 n=200 tree_start=193 width=198 P=127 C=66 shared=64 private=2 bank_bytes=204800 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=0 layer=2 heads=24 exact=1
+PARITY p0=127 hist=0 layer=20 heads=24 n=268 tree_start=261 width=262 P=127 C=134 shared=128 private=6 bank_bytes=274432 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=0 layer=20 heads=24 exact=1
+PARITY p0=127 hist=0 layer=0 heads=24 n=134 tree_start=127 width=134 P=127 C=0 shared=0 private=0 bank_bytes=137216 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=0 layer=0 heads=24 exact=1
+PARITY p0=127 hist=1 layer=2 heads=24 n=200 tree_start=193 width=198 P=127 C=66 shared=64 private=2 bank_bytes=204800 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=1 layer=2 heads=24 exact=1
+PARITY p0=127 hist=1 layer=20 heads=24 n=268 tree_start=261 width=262 P=127 C=134 shared=128 private=6 bank_bytes=274432 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=1 layer=20 heads=24 exact=1
+PARITY p0=127 hist=1 layer=0 heads=24 n=134 tree_start=127 width=134 P=127 C=0 shared=0 private=0 bank_bytes=137216 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=1 layer=0 heads=24 exact=1
+PARITY p0=127 hist=2 layer=2 heads=24 n=200 tree_start=193 width=198 P=127 C=66 shared=64 private=2 bank_bytes=204800 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=2 layer=2 heads=24 exact=1
+PARITY p0=127 hist=2 layer=20 heads=24 n=268 tree_start=261 width=262 P=127 C=134 shared=128 private=6 bank_bytes=274432 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=2 layer=20 heads=24 exact=1
+PARITY p0=127 hist=2 layer=0 heads=24 n=134 tree_start=127 width=134 P=127 C=0 shared=0 private=0 bank_bytes=137216 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=127 hist=2 layer=0 heads=24 exact=1
+PARITY p0=128 hist=0 layer=2 heads=24 n=202 tree_start=195 width=198 P=127 C=68 shared=64 private=4 bank_bytes=206848 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=0 layer=2 heads=24 exact=1
+PARITY p0=128 hist=0 layer=20 heads=24 n=269 tree_start=262 width=263 P=127 C=135 shared=129 private=6 bank_bytes=275456 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=0 layer=20 heads=24 exact=1
+PARITY p0=128 hist=0 layer=0 heads=24 n=134 tree_start=127 width=134 P=127 C=0 shared=0 private=0 bank_bytes=137216 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=0 layer=0 heads=24 exact=1
+PARITY p0=128 hist=1 layer=2 heads=24 n=202 tree_start=195 width=198 P=127 C=68 shared=64 private=4 bank_bytes=206848 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=1 layer=2 heads=24 exact=1
+PARITY p0=128 hist=1 layer=20 heads=24 n=269 tree_start=262 width=263 P=127 C=135 shared=129 private=6 bank_bytes=275456 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=1 layer=20 heads=24 exact=1
+PARITY p0=128 hist=1 layer=0 heads=24 n=134 tree_start=127 width=134 P=127 C=0 shared=0 private=0 bank_bytes=137216 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=1 layer=0 heads=24 exact=1
+PARITY p0=128 hist=2 layer=2 heads=24 n=202 tree_start=195 width=198 P=127 C=68 shared=64 private=4 bank_bytes=206848 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=2 layer=2 heads=24 exact=1
+PARITY p0=128 hist=2 layer=20 heads=24 n=269 tree_start=262 width=263 P=127 C=135 shared=129 private=6 bank_bytes=275456 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=2 layer=20 heads=24 exact=1
+PARITY p0=128 hist=2 layer=0 heads=24 n=134 tree_start=127 width=134 P=127 C=0 shared=0 private=0 bank_bytes=137216 rows=7 heads_checked=168 mismatches=0 exact=1
+  [PASS] parity p0=128 hist=2 layer=0 heads=24 exact=1
+  [PASS] parity p0=127 hist=0 layer=2 heads=16 exact=1
+  [PASS] parity p0=128 hist=0 layer=2 heads=16 exact=1
+== serial / strongest two-choice / one fork / whole-copy matrix ==
+SCENARIO id=p127_h0_wA_m1 outcome=reject_first kept=1 terminal=21 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:472696,cow:1379784,two:900512 copyB=455680 ids=[21,61,30] cont=[61,30] digest=d78737b75bbf3375018370b5a62566ca0a4b6f7bc8587fa20c993b4686f574d8 result=EXACT
+SCENARIO id=p127_h0_wA_m2 outcome=early_eos kept=2 terminal=1 winner=A corr=0 eos=1 fin=1 rows=serial:2/2/2,two:8/8/3,fork:7/7/2,cow:7/7/2 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[21,1] cont=[] digest=ccf901a268f0dc2a9991eac58accf78acab70e14566b590bce8075c4e3bf3111 result=EXACT
+SCENARIO id=p127_h0_wA_m3 outcome=early_eos kept=2 terminal=1 winner=A corr=0 eos=1 fin=1 rows=serial:2/2/2,two:8/8/3,fork:7/7/2,cow:7/7/2 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[21,1] cont=[] digest=ccf901a268f0dc2a9991eac58accf78acab70e14566b590bce8075c4e3bf3111 result=EXACT
+SCENARIO id=p127_h0_wA_m4 outcome=early_eos kept=2 terminal=1 winner=A corr=0 eos=1 fin=1 rows=serial:2/2/2,two:8/8/3,fork:7/7/2,cow:7/7/2 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[21,1] cont=[] digest=ccf901a268f0dc2a9991eac58accf78acab70e14566b590bce8075c4e3bf3111 result=EXACT
+SCENARIO id=p127_h0_wB_m1 outcome=reject_first kept=1 terminal=21 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:472696,cow:1379784,two:900512 copyB=455680 ids=[21,61,30] cont=[61,30] digest=d78737b75bbf3375018370b5a62566ca0a4b6f7bc8587fa20c993b4686f574d8 result=EXACT
+SCENARIO id=p127_h0_wB_m2 outcome=reject_middle kept=2 terminal=51 winner=B corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[21,51,60,20] cont=[60,20] digest=57bfebae578cbc03fd08a93a975e979b0cb1ec69db9de02dc937e92a5414e19d result=EXACT
+SCENARIO id=p127_h0_wB_m3 outcome=reject_last kept=3 terminal=30 winner=B corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:445236,cow:1353392,two:873052 copyB=455680 ids=[21,51,30,52,26] cont=[52,26] digest=b37e14f413f7807a7e39410d33af96581beed627e58dd45d0c404b9a71d0c25c result=EXACT
+SCENARIO id=p127_h0_wB_m4 outcome=full_accept kept=4 terminal=55 winner=B corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:423760,cow:1332984,two:851576 copyB=455680 ids=[21,51,30,55,30,16] cont=[30,16] digest=8109ca33f052ac50266749fc0ac429394b60782024bbf35c6fe9244e713e0d70 result=EXACT
+SCENARIO id=p127_h0_wA_m4_cancel outcome=cancel_abort kept=0 terminal=0 winner=A corr=0 eos=0 fin=0 rows=serial:2/2/2,two:10/10/2,fork:9/9/2,cow:9/9/2 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:437864,cow:1344952,two:921024 copyB=455680 ids=[21,61] cont=[21,61] digest=45af4dbf1212f77d4f2285f33cbd65f84c758e5793d1ba804e50a6994bd0d172 result=EXACT
+SCENARIO id=p128_h0_wA_m1 outcome=reject_first kept=1 terminal=10 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:482304,cow:925168,two:911184 copyB=227840 ids=[10,10,58] cont=[10,58] digest=1af48ce232781b57614442407d8f9cf4a59cfdbc81edf2673b2c9c7ad8316176 result=EXACT
+SCENARIO id=p128_h0_wA_m2 outcome=reject_middle kept=2 terminal=22 winner=A corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:472048,cow:919184,two:900928 copyB=227840 ids=[10,22,34,50] cont=[34,50] digest=c611e54e668056c77944c0d6d741ae68f6eaa7b52021341199d02389838e4662 result=EXACT
+SCENARIO id=p128_h0_wA_m3 outcome=reject_last kept=3 terminal=48 winner=A corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:450572,cow:898776,two:879452 copyB=227840 ids=[10,22,48,19,35] cont=[19,35] digest=aa68367d8707ce5bb59c361ea6d5c52a1fdcb8e1896fe75cdc5ee7eece7c6b68 result=EXACT
+SCENARIO id=p128_h0_wA_m4 outcome=eos_bonus kept=4 terminal=1 winner=A corr=0 eos=1 fin=1 rows=serial:4/4/4,two:8/8/5,fork:7/7/4,cow:7/7/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:428028,cow:880504,two:856908 copyB=227840 ids=[10,22,48,1] cont=[] digest=7e04135b237bb71daae806f82c1d9aad03d22f3b830427798be5061422967fd4 result=EXACT
+SCENARIO id=p128_h0_wB_m1 outcome=reject_first kept=1 terminal=10 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:482304,cow:925168,two:911184 copyB=227840 ids=[10,10,58] cont=[10,58] digest=1af48ce232781b57614442407d8f9cf4a59cfdbc81edf2673b2c9c7ad8316176 result=EXACT
+SCENARIO id=p128_h0_wB_m2 outcome=reject_middle kept=2 terminal=53 winner=B corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:472048,cow:919184,two:900928 copyB=227840 ids=[10,53,47,15] cont=[47,15] digest=0c9a49ed0035199bf216cb3f6664b2cafe1c1ac21de151a3b5118dadd2df9a93 result=EXACT
+SCENARIO id=p128_h0_wB_m3 outcome=reject_last kept=3 terminal=4 winner=B corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:450572,cow:898776,two:879452 copyB=227840 ids=[10,53,4,10,36] cont=[10,36] digest=3464dad478307cd40eaa9541b7024b0f4a6765b56885c601d427c26e36ae2a95 result=EXACT
+SCENARIO id=p128_h0_wB_m4 outcome=full_accept kept=4 terminal=13 winner=B corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:428028,cow:880504,two:856908 copyB=227840 ids=[10,53,4,13,45,57] cont=[45,57] digest=eb19a94c984f6d72a76d6a0162fe24d1bbee067f34adb94e05ede5058bbc630b result=EXACT
+SCENARIO id=p128_h0_wA_m4_cancel outcome=cancel_abort kept=0 terminal=0 winner=A corr=0 eos=0 fin=0 rows=serial:2/2/2,two:10/10/2,fork:9/9/2,cow:9/9/2 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:442132,cow:891404,two:915320 copyB=227840 ids=[10,10] cont=[10,10] digest=9963ef684ebe0588e99067f85e1f5c9b2739cbbc03f8c05382ce2dae0228f64d result=EXACT
+SCENARIO id=p127_h1_wA_m1 outcome=reject_first kept=1 terminal=51 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:472696,cow:1379784,two:900512 copyB=455680 ids=[51,25,55] cont=[25,55] digest=850b9d6359e09aca3c493708089c4dbd297b7b525fc92a7cca15c11e68edfe8d result=EXACT
+SCENARIO id=p127_h1_wA_m2 outcome=reject_middle kept=2 terminal=61 winner=A corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[51,61,2,21] cont=[2,21] digest=d16cac680fbe1ef57d488aac60b00dc254a164f4a51c5bf6769ff3715afe1e1f result=EXACT
+SCENARIO id=p127_h1_wA_m3 outcome=reject_last kept=3 terminal=35 winner=A corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:445236,cow:1353392,two:873052 copyB=455680 ids=[51,61,35,30,1] cont=[30,1] digest=341fa01ec32e6b0d1c23e48c1ce63c655a8371bb832f85b6ff98c93babcea56c result=EXACT
+SCENARIO id=p127_h1_wA_m4 outcome=full_accept kept=4 terminal=29 winner=A corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:423760,cow:1332984,two:851576 copyB=455680 ids=[51,61,35,29,6,18] cont=[6,18] digest=99aaa1f07b46e0e6c91c883cc3b0249362421ee412bfd3c0e4996b158870d544 result=EXACT
+SCENARIO id=p127_h1_wB_m1 outcome=reject_first kept=1 terminal=51 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:472696,cow:1379784,two:900512 copyB=455680 ids=[51,25,55] cont=[25,55] digest=850b9d6359e09aca3c493708089c4dbd297b7b525fc92a7cca15c11e68edfe8d result=EXACT
+SCENARIO id=p127_h1_wB_m2 outcome=reject_middle kept=2 terminal=14 winner=B corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[51,14,59,17] cont=[59,17] digest=72c523f3e16bef1bad9393663bb592048f29c593c869e761560196613f905ff3 result=EXACT
+SCENARIO id=p127_h1_wB_m3 outcome=reject_last kept=3 terminal=55 winner=B corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:445236,cow:1353392,two:873052 copyB=455680 ids=[51,14,55,2,37] cont=[2,37] digest=7d80c65d12a0d2945b68a2ae7cce9be7228eb3b2e41b08dfdc4ecc1611dd5e8b result=EXACT
+SCENARIO id=p127_h1_wB_m4 outcome=full_accept kept=4 terminal=16 winner=B corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:423760,cow:1332984,two:851576 copyB=455680 ids=[51,14,55,16,53,11] cont=[53,11] digest=0760d1168316072cbb75ccf77a3c9c5eb060e075f80cb8fb889cd519ceda37bb result=EXACT
+SCENARIO id=p127_h1_wA_m4_cancel outcome=cancel_abort kept=0 terminal=0 winner=A corr=0 eos=0 fin=0 rows=serial:2/2/2,two:10/10/2,fork:9/9/2,cow:9/9/2 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:437864,cow:1344952,two:921024 copyB=455680 ids=[51,25] cont=[51,25] digest=b4a8a129b3ac4eb6548cbe28ec878a47dd563a0d23e1b3e6d17a23777cf35fe4 result=EXACT
+SCENARIO id=p128_h1_wA_m1 outcome=reject_first kept=1 terminal=50 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:482304,cow:925168,two:911184 copyB=227840 ids=[50,59,49] cont=[59,49] digest=ac34bd8ea8e8ef0e190738050ece67816a662fe2d3686c518b58564b6a0ad12d result=EXACT
+SCENARIO id=p128_h1_wA_m2 outcome=reject_middle kept=2 terminal=29 winner=A corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:472048,cow:919184,two:900928 copyB=227840 ids=[50,29,41,32] cont=[41,32] digest=c0f18e361b82fb97428b2db4f0ee41bbd60c6947d9708fc35f4ce832fbebbd6c result=EXACT
+SCENARIO id=p128_h1_wA_m3 outcome=reject_last kept=3 terminal=26 winner=A corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:450572,cow:898776,two:879452 copyB=227840 ids=[50,29,26,20,30] cont=[20,30] digest=7ad956df439a35994d887959f9e1e06493b96db52014bff8dc549ec42b9b9afc result=EXACT
+SCENARIO id=p128_h1_wA_m4 outcome=full_accept kept=4 terminal=56 winner=A corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:428028,cow:880504,two:856908 copyB=227840 ids=[50,29,26,56,47,10] cont=[47,10] digest=af4132448ef89b30d3ee7411f690b9a7087998b6710567e2c66b5cb7290b321f result=EXACT
+SCENARIO id=p128_h1_wB_m1 outcome=reject_first kept=1 terminal=50 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:482304,cow:925168,two:911184 copyB=227840 ids=[50,59,49] cont=[59,49] digest=ac34bd8ea8e8ef0e190738050ece67816a662fe2d3686c518b58564b6a0ad12d result=EXACT
+SCENARIO id=p128_h1_wB_m2 outcome=reject_middle kept=2 terminal=31 winner=B corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:472048,cow:919184,two:900928 copyB=227840 ids=[50,31,43,38] cont=[43,38] digest=86ce72faefceceec972ac245e2536a41f26747a78df358a9a606be3ca3d17bc0 result=EXACT
+SCENARIO id=p128_h1_wB_m3 outcome=reject_last kept=3 terminal=50 winner=B corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:450572,cow:898776,two:879452 copyB=227840 ids=[50,31,50,61,48] cont=[61,48] digest=af0399ec1dfdcf1fd9acf9eb97dcd7771677edbaa7bfc2e0538a2c352e5dda47 result=EXACT
+SCENARIO id=p128_h1_wB_m4 outcome=full_accept kept=4 terminal=37 winner=B corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:428028,cow:880504,two:856908 copyB=227840 ids=[50,31,50,37,30,5] cont=[30,5] digest=b3fa2c789f1dca1cb8ffbf04f4ac06f718b365e87a594145686a8485308257ac result=EXACT
+SCENARIO id=p128_h1_wA_m4_cancel outcome=cancel_abort kept=0 terminal=0 winner=A corr=0 eos=0 fin=0 rows=serial:2/2/2,two:10/10/2,fork:9/9/2,cow:9/9/2 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:442132,cow:891404,two:915320 copyB=227840 ids=[50,59] cont=[50,59] digest=cf00e21ab752f884c453593b35559213a71e6168e6315788e16266c6c49dc2b8 result=EXACT
+SCENARIO id=p127_h2_wA_m1 outcome=reject_first kept=1 terminal=57 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:472696,cow:1379784,two:900512 copyB=455680 ids=[57,26,41] cont=[26,41] digest=c3214dcb98f374afe9e2e62cc48e42eb249ff7d1347cd26975a1cdb30467986e result=EXACT
+SCENARIO id=p127_h2_wA_m2 outcome=reject_middle kept=2 terminal=51 winner=A corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[57,51,23,25] cont=[23,25] digest=561c35d0abf818b98560d3f2cf3ba13ea86a300594077524ab964ab639478617 result=EXACT
+SCENARIO id=p127_h2_wA_m3 outcome=reject_last kept=3 terminal=8 winner=A corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:445236,cow:1353392,two:873052 copyB=455680 ids=[57,51,8,49,42] cont=[49,42] digest=acf5ab30cd9dbac82bd42a0756b88739b696433dd246192758e0cc6fcff21b64 result=EXACT
+SCENARIO id=p127_h2_wA_m4 outcome=full_accept kept=4 terminal=48 winner=A corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:423760,cow:1332984,two:851576 copyB=455680 ids=[57,51,8,48,9,51] cont=[9,51] digest=d56ad856c069ce6cdac16ff6ce88f35e4b689bc9a679a71a4ae411763a3d807a result=EXACT
+SCENARIO id=p127_h2_wB_m1 outcome=reject_first kept=1 terminal=57 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:472696,cow:1379784,two:900512 copyB=455680 ids=[57,26,41] cont=[26,41] digest=c3214dcb98f374afe9e2e62cc48e42eb249ff7d1347cd26975a1cdb30467986e result=EXACT
+SCENARIO id=p127_h2_wB_m2 outcome=reject_middle kept=2 terminal=10 winner=B corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:467780,cow:1371664,two:895596 copyB=455680 ids=[57,10,29,63] cont=[29,63] digest=856eab0d9a6cd3dba53a11d01f89845fd4d3701b4d4c1e8136ae9aa9b542ce59 result=EXACT
+SCENARIO id=p127_h2_wB_m3 outcome=reject_last kept=3 terminal=13 winner=B corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:445236,cow:1353392,two:873052 copyB=455680 ids=[57,10,13,38,62] cont=[38,62] digest=62a748cc1217df1179d822d17bf8e11dc3de1d7bfdecb4a9acbfda1f9c3d5cfa result=EXACT
+SCENARIO id=p127_h2_wB_m4 outcome=full_accept kept=4 terminal=45 winner=B corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:423760,cow:1332984,two:851576 copyB=455680 ids=[57,10,13,45,26,3] cont=[26,3] digest=e044ba0c9fba52ab78139caf823744cc3028afbddd7ebc2964d56e7a060535f1 result=EXACT
+SCENARIO id=p127_h2_wA_m4_cancel outcome=cancel_abort kept=0 terminal=0 winner=A corr=0 eos=0 fin=0 rows=serial:2/2/2,two:10/10/2,fork:9/9/2,cow:9/9/2 bf16=serial:200704,two:205824,fork:204800,cow:204800 moved=fork:437864,cow:1344952,two:921024 copyB=455680 ids=[57,26] cont=[57,26] digest=ddfc39a67777cb1d29678f3103b48efc6bbf2fb022a58f548dcceba4a44899e3 result=EXACT
+SCENARIO id=p128_h2_wA_m1 outcome=reject_first kept=1 terminal=43 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:482304,cow:925168,two:911184 copyB=227840 ids=[43,18,62] cont=[18,62] digest=6fa43615068d3d00082a38be0c5942a279b4884eee8932b1f57fa80dcde14a96 result=EXACT
+SCENARIO id=p128_h2_wA_m2 outcome=reject_middle kept=2 terminal=46 winner=A corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:472048,cow:919184,two:900928 copyB=227840 ids=[43,46,18,1] cont=[18,1] digest=8a9efb7e0df7ed677dd091b32dedc99833470db2621958579d1bdde4bd73910c result=EXACT
+SCENARIO id=p128_h2_wA_m3 outcome=reject_last kept=3 terminal=34 winner=A corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:450572,cow:898776,two:879452 copyB=227840 ids=[43,46,34,31,19] cont=[31,19] digest=ec565d3462e8564e302d81b84556f8bc7e17fb865ff97c8c01139789bfaf081b result=EXACT
+SCENARIO id=p128_h2_wA_m4 outcome=full_accept kept=4 terminal=34 winner=A corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:428028,cow:880504,two:856908 copyB=227840 ids=[43,46,34,34,29,26] cont=[29,26] digest=96be4a2698cb4c835eea515af18ddacb03f7ffc7507e8ff850db1956a80c819d result=EXACT
+SCENARIO id=p128_h2_wB_m1 outcome=reject_first kept=1 terminal=43 winner=A corr=1 eos=0 fin=0 rows=serial:3/3/3,two:10/10/4,fork:9/9/3,cow:9/9/3 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:482304,cow:925168,two:911184 copyB=227840 ids=[43,18,62] cont=[18,62] digest=6fa43615068d3d00082a38be0c5942a279b4884eee8932b1f57fa80dcde14a96 result=EXACT
+SCENARIO id=p128_h2_wB_m2 outcome=reject_middle kept=2 terminal=12 winner=B corr=1 eos=0 fin=0 rows=serial:4/4/4,two:10/10/5,fork:9/9/4,cow:9/9/4 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:472048,cow:919184,two:900928 copyB=227840 ids=[43,12,24,13] cont=[24,13] digest=a66683bdea1714e2a11d75b9dd2e9d98d355a548b02c1322f855c0bd60f4113f result=EXACT
+SCENARIO id=p128_h2_wB_m3 outcome=reject_last kept=3 terminal=52 winner=B corr=1 eos=0 fin=0 rows=serial:5/5/5,two:10/10/6,fork:9/9/5,cow:9/9/5 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:450572,cow:898776,two:879452 copyB=227840 ids=[43,12,52,46,37] cont=[46,37] digest=1d02282b6b0057b562a117e1e9e2979c79af3a27ba8c49bd3c740e99d7bfc666 result=EXACT
+SCENARIO id=p128_h2_wB_m4 outcome=full_accept kept=4 terminal=19 winner=B corr=0 eos=0 fin=0 rows=serial:6/6/6,two:10/10/7,fork:9/9/6,cow:9/9/6 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:428028,cow:880504,two:856908 copyB=227840 ids=[43,12,52,19,48,37] cont=[48,37] digest=d185f8d675b5d20ca38c4c48c70ff4da7b25bdbfaf1b7c1e3baa0f5980d7e364 result=EXACT
+SCENARIO id=p128_h2_wA_m4_cancel outcome=cancel_abort kept=0 terminal=0 winner=A corr=0 eos=0 fin=0 rows=serial:2/2/2,two:10/10/2,fork:9/9/2,cow:9/9/2 bf16=serial:201728,two:207872,fork:206848,cow:206848 moved=fork:442132,cow:891404,two:915320 copyB=227840 ids=[43,18] cont=[43,18] digest=ec378104e406460b622cdc1612d3806b60358beef1ea5a7eb0da25e8d1bdf0a4 result=EXACT
+== aggregate and coverage ==
+ROWS_SUMMARY scenarios=54 projected=serial:217,two:532,fork:478,cow:478 verified=serial:217,two:532,fork:478,cow:478 traversed=serial:217,two:265,fork:217,cow:217
+BF16_SUMMARY serial_branch_bytes=10865664 two_choice_bytes=11169792 one_fork_bytes=11114496 cow_attention_bytes=11114496
+COST_SUMMARY fork_moved=24561096 cow_moved=61134756 fork_per_10k_cow=4017 cow_copyB=18455040 two_moved=47990844 fork_launches=120 cow_launches=96 two_launches=258
+OUTCOME name=cancel_abort count=6
+OUTCOME name=early_eos count=3
+OUTCOME name=eos_bonus count=1
+OUTCOME name=full_accept count=10
+OUTCOME name=reject_first count=12
+OUTCOME name=reject_last count=11
+OUTCOME name=reject_middle count=11
+  [PASS] all scenarios exact: 54/54
+  [PASS] reject first/middle/last coverage
+  [PASS] correction/full-accept/EOS/early-EOS coverage
+  [PASS] rollback/cancel coverage
+  [PASS] aggregate fork moved bytes below whole-copy baseline
+  [PASS] multiple histories produce distinct first committed IDs
+== mutation controls ==
+  [PASS] mutation base tree evaluation ok
+  [PASS] mut sibling visibility: chain mask mismatches=7 token_changes=7
+  [PASS] mut moved position (p0+row): mismatches=5 token_changes=5
+  [PASS] sibling poison branch=A own_changed=3/3 other_clean=3/3 root_clean=1/1
+  [PASS] sibling poison branch=B own_changed=3/3 other_clean=3/3 root_clean=1/1
+  [PASS] mut loser/wrong restore offset detected: ring_slices=120 first=ring(layer=0,slot=0)
+  [PASS] mut explicit loser restore detected: state+continuation attention differ
+  [PASS] rollback cancel kept=0 restores parent and releases uncommitted page1
+  [PASS] p0=128 kept=1 keeps newly allocated page1 (no spurious release)
+== stale page / journal injection ==
+  [PASS] dirty free-page/workspace stale injection ignored by clean path
+  [PASS] stale per-step journal map reuse detected (ring_slices=120 first=ring(layer=0,slot=0))
+  [PASS] missing page1 attention masks group64 (-1), exact vs serial
+  [PASS] stale/zero injected page1 row changes parity (4 rows)
+  [PASS] repeated cost probe transactions status OK (64/case)
+CHECKS total=97 failures=0

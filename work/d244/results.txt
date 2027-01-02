@@ -1,0 +1,23 @@
+== g++ -O3 ==
+REFUTE endpoint_meta_equal_mixed_read pre_gen=1 mid_gen=2 post_gen=1 middle_needs_gen2=1
+REFUTE freed_while_reader_active gen=2
+PASS lease two_lanes=1 eight_lanes=1 blocked_commit=1 blocked_rollback=1 untouched_gen=1 foreign_reject=1
+PASS planner inflight_guard=1 stale_epoch=1 cancel=1 quarantine=1 ownership_change=1 retry=1
+PASS tx_planner_snapshot snapshot_isolated=1 endpoint_equal=1
+RESULT: PASS checks=140
+== clang++ -O3 ==
+REFUTE endpoint_meta_equal_mixed_read pre_gen=1 mid_gen=2 post_gen=1 middle_needs_gen2=1
+REFUTE freed_while_reader_active gen=2
+PASS lease two_lanes=1 eight_lanes=1 blocked_commit=1 blocked_rollback=1 untouched_gen=1 foreign_reject=1
+PASS planner inflight_guard=1 stale_epoch=1 cancel=1 quarantine=1 ownership_change=1 retry=1
+PASS tx_planner_snapshot snapshot_isolated=1 endpoint_equal=1
+RESULT: PASS checks=140
+== clang++ ASan+UBSan ==
+REFUTE endpoint_meta_equal_mixed_read pre_gen=1 mid_gen=2 post_gen=1 middle_needs_gen2=1
+REFUTE freed_while_reader_active gen=2
+PASS lease two_lanes=1 eight_lanes=1 blocked_commit=1 blocked_rollback=1 untouched_gen=1 foreign_reject=1
+PASS planner inflight_guard=1 stale_epoch=1 cancel=1 quarantine=1 ownership_change=1 retry=1
+PASS tx_planner_snapshot snapshot_isolated=1 endpoint_equal=1
+RESULT: PASS checks=140
+== mutation control: lease guard disabled ==
+MUTANT KILLED lease_guard_off (rc=1 marker=commit blocked by lane leases)

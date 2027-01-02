@@ -1,0 +1,5 @@
+D265 tree_plan_abi.patch dry-run on private V runtime/src copy:
+checking file runtime/src/runtime_internal.hpp
+checking file runtime/src/engine.cpp
+checking file runtime/src/forward.cpp
+D255 v_state_interface.patch is not merged here: its include/halomesh_engine.h hunk is outside D277 allowed input set (V/runtime/src, V/hip/attention*); D255 report already dry-ran it.

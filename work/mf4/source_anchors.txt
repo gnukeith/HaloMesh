@@ -1,0 +1,29 @@
+src/wire.rs|1076|pub fn build_prompt(
+src/wire.rs|1093|tool messages require tool_call_id
+src/wire.rs|1047|fn build_armor_authority(
+src/wire.rs|947|fn classify_user_message(
+src/wire.rs|1295|Reorder tool_result blocks to match preceding assistant tool_calls
+src/wire.rs|1649|pub struct ParsedToolCall {
+src/wire.rs|2089|pub fn validate_parsed_calls(
+src/wire.rs|19|pub const DSML
+src/wire.rs|1595|let prefix_boundaries = system_tools_page
+src/prefix.rs|32|pub const PAGE_TOKENS: usize = 128;
+src/prefix.rs|708|pub fn insert_checkpoint_with_images(
+src/prefix.rs|835|token_len: full_blocks * PAGE_TOKENS,
+src/prefix.rs|873|pub(crate) fn acquire_for_key(
+src/prefix.rs|1468|pub struct PrefixHit {
+src/http.rs|405|fn parse_session_request(
+src/http.rs|508|fn acquire_hit(
+src/http.rs|554|fn publish_checkpoint(
+src/http.rs|758|async fn armor_gate(
+src/http.rs|1333|let cached_tokens = if live_prefix_cache {
+src/http.rs|1896|if let Err(failure) = armor_gate(
+src/scheduler.rs|1228|pub fn submit_async_with_prefix_hints(
+src/scheduler.rs|897|pub type SchedulerCompletion =
+src/ffi.rs|5455|pub enum ArmorVerdict {
+src/ffi.rs|5503|pub trait ArmorGuard: Send + Sync {
+src/ffi.rs|6056|pub struct MockBackend {
+src/tokenizer.rs|45|pub fn from_file(
+src/session.rs|8|pub const SESSION_HEADER
+core/src/tenancy.rs|69|pub fn armor_decision(
+core/src/tenancy.rs|120|pub fn armor_final_decision(

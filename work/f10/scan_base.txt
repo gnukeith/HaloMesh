@@ -1,0 +1,263 @@
+performance red-flag scan
+Scope: 1 file(s), whole contents
+
+64 hit(s): 0 HIGH, 64 CHECK, in 1 file(s)
+
+CHECK BARRIER_ADDED            tree_base/kernels/runtime/src/spec_telemetry.hpp:488  [added]
+      std::atomic_thread_fence(std::memory_order_acquire);
+      -> Barrier or fence added. Each one stalls the workgroup. Make sure it's required for correctness.
+
+CHECK ATOMIC_OR_VOLATILE       tree_base/kernels/runtime/src/spec_telemetry.hpp:564  [added]
+      std::atomic<uint64_t> seq_{0};
+      -> Atomics or volatile. Can serialize work or block optimization. Check contention and necessity.
+
+CHECK ATOMIC_OR_VOLATILE       tree_base/kernels/runtime/src/spec_telemetry.hpp:565  [added]
+      std::atomic<uint64_t> version_{0};
+      -> Atomics or volatile. Can serialize work or block optimization. Check contention and necessity.
+
+CHECK ATOMIC_OR_VOLATILE       tree_base/kernels/runtime/src/spec_telemetry.hpp:566  [added]
+      std::atomic<uint64_t> words_[W_COUNT];
+      -> Atomics or volatile. Can serialize work or block optimization. Check contention and necessity.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:892  [added]
+      void puts(const char *s) { append(s, std::strlen(s)); }
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:893  [added]
+      __attribute__((format(printf, 2, 3))) void printf(const char *fmt, ...) {
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1601  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1624  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1650  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1664  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1680  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1694  [added]
+      out.printf(",\"%s\":[", names[j]);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1698  [added]
+      out.printf("%llu", (unsigned long long)arrays[j][i]);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1702  [added]
+      out.printf("%.6f", v);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1712  [added]
+      out.puts("\"slot\":null,\"alloc_gen\":null");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1714  [added]
+      out.printf("\"slot\":%u,\"alloc_gen\":%llu", r.slot,
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1719  [added]
+      out.puts(",\"outcome\":\"cancelled\"");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1721  [added]
+      out.printf(",\"planned_proposed\":%u,\"planned_verify_rows\":%u", r.proposed,
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1724  [added]
+      out.puts(",\"planned_proposed\":null,\"planned_verify_rows\":null");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1726  [added]
+      out.puts(",\"reached\":null,\"accepted\":null,\"committed\":null,"
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1730  [added]
+      out.printf(",\"K\":%u,\"M\":%u,\"outcome\":\"%s\"", r.proposed, r.verify_rows,
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1735  [added]
+      out.printf(",\"planned_proposed\":%u,\"planned_verify_rows\":%u,"
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1742  [added]
+      out.printf(",\"reached\":%u,\"accepted\":%u,\"committed\":%u,\"wasted\":%u,"
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1747  [added]
+      out.printf(",\"reject_depth\":%u", r.reject_depth);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1749  [added]
+      out.printf(",\"rollback\":%s,\"greedy\":%s,\"source\":\"%s\",\"pos\":[",
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1758  [added]
+      out.printf("[1,%u,%u,%.6f]", got_reached, got_accepted, cond);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1760  [added]
+      out.puts("]}");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1764  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1786  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1817  [added]
+      out.puts(",\"rejection_depth_hist\":[");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1820  [added]
+      out.printf("%llu", (unsigned long long)scratch.rejection_depth_hist[i]);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1822  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1842  [added]
+      out.printf("],\"ok\":%s,\"status\":%d", status == 0 ? "true" : "false", status);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1844  [added]
+      out.puts("}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1852  [added]
+      out.printf("{\"schema\":\"halomesh.spec_telemetry.v1\",\"event\":\"%s\",", event);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1853  [added]
+      if (include_complete) out.printf("\"complete\":%s,", complete ? "true" : "false");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1854  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1890  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1896  [added]
+      out.puts("\"detail_dropped\":null");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1898  [added]
+      out.printf("\"detail_dropped\":%lld", (long long)ddropped);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1902  [added]
+      out.puts(",\"rejection_depth_hist\":[");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1905  [added]
+      out.printf("%llu", (unsigned long long)total.rejection_depth_hist[i]);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1907  [added]
+      out.printf("],\"rejection_depth_overflow\":%llu,"
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1917  [added]
+      out.puts(",\"buckets\":{");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1921  [added]
+      out.printf("\"%s\":", names[b]);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1928  [added]
+      out.puts("\"by_S\":{");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1934  [added]
+      out.printf("\"%u\":", s);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1941  [added]
+      out.puts("\"slots\":[");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1948  [added]
+      out.printf("{\"slot\":%u,", s);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1956  [added]
+      out.puts("\"generations\":[");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1960  [added]
+      out.printf("{\"slot\":%u,\"alloc_gen\":%llu,", x.slot,
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1979  [added]
+      out.puts("}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1987  [added]
+      out.puts(",\"by_S\":{}");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1989  [added]
+      out.puts(",\"slots\":[],\"generations\":[]}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:1996  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2005  [added]
+      out.puts("}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2010  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2016  [added]
+      out.puts("}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2021  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2027  [added]
+      out.printf("\"slot\":%u,", s);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2029  [added]
+      out.puts("}}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2035  [added]
+      out.printf(
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2043  [added]
+      out.printf("\"slot\":%u,\"alloc_gen\":%llu,", x.slot, (unsigned long long)x.alloc_gen);
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+CHECK LOGGING_IN_PATH          tree_base/kernels/runtime/src/spec_telemetry.hpp:2045  [added]
+      out.puts("}}\n");
+      -> Logging or printing. Must be compiled out or gated off in the token loop and in kernels.
+
+For every hit, the final report must say: Fixed, Justified (one line why, with a benchmark if it
+touches a hot path), or False positive.

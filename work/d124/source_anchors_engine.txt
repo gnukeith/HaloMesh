@@ -1,0 +1,21 @@
+941:    if (e.spec_telemetry.enabled()) s->alloc_gen = e.next_alloc_gen++;
+1216:    bool spec_telemetry_on = false;
+1217:    int spec_telemetry_fd = -1;
+1220:                                         e.cfg.rank == 0u, spec_telemetry_on,
+1221:                                         spec_telemetry_fd))
+1296:    const bool telemetry_rank0 = spec_telemetry_on && e.cfg.rank == 0u;
+1297:    if (!e.spec_telemetry.configure(telemetry_rank0,
+1302:    if (telemetry_rank0 && !e.spec_telemetry.start_output_fd(spec_telemetry_fd)) {
+1303:        e.spec_telemetry.configure(false, 0u);
+1572:    e.spec_telemetry.emit_drain_queued(e.step_counter, drained);
+1573:    e.spec_telemetry.stop_output();
+2116:hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx) {
+2123:    const bool telemetry_on = e.spec_telemetry.enabled();
+2124:    e.spec_telemetry.begin_step();
+2131:            e.spec_telemetry.finalize_step_queued(e.step_counter, int(status), end_ns);
+2163:                    step_profile::finish_publication(step_prof(e), false);
+2172:                    step_profile::finish_publication(step_prof(e), true);
+2181:        e.spec_telemetry.finalize_step_queued(e.step_counter, int(HM_ENGINE_OK), end_ns);
+2182:        e.spec_telemetry.maybe_emit_periodic_queued(e.step_counter);
+2545:        step_profile::finish_publication(step_prof(e), st == HM_ENGINE_OK);
+2638:        return run_step(*eng, *batch, cb, cb_ctx);

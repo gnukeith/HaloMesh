@@ -1,0 +1,76 @@
+g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+NEGATIVE engine_accept_overshoot detected=1 target_count_1x64_vs_1x64
+NEGATIVE boundary_lt_to_le detected=1 k=1_token1_instead_of_token3
+NEGATIVE accept_equality_le detected=1 equality_8_to_8_rejects_strict_only
+NEGATIVE fresh_u3_grid_mod_D detected=1 counts_3_3_2_not_uniform_1_3
+NEGATIVE nonnormalized_zero_residual detected=1 sum_7_of_8_rejected
+NEGATIVE_RESULT all_detected=1
+BOUNDARIES PASS
+ACCEPTANCE_BOUNDARIES PASS
+COST N=129280 M=2^53 full_residual_model_bytes P_mass=1034240 Q_mass=1034240 interval_vectors=6205464 prefix_e=1034240 d_mass=1034240 total=10342424 compact_min_full_residual=3102720 compact_target_only=1034240
+COST engine_buffers kVocab=129280 p_probs=1034240 residual=1034240 pending_q_probs_per_row=1034240 spec_q_slab_bytes=11034624 kMaxDraftBlock=8
+COST small_pair M=8 P=(3,5) Q=(4,4) exact_accept_pairs=56/64 engine_accept_pairs=56/64 target_only_accept_pairs=32/64 exact_draws_accept=1_reject=2 target_draws=1
+WITNESS seedA=51669520 draft=0.028968129040111368 verify=0.99999979197750588 base_q=0.038082751902985185 base_p=0.038082765770597285 cand_q=0.038082785667895025 cand_p=0.038082750732448316 reject_mass=9.1735533780390455e-07 base_accept=1 cand_accept=0
+WITNESS device q=(0.0380827859 0.9619172215) p=(0.03808274865 0.9619172215) gpu_res=0 sum_q=1.0000000074505806 sum_p=0.99999997019767761 cpu_wq=0.039590482189855294 cpu_wp=0.039590482189855294 cpu_res=0
+WITNESS seedB=5104757 draft=0.54926578814769855 verify=0.50000014840466678 oldp=0.50000023841863594 oldq=0.99999952316295548 base_accept=1 candidate_accept=0 exact_accept=0 exact_y=1 target_y=1
+WITNESS seedC=8 draft=0.73402406744796722 verify=0.99023844177140885 eq_boundary_tok=1
+WITNESS M53 masses p_lo=343018905272320 q_lo=343019240816640 D=335544320 floor=9007190443822567 rem=4272485826560 engine_A=9007190443822568 engine_pairs_gt=1 exact_seed_y=1 target_seed_y=1
+WITNESS PASS
+SEEDED_REPLAY deterministic=1 traces=8 seeds=42,43 boundary_equality_reject=1 target_unchanged=1 QeqP_accept_all=1
+SEEDED_REPLAY PASS
+GRID M=4 N=3 pairs=225 draws_exact=14400 draws_engine=14400 draws_target=3600 exact_fail=0 target_fail=0 engine_mismatch_pairs=60 negdef_pairs=42 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=4 N=3 exact_accept_triples=7008/14400 engine_accept_triples=7272 target_accept_pairs=1200/3600 expected_exact=7008 expected_engine=7272 expected_target=1200
+GRID M=5 N=3 pairs=441 draws_exact=55125 draws_engine=55125 draws_target=11025 exact_fail=0 target_fail=0 engine_mismatch_pairs=264 negdef_pairs=198 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=5 N=3 exact_accept_triples=27825/55125 engine_accept_triples=29490 target_accept_pairs=3675/11025 expected_exact=27825 expected_engine=29490 expected_target=3675
+GRID M=6 N=4 pairs=7056 draws_exact=1524096 draws_engine=1524096 draws_target=254016 exact_fail=0 target_fail=0 engine_mismatch_pairs=2460 negdef_pairs=1368 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=6 N=4 exact_accept_triples=702432/1524096 engine_accept_triples=722520 target_accept_pairs=63504/254016 expected_exact=702432 expected_engine=722520 expected_target=63504
+GRID M=7 N=3 pairs=1296 draws_exact=444528 draws_engine=444528 draws_target=63504 exact_fail=0 target_fail=0 engine_mismatch_pairs=975 negdef_pairs=780 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=7 N=3 exact_accept_triples=234612/444528 engine_accept_triples=247485 target_accept_pairs=21168/63504 expected_exact=234612 expected_engine=247485 expected_target=21168
+GRID M=8 N=3 pairs=2025 draws_exact=1036800 draws_engine=1036800 draws_target=129600 exact_fail=0 target_fail=0 engine_mismatch_pairs=1188 negdef_pairs=936 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=8 N=3 exact_accept_triples=555264/1036800 engine_accept_triples=576384 target_accept_pairs=43200/129600 expected_exact=555264 expected_engine=576384 expected_target=43200
+GRID M=8 N=4 pairs=27225 draws_exact=13939200 draws_engine=13939200 draws_target=1742400 exact_fail=0 target_fail=0 engine_mismatch_pairs=17772 negdef_pairs=11992 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=8 N=4 exact_accept_triples=6741504/13939200 engine_accept_triples=6986144 target_accept_pairs=435600/1742400 expected_exact=6741504 expected_engine=6986144 expected_target=435600
+TOTAL pairs=38268 exact_draws=17014149 engine_draws=17014149 target_draws=2204145 exact_fail=0 target_fail=0 engine_mismatch_pairs=22719 negdef_pairs=15316 exact_accept_triples=8268645 engine_accept_triples=8569295 target_accept_pairs=568347
+RESULT checks=19732936 failures=0
+clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+NEGATIVE engine_accept_overshoot detected=1 target_count_1x64_vs_1x64
+NEGATIVE boundary_lt_to_le detected=1 k=1_token1_instead_of_token3
+NEGATIVE accept_equality_le detected=1 equality_8_to_8_rejects_strict_only
+NEGATIVE fresh_u3_grid_mod_D detected=1 counts_3_3_2_not_uniform_1_3
+NEGATIVE nonnormalized_zero_residual detected=1 sum_7_of_8_rejected
+NEGATIVE_RESULT all_detected=1
+BOUNDARIES PASS
+ACCEPTANCE_BOUNDARIES PASS
+COST N=129280 M=2^53 full_residual_model_bytes P_mass=1034240 Q_mass=1034240 interval_vectors=6205464 prefix_e=1034240 d_mass=1034240 total=10342424 compact_min_full_residual=3102720 compact_target_only=1034240
+COST engine_buffers kVocab=129280 p_probs=1034240 residual=1034240 pending_q_probs_per_row=1034240 spec_q_slab_bytes=11034624 kMaxDraftBlock=8
+COST small_pair M=8 P=(3,5) Q=(4,4) exact_accept_pairs=56/64 engine_accept_pairs=56/64 target_only_accept_pairs=32/64 exact_draws_accept=1_reject=2 target_draws=1
+WITNESS seedA=51669520 draft=0.028968129040111368 verify=0.99999979197750588 base_q=0.038082751902985185 base_p=0.038082765770597285 cand_q=0.038082785667895025 cand_p=0.038082750732448316 reject_mass=9.1735533780390455e-07 base_accept=1 cand_accept=0
+WITNESS device q=(0.0380827859 0.9619172215) p=(0.03808274865 0.9619172215) gpu_res=0 sum_q=1.0000000074505806 sum_p=0.99999997019767761 cpu_wq=0.039590482189855294 cpu_wp=0.039590482189855294 cpu_res=0
+WITNESS seedB=5104757 draft=0.54926578814769855 verify=0.50000014840466678 oldp=0.50000023841863594 oldq=0.99999952316295548 base_accept=1 candidate_accept=0 exact_accept=0 exact_y=1 target_y=1
+WITNESS seedC=8 draft=0.73402406744796722 verify=0.99023844177140885 eq_boundary_tok=1
+WITNESS M53 masses p_lo=343018905272320 q_lo=343019240816640 D=335544320 floor=9007190443822567 rem=4272485826560 engine_A=9007190443822568 engine_pairs_gt=1 exact_seed_y=1 target_seed_y=1
+WITNESS PASS
+SEEDED_REPLAY deterministic=1 traces=8 seeds=42,43 boundary_equality_reject=1 target_unchanged=1 QeqP_accept_all=1
+SEEDED_REPLAY PASS
+GRID M=4 N=3 pairs=225 draws_exact=14400 draws_engine=14400 draws_target=3600 exact_fail=0 target_fail=0 engine_mismatch_pairs=60 negdef_pairs=42 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=4 N=3 exact_accept_triples=7008/14400 engine_accept_triples=7272 target_accept_pairs=1200/3600 expected_exact=7008 expected_engine=7272 expected_target=1200
+GRID M=5 N=3 pairs=441 draws_exact=55125 draws_engine=55125 draws_target=11025 exact_fail=0 target_fail=0 engine_mismatch_pairs=264 negdef_pairs=198 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=5 N=3 exact_accept_triples=27825/55125 engine_accept_triples=29490 target_accept_pairs=3675/11025 expected_exact=27825 expected_engine=29490 expected_target=3675
+GRID M=6 N=4 pairs=7056 draws_exact=1524096 draws_engine=1524096 draws_target=254016 exact_fail=0 target_fail=0 engine_mismatch_pairs=2460 negdef_pairs=1368 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=6 N=4 exact_accept_triples=702432/1524096 engine_accept_triples=722520 target_accept_pairs=63504/254016 expected_exact=702432 expected_engine=722520 expected_target=63504
+GRID M=7 N=3 pairs=1296 draws_exact=444528 draws_engine=444528 draws_target=63504 exact_fail=0 target_fail=0 engine_mismatch_pairs=975 negdef_pairs=780 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=7 N=3 exact_accept_triples=234612/444528 engine_accept_triples=247485 target_accept_pairs=21168/63504 expected_exact=234612 expected_engine=247485 expected_target=21168
+GRID M=8 N=3 pairs=2025 draws_exact=1036800 draws_engine=1036800 draws_target=129600 exact_fail=0 target_fail=0 engine_mismatch_pairs=1188 negdef_pairs=936 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=8 N=3 exact_accept_triples=555264/1036800 engine_accept_triples=576384 target_accept_pairs=43200/129600 expected_exact=555264 expected_engine=576384 expected_target=43200
+GRID M=8 N=4 pairs=27225 draws_exact=13939200 draws_engine=13939200 draws_target=1742400 exact_fail=0 target_fail=0 engine_mismatch_pairs=17772 negdef_pairs=11992 negdef_unexpected_ok=0 engine_error_draws=0
+GRIDSTAT M=8 N=4 exact_accept_triples=6741504/13939200 engine_accept_triples=6986144 target_accept_pairs=435600/1742400 expected_exact=6741504 expected_engine=6986144 expected_target=435600
+TOTAL pairs=38268 exact_draws=17014149 engine_draws=17014149 target_draws=2204145 exact_fail=0 target_fail=0 engine_mismatch_pairs=22719 negdef_pairs=15316 exact_accept_triples=8268645 engine_accept_triples=8569295 target_accept_pairs=568347
+RESULT checks=19732936 failures=0
+CROSS_COMPILER_IDENTICAL g++=clang++
+ORACLE GRID M=4 N=3 pairs=225 exact_ok=225 engine_checked=225 engine_mismatch=60
+ORACLE GRID M=5 N=3 pairs=441 exact_ok=441 engine_checked=300 engine_mismatch=187
+ORACLE GRID M=8 N=3 pairs=2025 exact_ok=2025 engine_checked=300 engine_mismatch=129
+ORACLE RNG seed_draws=6 exact=1
+ORACLE ENGINE_COUNTEREXAMPLE P=(1,7) Q=(3,5) M=8 counts=[72, 440] target=[64, 448] mismatch=1
+ORACLE RESULT PASS
+RUN_OK

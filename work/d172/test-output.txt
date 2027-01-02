@@ -1,0 +1,26 @@
+
+running 21 tests
+test active_cancel_flag_preserves_status_and_isolation ... ok
+test active_foreign_purge_cancel_step_retains_debt ... ok
+test anchors_from_h_scheduler_tests ... ok
+test arrival_queue_wait_keeps_admission_anchor_visible ... ok
+test arrivals_mid_mixed_get_fresh_window_and_keep_decoder_debt ... ok
+test client_receipt_lag_gap_is_outside_worker_window ... ok
+test duplicate_multitoken_steps_keep_floor ... ok
+test failed_consumer_and_ring_overflow_are_sequence_local ... ok
+test h_full_cold_trace_protects_every_expiry_for_orig_and_new ... ok
+test naive_retention_without_catchup_would_reject_cold ... ok
+test pending_cancel_packed_in_step_does_not_reset_window ... ok
+test record_duplicate_right_limit_and_audit ... ok
+test record_overflow_caps_history_at_floor ... ok
+test record_retains_debt_across_non_delivery_steps ... ok
+test residual_zero_margin_full_ring_control_step_gap ... ok
+test s2_purge_parked_user_retains_decoder_debt ... ok
+test s2_ttl_expiry_retains_decoder_debt ... ok
+test shutdown_fails_active_parked_and_queued_without_cancel_steps ... ok
+test step_id_overflow_rejects_without_wrapping ... ok
+test tool_resume_gets_fresh_window_and_new_lease_origin ... ok
+test updated_h_scheduler_test_values ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+

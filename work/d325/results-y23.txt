@@ -1,0 +1,111 @@
+# arm=y23 built: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3) / clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+# typecheck:
+g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+EXPECTED REJECT type_probe g++: type_probe.cpp: In function 'int main()':
+OK type_probe_ok g++
+clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+EXPECTED REJECT type_probe clang++: type_probe.cpp:9:16: error: cannot convert 'std::unique_ptr<int>' to 'uint32_t' (aka 'unsigned int') without a conversion operator
+OK type_probe_ok clang++
+# g++ and clang++ normalized logs identical
+d325 arm=y23 three-rank host injection (L3 synthetic, no device/RDMA)
+source: pinned/y23 gate HMG2 + exact hybrid; mb4 HMG1 two-phase; y21 no gate
+CASE clean_deferred arm=y23 step=1 status=0/0/0 entries=1/1/1 commits=2/2/2 cb=6/6/6 tok=6/6/6 state_eq=1 changed=111 gate_r=3 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[none] wall=Xus
+CASE clean_deferred arm=y23 step=2 status=0/0/0 entries=1/1/1 commits=2/2/2 cb=6/6/6 tok=6/6/6 state_eq=1 changed=111 gate_r=3 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[none] wall=Xus
+CASE out_of_order_eager arm=y23 step=1 status=9/9/9 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[none] wall=Xus
+CASE reversed_slot_eager arm=y23 step=1 status=9/9/9 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=0 label=gate.group.ag status=0/0/0 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=0,0,1/0,0,1/0,0,2 fault=none/none/none] wall=Xus
+CASE mismatch_anchor arm=y23 step=1 status=9/9/9 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=2 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=1 label=gate.group.ag status=0/0/0 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,2 fault=none/none/none] wall=Xus
+CASE late_local_error arm=y23 step=1 status=9/9/9 entries=1/1/1 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=3 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[none] wall=Xus
+CASE empty_group_integrated arm=y23 step=1 status=9/9/9 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=0 changed=111 gate_r=2 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=1 label=gate.group.ag status=0/0/0 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,2 fault=none/none/none] wall=Xus
+DIRECT empty-group arm=y23 status=9/9/9 sealed=9/9/9 rounds=1/1/1 ord=0/0/0 events=3
+DIRECT mixed-empty arm=y23 status=9/9/9 rounds=1/1/1 ord=0/0/0
+CASE asym_gate_group arm=y23 step=1 status=4/4/4 entries=1/1/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=0 inner_r=0 proj=2 pkt=2 merge=0 hyb=0 red=1 first_div=[AG idx=1 label=gate.group.ag status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,1 fault=none/none/asym_after_data] wall=Xus
+  EV r=0 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=0 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=1 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=1 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=2 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=1/0/1
+CASE asym_gate_group_body arm=y23 step=1 status=0/0/0 entries=1/1/1 commits=2/2/2 cb=6/6/6 tok=6/6/6 state_eq=1 changed=111 gate_r=3 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[none] wall=Xus
+CASE asym_packet arm=y23 step=1 status=4/4/4 entries=1/1/1 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=2 gate_to=0 inner_r=0 proj=3 pkt=3 merge=2 hyb=0 red=0 first_div=[AG idx=2 label=packet status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=-1,-1,0/-1,-1,0/-1,-1,0 fault=none/none/asym_after_data] wall=Xus
+  EV r=0 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=0 ch=INL idx=0 seq=0 label=agree.sel status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=1 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=1 ch=INL idx=0 seq=0 label=agree.sel status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=2 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=-1/-1/0
+  EV r=2 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+CASE asym_agree arm=y23 step=1 status=4/4/4 entries=1/1/1 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=2 gate_to=0 inner_r=0 proj=3 pkt=3 merge=3 hyb=0 red=0 first_div=[INL idx=0 label=agree.sel status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=-1,-1,0/-1,-1,0/-1,-1,0 fault=none/none/asym_after_data] wall=Xus
+  EV r=0 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=0 ch=INL idx=1 seq=1 label=agree.sel status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=1 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=1 ch=INL idx=1 seq=1 label=agree.sel status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=2 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=2 ch=INL idx=0 seq=0 label=agree.sel status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=-1/-1/0
+CASE asym_hybrid arm=y23 step=1 status=4/4/4 entries=1/1/1 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=2 gate_to=2 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[AG idx=3 label=gate.terminal.ag status=4/4/4 data=0/0/0 posted=1/1/0 gate(phase/ord/kind)=1,1,2/1,1,2/1,1,2 fault=timeout/timeout/fatal_latched] wall=Xus
+  EV r=0 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/1/2
+  EV r=1 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/1/2
+  EV r=2 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=2 ch=INL idx=2 seq=2 label=hybrid status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=-1/-1/0
+CASE asym_terminal_resolve arm=y23 step=1 status=0/0/4 entries=1/1/1 commits=2/2/0 cb=6/6/0 tok=6/6/0 state_eq=0 changed=111 gate_r=2 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=1 first_div=[AG idx=3 label=gate.terminal.ag status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,1,2/1,1,2/1,1,2 fault=none/none/asym_after_data] wall=Xus
+  EV r=2 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=1/1/2
+CASE asym_terminal_resolve_rank0 arm=y23 step=1 status=4/0/0 entries=1/1/1 commits=0/2/2 cb=0/6/6 tok=0/6/6 state_eq=0 changed=111 gate_r=2 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=1 first_div=[AG idx=3 label=gate.terminal.ag status=4/0/0 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,1,2/1,1,2/1,1,2 fault=asym_after_data/none/none] wall=Xus
+  EV r=0 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=1/1/2
+CASE asym_terminal_resolve_retry arm=y23 step=1 status=0/0/4 entries=1/1/1 commits=2/2/0 cb=6/6/0 tok=6/6/0 state_eq=0 changed=111 gate_r=2 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=1 first_div=[AG idx=3 label=gate.terminal.ag status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,1,2/1,1,2/1,1,2 fault=none/none/asym_after_data] wall=Xus
+  EV r=2 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=1/1/2
+CASE asym_terminal_resolve_retry arm=y23 step=2 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=0 changed=110 gate_r=0 gate_to=2 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=1 first_div=[AG idx=0 label=gate.terminal.ag status=4/4/4 data=0/0/0 posted=1/1/0 gate(phase/ord/kind)=0,0,2/0,0,2/0,0,2 fault=timeout/timeout/fatal_latched] wall=Xus
+  EV r=0 ch=AG idx=4 seq=4 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=0/0/2
+  EV r=1 ch=AG idx=4 seq=4 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=0/0/2
+  EV r=2 ch=AG idx=4 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+CASE asym_propose_terminal_retry arm=y23 step=1 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=0 gate_to=2 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=0 label=gate.terminal.ag status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=0,0,2/0,0,2/0,0,2 fault=none/none/asym_after_data] wall=Xus
+  EV r=0 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=1 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=2 ch=AG idx=0 seq=0 label=gate.terminal.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=0/0/2
+CASE asym_propose_terminal_retry arm=y23 step=2 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=000 gate_r=0 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[none] wall=Xus
+  EV r=0 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+  EV r=1 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+  EV r=2 ch=AG idx=1 seq=0 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+CASE asym_propose_terminal_after_cb_retry arm=y23 step=1 status=0/0/0 entries=1/1/1 commits=2/2/2 cb=6/6/6 tok=6/6/6 state_eq=1 changed=111 gate_r=3 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[none] wall=Xus
+CASE asym_propose_terminal_after_cb_retry arm=y23 step=2 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=0 gate_to=2 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=0 label=gate.terminal.ag status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=0,0,2/0,0,2/0,0,2 fault=none/none/asym_after_data] wall=Xus
+  EV r=0 ch=AG idx=5 seq=5 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=1 ch=AG idx=5 seq=5 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=2 ch=AG idx=4 seq=4 label=gate.terminal.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=asym_after_data gate=0/0/2
+CASE late_dma_gate_group arm=y23 step=1 status=4/4/4 entries=1/1/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=1 inner_r=0 proj=2 pkt=2 merge=0 hyb=0 red=1 first_div=[AG idx=1 label=gate.group.ag status=0/0/4 data=1/1/0 posted=1/1/1 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,1 fault=none/none/late_dma_timeout] wall=Xus
+  EV r=0 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=0 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=1 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=1 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=2 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=1 late=1 fault=late_dma_timeout gate=1/0/1
+CASE late_dma_terminal_resolve_retry arm=y23 step=1 status=0/0/4 entries=1/1/1 commits=2/2/0 cb=6/6/0 tok=6/6/0 state_eq=0 changed=111 gate_r=2 gate_to=1 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=1 first_div=[AG idx=3 label=gate.terminal.ag status=0/0/4 data=1/1/0 posted=1/1/1 gate(phase/ord/kind)=1,1,2/1,1,2/1,1,2 fault=none/none/late_dma_timeout] wall=Xus
+  EV r=2 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=1 late=1 fault=late_dma_timeout gate=1/1/2
+CASE late_dma_terminal_resolve_retry arm=y23 step=2 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=0 changed=110 gate_r=0 gate_to=2 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=1 first_div=[AG idx=0 label=gate.terminal.ag status=4/4/4 data=0/0/0 posted=1/1/0 gate(phase/ord/kind)=0,0,2/0,0,2/0,0,2 fault=timeout/timeout/fatal_latched] wall=Xus
+  EV r=0 ch=AG idx=4 seq=4 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=0/0/2
+  EV r=1 ch=AG idx=4 seq=4 label=gate.terminal.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=0/0/2
+  EV r=2 ch=AG idx=4 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+CASE abort_gate_group_before_retry arm=y23 step=1 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=2 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=1 label=gate.group.ag status=4/4/4 data=0/0/0 posted=1/1/0 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,1 fault=timeout/timeout/abort_before] wall=Xus
+  EV r=0 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=1 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=2 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=abort_before gate=1/0/1
+CASE abort_gate_group_before_retry arm=y23 step=2 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=000 gate_r=0 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[none] wall=Xus
+  EV r=0 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+  EV r=1 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+  EV r=2 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+CASE abort_gate_group_after arm=y23 step=1 status=4/4/4 entries=1/1/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=0 inner_r=0 proj=2 pkt=2 merge=0 hyb=0 red=1 first_div=[AG idx=1 label=gate.group.ag status=0/0/4 data=1/1/1 posted=1/1/1 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,1 fault=none/none/abort_after] wall=Xus
+  EV r=0 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=0 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=1 ch=AG idx=2 seq=2 label=packet status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=1 ch=AG idx=3 seq=2 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=2 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=1 peer_posted=1 late=0 fault=abort_after gate=1/0/1
+CASE launch_timeout_gate_group_retry arm=y23 step=1 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=1 gate_to=2 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[AG idx=1 label=gate.group.ag status=4/4/4 data=0/0/0 posted=1/1/0 gate(phase/ord/kind)=1,0,1/1,0,1/1,0,1 fault=timeout/timeout/launch_timeout] wall=Xus
+  EV r=0 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=1 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=1/0/1
+  EV r=2 ch=AG idx=1 seq=1 label=gate.group.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=launch_timeout gate=1/0/1
+CASE launch_timeout_gate_group_retry arm=y23 step=2 status=4/4/4 entries=0/0/0 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=000 gate_r=0 gate_to=0 inner_r=0 proj=0 pkt=0 merge=0 hyb=0 red=0 first_div=[none] wall=Xus
+  EV r=0 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+  EV r=1 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+  EV r=2 ch=AG idx=2 seq=1 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=0/0/2
+CASE abort_hybrid_before arm=y23 step=1 status=4/4/4 entries=1/1/1 commits=0/0/0 cb=0/0/0 tok=0/0/0 state_eq=1 changed=111 gate_r=2 gate_to=0 inner_r=2 proj=3 pkt=3 merge=3 hyb=3 red=0 first_div=[INL idx=2 label=hybrid status=4/4/4 data=0/0/0 posted=1/1/0 gate(phase/ord/kind)=-1,-1,0/-1,-1,0/-1,-1,0 fault=timeout/timeout/abort_before] wall=Xus
+  EV r=0 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=0 ch=INL idx=2 seq=2 label=hybrid status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=1 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=1 ch=INL idx=2 seq=2 label=hybrid status=4 posted=1 data=0 peer_posted=0 late=0 fault=timeout gate=-1/-1/0
+  EV r=2 ch=AG idx=3 seq=3 label=gate.terminal.ag status=4 posted=0 data=0 peer_posted=0 late=0 fault=fatal_latched gate=1/1/2
+  EV r=2 ch=INL idx=2 seq=2 label=hybrid status=4 posted=0 data=0 peer_posted=0 late=0 fault=abort_before gate=-1/-1/0
+digest=d6282a8367976a6a checks=66 failures=0

@@ -1,0 +1,1 @@
+OK 27 rows (12 coord.log passing, 6 old failure stops, 6 NoGap actual, 3 boundary/purge)

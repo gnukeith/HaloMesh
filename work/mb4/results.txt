@@ -1,0 +1,62 @@
+== inputs
+pinned/y12 manifest OK
+3c6015452226f34a06930da2110dcbd975be32d2e4e0b40410b6f6c37931bf3c  V/runtime/src/spec.cpp
+aeea90688448b1ba5e5c7384c640a66b749a0ae18deed24f28e2567748ef6f7c  V/runtime/src/runtime_internal.hpp
+eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8  V/runtime/src/engine.cpp
+6484628161e11b5bd3a3a088d5879bcc0aed65bb79b8f83731a9fc933b1e0cab  V/runtime/src/dspine2.cpp
+== build base g++
+== run base g++
+peak_rss_kb=43904
+== build base clang++
+== run base clang++
+peak_rss_kb=43896
+== base: g++ and clang++ logs identical
+arm=base cases=34 checks_failed=0
+== build cand g++
+== run cand g++
+peak_rss_kb=44140
+== build cand clang++
+== run cand clang++
+peak_rss_kb=44196
+== cand: g++ and clang++ logs identical
+arm=cand cases=36 checks_failed=0
+== build digest g++
+== run digest g++
+peak_rss_kb=17444
+== build digest clang++
+== run digest clang++
+peak_rss_kb=17388
+== digest: g++ and clang++ logs identical
+arm=digest cases=4 checks_failed=0
+== build noterminal g++
+== run noterminal g++
+peak_rss_kb=9240
+== build noterminal clang++
+== run noterminal clang++
+peak_rss_kb=9296
+== noterminal: g++ and clang++ logs identical
+arm=noterminal cases=4 checks_failed=0
+== build stale g++
+== run stale g++
+peak_rss_kb=9344
+== build stale clang++
+== run stale clang++
+peak_rss_kb=9224
+== stale: g++ and clang++ logs identical
+arm=stale cases=4 checks_failed=0
+== build noorder g++
+== run noorder g++
+peak_rss_kb=9348
+== build noorder clang++
+== run noorder clang++
+peak_rss_kb=9296
+== noorder: g++ and clang++ logs identical
+arm=noorder cases=4 checks_failed=0
+== build ready g++
+== run ready g++
+peak_rss_kb=9276
+== build ready clang++
+== run ready clang++
+peak_rss_kb=9352
+== ready: g++ and clang++ logs identical
+arm=ready cases=4 checks_failed=0

@@ -1,0 +1,8 @@
+V_ISSUE_REFUSAL accepted=0 code=HM_ENGINE_E_PROTOCOL p0=127 shape=1+2x3 blockers=7
+V_ISSUE_BLOCKER[0]=engine.cpp:1589 valid_spec_batch requires row.abs_pos==slot.pos+j; fork siblings share p0+depth
+V_ISSUE_BLOCKER[1]=forward.cpp:2826 forward_execute requires plan.rows[k].abs_pos==run.p0+k-i
+V_ISSUE_BLOCKER[2]=runtime_internal.hpp:852 StepPlan/hm_step_batch_t carry only 64 mask bits; kernel tree[M] is uint16_t (needs packed-mask delta)
+V_ISSUE_BLOCKER[3]=forward.cpp:1330-1364 shared verify bank is position-indexed and sets pa.tree=nullptr
+V_ISSUE_BLOCKER[4]=forward.cpp:3239-3285 rollback is row-indexed/row-prefix; D228 fork transaction is absent
+V_ISSUE_BLOCKER[5]=runtime_internal.hpp:1671-1676 spec_valid_rows(0) floors to 1
+V_ISSUE_BLOCKER[6]=hip/attention.hip:380-392 tree with packed pages shares sibling record; guard required

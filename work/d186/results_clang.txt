@@ -1,0 +1,6 @@
+TAIL_PRODUCER_STATS active=2 skipped=1 raw_bytes=560 act_bytes=1152 scale_bytes=9 mask_bytes=72
+WHOLE_PRODUCER_STATS slots=4 groups=672 raw_bytes=114688 act_bytes=114688 scale_bytes=896 mask_bytes=8064 mask_words=2016 force_words=672
+OLD_INPUT_COUNTEREXAMPLE raw_mid_acc=0.031250 old_bits=0x3cffffd7 official_bits=0x3d000000 official_scale=109 bits_differ=1
+POST_E4M3_ROUNDING peak_lane_active=1 tiny_lane_active=0 raw_tiny_bf16=0x3a80 scale_code=127
+FORCE_WHOLE bytes=5849088 groups=224
+PASS d186 checks=413711

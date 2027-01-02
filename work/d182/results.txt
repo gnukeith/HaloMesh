@@ -1,0 +1,36 @@
+D182 run: core=0 lock=limits/0 read-only inputs=checksummed
+compare-v1/e224/d168_mapper.hpp: OK
+compare-v1/e224/w2.hip: OK
+compare-v1/e224/dense.hip: OK
+compare-v1/e224/d5.hip: OK
+e09/kernels/runtime/src/hm_ml5/hm_ml5_loader.h: OK
+e09/kernels/runtime/src/hm_ml5/hm_ml5_loader.cpp: OK
+e09/kernels/runtime/src/hm_ml5/hm_ml5_json.h: OK
+g++ version: g++ (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+INFO payload_bytes=17547264 (limit 67108864)
+BENCH hot_begin_complete S=8 iters=20000 ns_per_iter=7298.4 bytes_per_iter=8192
+BENCH hot_begin_complete S=1 iters=50000 ns_per_iter=917.2 bytes_per_iter=1024
+BENCH deep_verify_slot S=1 iters=16 ns_per_call=4641689.9 bytes_per_call=6193280
+BENCH deep_over_hot_bytes=6048.1 deep_over_hot_ns=5060.6
+INFO vmhwm_kib=73208 (limit 665600)
+RESULT: PASS checks=569 failures=0
+clang++ version: clang version 23.1.8 (Fedora 23.1.8-2.fc45)
+INFO payload_bytes=17547264 (limit 67108864)
+BENCH hot_begin_complete S=8 iters=20000 ns_per_iter=3202.8 bytes_per_iter=8192
+BENCH hot_begin_complete S=1 iters=50000 ns_per_iter=394.0 bytes_per_iter=1024
+BENCH deep_verify_slot S=1 iters=16 ns_per_call=4571314.2 bytes_per_call=6193280
+BENCH deep_over_hot_bytes=6048.1 deep_over_hot_ns=11603.0
+INFO vmhwm_kib=73316 (limit 665600)
+RESULT: PASS checks=569 failures=0
+INFO payload_bytes=17547264 (limit 67108864)
+BENCH hot_begin_complete S=8 iters=20000 ns_per_iter=7992.2 bytes_per_iter=8192
+BENCH hot_begin_complete S=1 iters=50000 ns_per_iter=1037.5 bytes_per_iter=1024
+BENCH deep_verify_slot S=1 iters=16 ns_per_call=4676493.3 bytes_per_call=6193280
+BENCH deep_over_hot_bytes=6048.1 deep_over_hot_ns=4507.6
+INFO vmhwm_kib=84316 (limit 665600)
+RESULT: PASS checks=569 failures=0
+MUTANT PASS header_magic_off: FAIL [dispatch_geometry] corrupt header accepted (magic)
+MUTANT PASS scale255_scan_off: FAIL [load] invalid scale 255 accepted (HMNL)
+MUTANT PASS zeroize_noop: FAIL [dispatch_geometry] zeroization failed (corrupt slot)
+MUTANT PASS stale_span_off: FAIL [load] stale span accepted (file_off)
+ALL D182 HOST CHECKS PASS

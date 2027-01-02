@@ -1,0 +1,54 @@
+case                     base_sub cand_sub ampl       distinct    verdict
+cold512/rowsink          4095   4095   +0.0000%   4095/4095   identical
+cold512/flat             4095   4095   +0.0000%   4095/4095   identical
+cold512/tier1            4095   4095   +0.0000%   4095/4095   identical
+cold8192/rowsink         65266  65272  +0.0092%   65266/65266 identical; +6 reads
+cold8192/flat            65266  65272  +0.0092%   65266/65266 identical; +6 reads
+cold8192/tier1           65266  65272  +0.0092%   65266/65266 identical; +6 reads
+dup512/rowsink           35     70     +100.0000% 35/35       identical; +35 reads
+dup512/flat              35     70     +100.0000% 35/35       identical; +35 reads
+dup512/tier1             35     70     +100.0000% 35/35       identical; +35 reads
+dup8192/rowsink          547    2531   +362.7057% 547/547     identical; +1984 reads
+dup8192/flat             547    2531   +362.7057% 547/547     identical; +1984 reads
+dup8192/tier1            547    2531   +362.7057% 547/547     identical; +1984 reads
+dupx8192/rowsink         2      64     +3100.0000% 2/2         identical; +62 reads
+dupx8192/flat            2      64     +3100.0000% 2/2         identical; +62 reads
+dupx8192/tier1           2      64     +3100.0000% 2/2         identical; +62 reads
+bound512/rowsink         2596   2622   +1.0015%   2596/2596   identical; +26 reads
+bound512/flat            2596   2622   +1.0015%   2596/2596   identical; +26 reads
+bound512/tier1           2596   2622   +1.0015%   2596/2596   identical; +26 reads
+bound8192/rowsink        4096   5982   +46.0449%  4096/4096   identical; +1886 reads
+bound8192/flat           4096   5982   +46.0449%  4096/4096   identical; +1886 reads
+bound8192/tier1          4096   5982   +46.0449%  4096/4096   identical; +1886 reads
+allsame512/rowsink       1      2      +100.0000% 1/1         identical; +1 reads
+allsame512/flat          1      2      +100.0000% 1/1         identical; +1 reads
+allsame512/tier1         1      2      +100.0000% 1/1         identical; +1 reads
+onechunk256/rowsink      2046   2046   +0.0000%   2046/2046   identical
+onechunk256/flat         2046   2046   +0.0000%   2046/2046   identical
+onechunk256/tier1        2046   2046   +0.0000%   2046/2046   identical
+odd300/rowsink           2400   2400   +0.0000%   2400/2400   identical
+odd300/flat              2400   2400   +0.0000%   2400/2400   identical
+odd300/tier1             2400   2400   +0.0000%   2400/2400   identical
+tiny1/rowsink            8      8      +0.0000%   8/8         identical
+tiny1/flat               8      8      +0.0000%   8/8         identical
+tiny1/tier1              8      8      +0.0000%   8/8         identical
+dup512/tier0             18     36     +100.0000% 18/18       identical; +18 reads
+chunk0cached             3276   3276   +0.0000%   3276/3276   identical
+allcached                3276   3276   +0.0000%   3276/3276   identical
+poison/reads             0      0      +0.0000%   0/0         status/error path ok; 1 chunks differ (buffer not consumed)
+poison/allcached         0      0      +0.0000%   0/0         status/error path ok; 1 chunks differ (buffer not consumed)
+cancel/before            0      0      +0.0000%   0/0         status/error path ok; 31 chunks differ (buffer not consumed)
+cancel/atpub0            2048   2048   +0.0000%   2048/2048   status/error path ok; 6 chunks differ (buffer not consumed)
+cancel/atpub3            8192   8192   +0.0000%   8192/8192   status/error path ok; 6 chunks differ (buffer not consumed)
+cancel/atpub0-cached     2048   2048   +0.0000%   2048/2048   status/error path ok
+fault/short0             64     64     +0.0000%   64/64       status/error path ok; 1 chunks differ (buffer not consumed)
+fault/short1500          1536   1536   +0.0000%   1536/1536   status/error path ok; 9 chunks differ (buffer not consumed)
+fault/err500             512    512    +0.0000%   512/512     status/error path ok; 24 chunks differ (buffer not consumed)
+fault/badpad900          960    960    +0.0000%   960/960     status/error path ok; 17 chunks differ (buffer not consumed)
+fault/timeout            0      0      +0.0000%   0/0         status/error path ok; 31 chunks differ (buffer not consumed)
+fault/badlayout          0      64     +0.0000%   0/64        status/error path ok; 1 chunks differ (buffer not consumed); +64 reads; distinct 0->64
+rnull/allcached          0      0      +0.0000%   0/0         status/error path ok
+rnull/needsread          0      0      +0.0000%   0/0         status/error path ok
+tier1/evict              65266  65272  +0.0092%   65266/65266 identical; +6 reads
+
+cases=51 defects=0

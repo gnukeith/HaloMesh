@@ -1,0 +1,82 @@
+A03 target-head / verification-row study — development CPU only
+kVocab=129280 kHidden=5120 head_rows=43104 world=3
+
+== T1  reduction-tree identity (sum_wave vs the M>8 shfl_xor loop) ==
+  trials=200000  bitwise-different=0
+  verdict: identical -> the M>8 branch is value preserving
+
+== T2  head per-row logits vs tile row count, m = 1..16 (dense_rows family) ==
+  k=5120  output-column samples=24  comparisons=360  bitwise-different=0
+  verdict: row count does not change the row's logits -> deferral exact for m<=16
+
+== T3  k-association sensitivity (model of the m>=17 WMMA family) ==
+  max |dense_rows - double| = 1.252e-06
+  max |wmma_model - double| = 6.674e-06
+  max |dense_rows - wmma_model| = 7.153e-06
+  argmax flips on near-duplicate column pairs, by double-precision top-2 gap:
+    gap in [1e-07, 1e-06): 9 pairs, 2 argmax flips (22.2%)
+    gap in [1e-06, 1e-05): 79 pairs, 1 argmax flips (1.3%)
+    gap in [1e-05, 0.0001): 137 pairs, 0 argmax flips (0.0%)
+    gap in [0.0001, 0.001): 223 pairs, 0 argmax flips (0.0%)
+    gap in [0.001, 0.01): 668 pairs, 0 argmax flips (0.0%)
+    gap in [0.01, 1e+09): 884 pairs, 0 argmax flips (0.0%)
+
+== T4  build_distribution transliteration vs an independent brute-force reference ==
+  n=4096  comparisons=1400  disagreements=0
+  verdict: transliteration matches the independent reference
+
+== T5  gate matrix (emitted token sequences, bitwise) ==
+  unfiltered T=1.0             scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=43   shortcut-mismatch=55   seq-rng-mismatch=48   protocol-diff=0
+  unfiltered T=0.7             scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=39   shortcut-mismatch=49   seq-rng-mismatch=41   protocol-diff=0
+  top_k=8                      scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=50   shortcut-mismatch=49   seq-rng-mismatch=30   protocol-diff=0
+  top_p=0.9                    scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=44   shortcut-mismatch=55   seq-rng-mismatch=43   protocol-diff=0
+  top_k=32 top_p=0.95          scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=44   shortcut-mismatch=53   seq-rng-mismatch=41   protocol-diff=0
+  exact logit tie              scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=47   shortcut-mismatch=56   seq-rng-mismatch=51   protocol-diff=0
+  one-ulp near tie             scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=47   shortcut-mismatch=56   seq-rng-mismatch=51   protocol-diff=0
+  eos inside drafts            scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=18   shortcut-mismatch=58   seq-rng-mismatch=29   protocol-diff=0
+  max_tokens=2                 scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=12   shortcut-mismatch=51   seq-rng-mismatch=21   protocol-diff=0
+  sparse proposal q            scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=47   shortcut-mismatch=56   seq-rng-mismatch=50   protocol-diff=0
+  low acceptance               scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=20   shortcut-mismatch=53   seq-rng-mismatch=52   protocol-diff=0
+  high acceptance              scenarios=60    deferred-mismatch=0    greedy-mismatch=0    device-f32-mismatch=48   shortcut-mismatch=54   seq-rng-mismatch=42   protocol-diff=0
+
+  totals: scenarios=720  mean emitted/step=3.80  mean rows/step=5.37
+  deferred/chunked mismatches vs ordinary : 0
+  deferred protocol-error-detection diffs : 0
+  greedy deferred vs ordinary mismatches  : 0
+  device float32 vs host double mismatches: 459  (pre-existing contract fork)
+  proposal-only shortcut mismatches       : 645  (must stay rejected)
+  sequential-RNG counterfactual mismatches: 499  (shows what position indexing buys)
+
+  per-step work (mean over the gate matrix):
+  ordinary (v8 host)     rows_projected/step=  5.09 tiles/step= 1.00 rows_gathered/step=  5.09 rows_processed/step=  3.80 host_vocab_elems/step=    16896 syncs/step= 1.00
+  deferred chunk=1       rows_projected/step=  3.80 tiles/step= 3.80 rows_gathered/step=  3.80 rows_processed/step=  3.80 host_vocab_elems/step=    16896 syncs/step= 3.80
+  deferred chunk=2       rows_projected/step=  4.06 tiles/step= 2.16 rows_gathered/step=  4.06 rows_processed/step=  3.80 host_vocab_elems/step=    16896 syncs/step= 2.16
+  deferred chunk=3       rows_projected/step=  4.26 tiles/step= 1.63 rows_gathered/step=  4.26 rows_processed/step=  3.80 host_vocab_elems/step=    16896 syncs/step= 1.63
+  greedy ordinary        rows_projected/step=  5.37 tiles/step= 1.00 rows_gathered/step=  0.00 rows_processed/step=  5.37 host_vocab_elems/step=        0 syncs/step= 1.00
+  greedy deferred        rows_projected/step=  2.98 tiles/step= 2.98 rows_gathered/step=  0.00 rows_processed/step=  2.98 host_vocab_elems/step=        0 syncs/step= 1.00
+  device float32         rows_projected/step=  5.37 tiles/step= 1.00 rows_gathered/step=  0.00 rows_processed/step=  4.00 host_vocab_elems/step=        0 syncs/step= 5.21
+  proposal shortcut      rows_projected/step=  1.28 tiles/step= 1.00 rows_gathered/step=  0.00 rows_processed/step=  1.70 host_vocab_elems/step=     5239 syncs/step= 0.00
+
+== T6  cost model and measured host per-row cost at the real kVocab ==
+  head weight per rank = 43104 x 5120 = 220.7 M params
+    bf16 storage : 420.9 MiB per tile
+    zip3 storage : 85.5 MiB per tile (3.25 bit/weight assumed)
+  one gathered full row = 129280 x 4 B = 505.0 KiB
+  => one head tile read is worth 854 gathered rows (bf16) / 173 (zip3)
+  => a verify step moves at most 9 rows (kMaxDraftBlock+1), i.e. 1.05% of one bf16 tile
+  measured on this dev CPU (NOT the cluster), n=129280:
+    build_distribution unfiltered : 0.881 ms/row
+    residual + sample_distribution: 0.228 ms/row
+    build_distribution top_k+top_p: 1.799 ms/row
+    => host work for a 9-row verify step, unfiltered: 9.99 ms
+
+== T7  which head kernel family a tile lands in (dense.hip dispatch) ==
+  launch_prefill: m <= 16 -> launch_rows (dense_rows); m >= 17 -> WMMA tiles
+  solo decode, 1 emitting row            rows=   1  tiles=1  tile_rows=   1  family=dense_rows (per-row m-invariant)
+  solo verify, 9 rows (kMaxDraftBlock+1) rows=   9  tiles=1  tile_rows=   9  family=dense_rows (per-row m-invariant)
+  2 sessions x 9 rows                    rows=  18  tiles=1  tile_rows=  18  family=WMMA tile (m-dependent)
+  4 sessions x 9 rows                    rows=  36  tiles=1  tile_rows=  36  family=WMMA tile (m-dependent)
+  8 sessions x 9 rows                    rows=  72  tiles=1  tile_rows=  72  family=WMMA tile (m-dependent)
+  8 sessions x 17 rows (hybrid cap)      rows= 136  tiles=1  tile_rows= 136  family=WMMA tile (m-dependent)
+  head chunk cap                         rows= 256  tiles=1  tile_rows= 256  family=WMMA tile (m-dependent)
+  => deferral is exact only while both tiles stay at tile_rows <= 16.

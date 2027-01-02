@@ -1,0 +1,61 @@
+== A02 tree verification: correctness ==
+  [PASS] greedy / spine-major layout matches serial target over 400 tokens
+        mean accepted drafts/pass = 4.229
+  [PASS] greedy / dfs layout matches serial target over 400 tokens
+        mean accepted drafts/pass = 4.229
+  [PASS] sampled / spine-major layout matches serial target over 400 tokens
+        mean accepted drafts/pass = 0.312
+  [PASS] sampled / dfs layout matches serial target over 400 tokens
+        mean accepted drafts/pass = 0.312
+== state equality after commit ==
+  [PASS] greedy / deferred commit committed state == serial state
+  [PASS] greedy / eager ring + journal committed state == serial state
+  [PASS] sampled / deferred commit committed state == serial state
+  [PASS] sampled / eager ring + journal committed state == serial state
+== edge cases ==
+  [PASS] EOS terminates identically in tree and serial
+  [PASS] partial page + rollback (97 steps, 8-row trees)
+  [PASS] duplicate sibling tokens / argmax ties
+  [PASS] unequal histories (3 vs 40 processed) in one row budget
+== page accounting ==
+  [PASS] deferred commit holds exactly the pages it needs — leaked=0 ref=23 need=23 alloc=23 free=0 table=23 processed=184
+  [PASS] eager mode releases rejected-branch pages — leaked=0 ref=23 need=23
+== counterexamples (each MUST fail) ==
+  [PASS] control: branch-heavy tree (spine takes the 2nd candidate) still matches
+        mean accepted drafts/pass = 0.906
+  [PASS] chain mask: row-order prefix instead of ancestors — detected: token divergence at index 2 got 44 want 23
+  [PASS] commit replay of rows [0,valid) instead of the accepted path — detected: token divergence at index 3 got 4 want 39
+  [PASS] commit taking the last row's saves — detected: token divergence at index 1 got 23 want 3
+  [PASS] eager ring write with no journal restore — detected: token divergence at index 1 got 19 want 3
+  [PASS] ring journal indexed by row (the v8 chain indexing) on a tree — detected: token divergence at index 1 got 18 want 3
+  [PASS] walking past EOS — detected: token divergence at index 183 got 3 want -
+  [PASS] page leak on rejected branches is observable — leaked=102 allocated=125 referenced=23
+  [PASS] naive per-child q acceptance breaks the target law — TV=0.588299 (exact rule must be ~0)
+        first-token mass on token 0: naive=0.2976 target=0.0149
+  [PASS] sample-and-match tree rule reproduces the target marginal — TV=0.005096 worst token 19
+== layout invariants ==
+  [PASS] spine-major: every parent precedes its children, depth = parent + 1
+  [PASS] spine-major: row index >= depth (a path gather never overwrites a live row)
+        rows=21 max_ranges=2 ancestor_kv_copies=84
+  [PASS] dfs pre-order: every parent precedes its children, depth = parent + 1
+  [PASS] dfs pre-order: row index >= depth (a path gather never overwrites a live row)
+        rows=21 max_ranges=2 ancestor_kv_copies=84
+  [PASS] duplicate sibling tokens give bit-identical rows (mergeable, lossless)
+== layout cost under a fixed row budget (L2 simulation) ==
+  rows = tree nodes; ranges = max contiguous ancestor key ranges per query;
+  journal = depth-indexed ring entries an eager ring write must save (0 if deferred);
+  accepted = mean accepted drafts per verification pass (higher is better).
+
+  layout              rows  ranges  journal  acc0.20  acc0.40  acc0.60  acc0.80  acc0.95
+  chain 23              24       1       24    0.262    0.634    1.731    4.719   11.200
+  spine 12 + w2 b1      24       1       13    0.307    0.649    1.731    4.719    9.167
+  spine 6 + w3 b2       21       2        9    0.280    0.679    1.815    3.816    4.903
+  spine 4 + w4 b3       20       2        8    0.289    0.634    1.507    2.660    3.692
+
+  acc = probability the drafter proposes the true top-1 at a node.
+  A q-based 24-row chain would additionally carry 23 full-vocab proposal rows
+  (~1.03 MB each as FP64 at kVocab=129280); a tree carries none.
+
+  measured host layout build: 916 ns per 21-row tree (43.62 ns/row)
+
+all checks behaved as expected (0 failures)

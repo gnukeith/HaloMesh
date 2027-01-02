@@ -1,0 +1,2 @@
+bool sync_producer_stream(
+void *current_stream(

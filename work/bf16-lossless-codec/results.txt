@@ -1,0 +1,68 @@
+exhaustive ok
+[EXH] BF12+CSR auto_diffs=0 forced_diffs=0 forced_bits=42.1499
+[EXH] ZP12+sparse auto_diffs=0 forced_diffs=0 forced_bits=14.0312
+[EXH] ZIP3+HBM3 auto_diffs=0 forced_diffs=0 forced_bits=19.3052
+[EXH] DF11-Huff auto_diffs=0 forced_diffs=0 forced_bits=16.1797
+[EXH] ZP12 all 240 bias/mode x 65536 auto_diffs=0 forced_diffs=0 forced_bits=0
+[EXH] fail-closed header checks auto_diffs=0 forced_diffs=0 forced_bits=0
+
+dist             codec                 b/w    bytes   raw  rblk  zp_lz% esc/outl    diffs
+gauss_0.01       BF12+CSR           12.021  6302452     0     0    0.00      681        0
+gauss_0.01       ZP12+sparse        12.122  6355648     0     4   97.91        0        0
+gauss_0.01       ZIP3+HBM3          11.685  6126530     0     0    0.00    88958        0
+gauss_0.01       DF11-Huff          10.733  5626951     0     0    0.00        0        0
+gauss_0.02       BF12+CSR           12.021  6302356     0     0    0.00      657        0
+gauss_0.02       ZP12+sparse        12.112  6350400     0     4   98.16        0        0
+gauss_0.02       ZIP3+HBM3          11.686  6126739     0     0    0.00    89167        0
+gauss_0.02       DF11-Huff          10.733  5627391     0     0    0.00        0        0
+gauss_0.03       BF12+CSR           12.020  6301948     0     0    0.00      555        0
+gauss_0.03       ZP12+sparse        12.095  6341056     0     4   98.61        0        0
+gauss_0.03       ZIP3+HBM3          11.723  6146154     0     0    0.00   108582        0
+gauss_0.03       DF11-Huff          10.719  5619743     0     0    0.00        0        0
+gauss_0.05       BF12+CSR           12.020  6301776     0     0    0.00      512        0
+gauss_0.05       ZP12+sparse        12.095  6341056     0     3   98.51        0        0
+gauss_0.05       ZIP3+HBM3          11.740  6155004     0     0    0.00   117432        0
+gauss_0.05       DF11-Huff          10.713  5616934     0     0    0.00        0        0
+laplace_0.01     BF12+CSR           12.029  6306908     0     0    0.00     1795        0
+laplace_0.01     ZP12+sparse        12.346  6472640     0    41   95.78        0        0
+laplace_0.01     ZIP3+HBM3          11.885  6231023     0     0    0.00   193451        0
+laplace_0.01     DF11-Huff          11.007  5770657     0     0    0.00        0        0
+laplace_0.03     BF12+CSR           12.028  6306024     0     0    0.00     1574        0
+laplace_0.03     ZP12+sparse        12.316  6456896     0    35   95.98        0        0
+laplace_0.03     ZIP3+HBM3          11.899  6238249     0     0    0.00   200677        0
+laplace_0.03     DF11-Huff          11.008  5771517     0     0    0.00        0        0
+laplace_0.05     BF12+CSR           12.030  6307028     0     0    0.00     1825        0
+laplace_0.05     ZP12+sparse        12.374  6487616     0    46   95.53        0        0
+laplace_0.05     ZIP3+HBM3          11.953  6266614     0     0    0.00   229042        0
+laplace_0.05     DF11-Huff          10.999  5766589     0     0    0.00        0        0
+rowmix_gauss     BF12+CSR           12.027  6305444     0     0    0.00     1429        0
+rowmix_gauss     ZP12+sparse        12.186  6389056     0    12   97.07        0        0
+rowmix_gauss     ZIP3+HBM3          11.873  6224632     0     0    0.00   187060        0
+rowmix_gauss     DF11-Huff          10.990  5761913     0     0    0.00        0        0
+zero_infl_0.03   BF12+CSR           12.023  6303304     0     0    0.00      894        0
+zero_infl_0.03   ZP12+sparse->RAW   16.000  8388672     1  1024    0.00        0        0
+zero_infl_0.03   ZIP3+HBM3          12.113  6350896     0     0    0.00   313324        0
+zero_infl_0.03   DF11-Huff          10.887  5707799     0     0    0.00        0        0
+uniform_finite   BF12+CSR->RAW      16.000  8388672     1  1024    0.00  3943623        0
+uniform_finite   ZP12+sparse->RAW   16.000  8388672     1  1024    0.00        0        0
+uniform_finite   ZIP3+HBM3->RAW     16.000  8388672     1  1024    0.00  4078290        0
+uniform_finite   DF11-Huff->RAW     16.000  8388672     1  1024    0.00        0        0
+uniform_bits     BF12+CSR->RAW      16.000  8388672     1  1024    0.00  3944713        0
+uniform_bits     ZP12+sparse->RAW   16.000  8388672     1  1024    0.00        0        0
+uniform_bits     ZIP3+HBM3->RAW     16.000  8388672     1  1024    0.00  4078665        0
+uniform_bits     DF11-Huff->RAW     16.000  8388672     1  1024    0.00        0        0
+all_zero         BF12+CSR           12.016  6299728     0     0    0.00        0        0
+all_zero         ZP12+sparse->RAW   16.000  8388672     1  1024    0.00        0        0
+all_zero         ZIP3+HBM3          11.516  6037572     0     0    0.00        0        0
+all_zero         DF11-Huff           8.141  4268352     0     0    0.00        0        0
+
+Analytical shared-BF16 round projection (T_raw=58 ms, B=29.85 GB shared, 636 GB/s):
+codec              dist              b/w   ratio  T_ideal T_amdahl   tok/s3   tok/s4
+BF12+CSR           gauss_0.03     12.020  0.7513    46.33    46.33     64.8     86.3
+ZP12+sparse        gauss_0.03     12.095  0.7559    46.54    46.54     64.5     85.9
+ZIP3+HBM3          gauss_0.03     11.723  0.7327    45.45    45.45     66.0     88.0
+DF11-Huff          gauss_0.03     10.719  0.6699    42.51    42.51     70.6     94.1
+BF12+CSR           laplace_0.03   12.028  0.7517    46.35    46.35     64.7     86.3
+ZP12+sparse        laplace_0.03   12.316  0.7697    47.19    47.19     63.6     84.8
+ZIP3+HBM3          laplace_0.03   11.899  0.7437    45.97    45.97     65.3     87.0
+DF11-Huff          laplace_0.03   11.008  0.6880    43.36    43.36     69.2     92.3

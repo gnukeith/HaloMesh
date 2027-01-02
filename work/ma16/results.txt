@@ -1,0 +1,308 @@
+===== g_oracle=0.00 =====
+# MA16 row_budget=3200 sampled=0 rho=0.0200 g_oracle=0.000 sessions=8 gen=400
+# cost: t_fixed=0.099776 t_row=0.00199552 t_draft_row=0.00069843 t_q_byte=1.903e-09 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       193     3202        0     2378  12.3212    25.646       40   0.2115   0.2115       6.0    16.59
+s8_multi3         77     3202      270      918  11.9221    14.792       54   0.7923   0.7923      26.7    41.58
+best2             77     3202      270      918  11.9221    14.792       54   0.7923   0.7923      26.7    41.58
+rotate_m3        350     3200        0     2966   8.4743    41.307       83   0.1477   0.1796       6.0     9.14
+norepeat_m3      348     3200        0     2955   8.4914    41.108       83   0.1477   0.1796       6.0     9.20
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1437         0       107
+s8_multi3          401       174        41
+best2              401       174        41
+rotate_m3         2775         0        25
+norepeat_m3       2758         0        26
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1704     1704      880       90      824
+s8_multi3        2586     2586      302      203     2284
+best2            2586     2586      302      203     2284
+rotate_m3         400      400      166       23      234
+norepeat_m3       416      416      171       24      245
+
+# losslessness: committed stream hash per session
+ordinary     553a7f9f0558a347 f4a38ce0e127cf73 277f6b66c87ef484 3b71209ada9f3dbb 3c74a656356b5df3 3e286eee87ebacb8 294cc67c38f723db 22550719866ee51c
+s8_default   96cb1aced1cb44cc 1ba41039ff35ce84 06a76ad6b7366d3e 16387b17bd4e1c56 6b2dc1210c874c31 b85e5ed4a2a310cf 7465d40c4c116377 8617da77e51af6e1
+s8_multi3    9b7dba4b056fa862 2bb912c2caedadc8 1712a34acf991f8c d93346d20dbe3da8 7b1c75e705319237 c322493b2e828efd 7376bd160f414aea e9c02d5320bcc2fb
+best2        9b7dba4b056fa862 2bb912c2caedadc8 1712a34acf991f8c d93346d20dbe3da8 7b1c75e705319237 c322493b2e828efd 7376bd160f414aea e9c02d5320bcc2fb
+rotate_m3    d3574034e0118eb0 431e659196099985 64b58cc0557f7b64 0bc8be8e5fb5d9b8 de08d7509b65d788 30591fb77f34ef31 e8eb54f6ed857e6b 82820af871532f62
+norepeat_m3  d5db0f2afca491a9 24add91e64b3f0a5 821e38276f58333b f18b8415345b8b1e b0a29f855a0cae76 2a293589d8bb6c89 4978eb7b8e176940 e6925cf563b61e44
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=0 sampled=0
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=204 max=464
+s8_multi3    min=77 max=229
+best2        min=77 max=229
+rotate_m3    min=364 max=375
+norepeat_m3  min=362 max=375
+===== g_oracle=0.20 =====
+# MA16 row_budget=3200 sampled=0 rho=0.0200 g_oracle=0.200 sessions=8 gen=400
+# cost: t_fixed=0.099776 t_row=0.00199552 t_draft_row=0.00069843 t_q_byte=1.903e-09 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       193     3202        0     2378  12.3212    25.646       40   0.2115   0.2115       6.0    16.59
+s8_multi3         72     3243      327      902  12.5278    14.527       52   0.7923   0.7923      26.7    45.04
+best2             76     3391      341      954  12.5526    15.259       50   0.7923   0.7923      26.7    44.62
+rotate_m3        350     3200        0     2966   8.4743    41.307       83   0.1477   0.1796       6.0     9.14
+norepeat_m3      348     3200        0     2955   8.4914    41.108       83   0.1477   0.1796       6.0     9.20
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1437         0       107
+s8_multi3          332       202        42
+best2              354       213        41
+rotate_m3         2775         0        25
+norepeat_m3       2758         0        26
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1704     1704      880       90      824
+s8_multi3        2667     2667      326      220     2341
+best2            2783     2783      346      228     2437
+rotate_m3         400      400      166       23      234
+norepeat_m3       416      416      171       24      245
+
+# losslessness: committed stream hash per session
+ordinary     553a7f9f0558a347 f4a38ce0e127cf73 277f6b66c87ef484 3b71209ada9f3dbb 3c74a656356b5df3 3e286eee87ebacb8 294cc67c38f723db 22550719866ee51c
+s8_default   96cb1aced1cb44cc 1ba41039ff35ce84 06a76ad6b7366d3e 16387b17bd4e1c56 6b2dc1210c874c31 b85e5ed4a2a310cf 7465d40c4c116377 8617da77e51af6e1
+s8_multi3    a504507a3a8e6b59 281bc27db16b60de 1012624f0586c7b6 d93346d20dbe3da8 7e7f41fe0effae9e c322493b2e828efd b345e5f483e83a20 e9c02d5320bcc2fb
+best2        4cda2e9e8e78808d 2bb912c2caedadc8 285218c2a157282a d93346d20dbe3da8 6d8b427a495a0280 c322493b2e828efd 7476ad7beca3cdd3 5000c9e1090f15fd
+rotate_m3    d3574034e0118eb0 431e659196099985 64b58cc0557f7b64 0bc8be8e5fb5d9b8 de08d7509b65d788 30591fb77f34ef31 e8eb54f6ed857e6b 82820af871532f62
+norepeat_m3  d5db0f2afca491a9 24add91e64b3f0a5 821e38276f58333b f18b8415345b8b1e b0a29f855a0cae76 2a293589d8bb6c89 4978eb7b8e176940 e6925cf563b61e44
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=0 sampled=0
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=204 max=464
+s8_multi3    min=73 max=229
+best2        min=77 max=229
+rotate_m3    min=364 max=375
+norepeat_m3  min=362 max=375
+===== g_oracle=0.40 =====
+# MA16 row_budget=3200 sampled=0 rho=0.0200 g_oracle=0.400 sessions=8 gen=400
+# cost: t_fixed=0.099776 t_row=0.00199552 t_draft_row=0.00069843 t_q_byte=1.903e-09 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       193     3202        0     2378  12.3212    25.646       40   0.2115   0.2115       6.0    16.59
+s8_multi3         69     3211      419      923  13.3768    14.409       53   0.7923   0.7923      26.7    46.54
+best2             66     3322      380      903  13.6818    14.228       47   0.7923   0.7923      26.7    50.33
+rotate_m3        350     3200        0     2966   8.4743    41.307       83   0.1477   0.1796       6.0     9.14
+norepeat_m3      348     3200        0     2955   8.4914    41.108       83   0.1477   0.1796       6.0     9.20
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1437         0       107
+s8_multi3          255       259        38
+best2              254       234        40
+rotate_m3         2775         0        25
+norepeat_m3       2758         0        26
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1704     1704      880       90      824
+s8_multi3        2659     2659      371      246     2288
+best2            2794     2794      375      230     2419
+rotate_m3         400      400      166       23      234
+norepeat_m3       416      416      171       24      245
+
+# losslessness: committed stream hash per session
+ordinary     553a7f9f0558a347 f4a38ce0e127cf73 277f6b66c87ef484 3b71209ada9f3dbb 3c74a656356b5df3 3e286eee87ebacb8 294cc67c38f723db 22550719866ee51c
+s8_default   96cb1aced1cb44cc 1ba41039ff35ce84 06a76ad6b7366d3e 16387b17bd4e1c56 6b2dc1210c874c31 b85e5ed4a2a310cf 7465d40c4c116377 8617da77e51af6e1
+s8_multi3    a504507a3a8e6b59 ea036cdc8c86c570 285218c2a157282a d00cc0c656bc1de6 6dd73b902f2cd52e 41ecae5520e4510b 261b34f4407b4849 fc8e86e73629e5f3
+best2        b064d11696cb352f 1d2f5054ae6eaa62 285218c2a157282a 8a744314ec9e5d64 ae9ffb2688b393ef 79a6df7f48c35370 88692654f2fb0597 e9c02d5320bcc2fb
+rotate_m3    d3574034e0118eb0 431e659196099985 64b58cc0557f7b64 0bc8be8e5fb5d9b8 de08d7509b65d788 30591fb77f34ef31 e8eb54f6ed857e6b 82820af871532f62
+norepeat_m3  d5db0f2afca491a9 24add91e64b3f0a5 821e38276f58333b f18b8415345b8b1e b0a29f855a0cae76 2a293589d8bb6c89 4978eb7b8e176940 e6925cf563b61e44
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=0 sampled=0
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=204 max=464
+s8_multi3    min=76 max=190
+best2        min=68 max=217
+rotate_m3    min=364 max=375
+norepeat_m3  min=362 max=375
+===== g_oracle=0.60 =====
+# MA16 row_budget=3200 sampled=0 rho=0.0200 g_oracle=0.600 sessions=8 gen=400
+# cost: t_fixed=0.099776 t_row=0.00199552 t_draft_row=0.00069843 t_q_byte=1.903e-09 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       193     3202        0     2378  12.3212    25.646       40   0.2115   0.2115       6.0    16.59
+s8_multi3         57     3205      512      894  15.6842    13.448       48   0.7923   0.7923      26.7    56.23
+best2             63     3353      460      930  14.7619    14.204       45   0.7923   0.7923      28.7    53.22
+rotate_m3        350     3200        0     2966   8.4743    41.307       83   0.1477   0.1796       6.0     9.14
+norepeat_m3      348     3200        0     2955   8.4914    41.108       83   0.1477   0.1796       6.0     9.20
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1437         0       107
+s8_multi3          148       272        36
+best2              201       265        38
+rotate_m3         2775         0        25
+norepeat_m3       2758         0        26
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1704     1704      880       90      824
+s8_multi3        2749     2749      438      237     2311
+best2            2849     2849      426      242     2423
+rotate_m3         400      400      166       23      234
+norepeat_m3       416      416      171       24      245
+
+# losslessness: committed stream hash per session
+ordinary     553a7f9f0558a347 f4a38ce0e127cf73 277f6b66c87ef484 3b71209ada9f3dbb 3c74a656356b5df3 3e286eee87ebacb8 294cc67c38f723db 22550719866ee51c
+s8_default   96cb1aced1cb44cc 1ba41039ff35ce84 06a76ad6b7366d3e 16387b17bd4e1c56 6b2dc1210c874c31 b85e5ed4a2a310cf 7465d40c4c116377 8617da77e51af6e1
+s8_multi3    f575b6b1813503b5 1d2f5054ae6eaa62 1ca165e0937339b4 551f88fa262927a0 d1e0d10029b89961 79a6df7f48c35370 179d1e8b7b4fb436 a004fd8853dbe4f0
+best2        27bd5fa727a2471d e3f4c50905d8c180 168b55a7dffd9bd8 551f88fa262927a0 d0b0572d0ed33262 db6cabe649940d49 3b0bcd0990b0d4d6 a004fd8853dbe4f0
+rotate_m3    d3574034e0118eb0 431e659196099985 64b58cc0557f7b64 0bc8be8e5fb5d9b8 de08d7509b65d788 30591fb77f34ef31 e8eb54f6ed857e6b 82820af871532f62
+norepeat_m3  d5db0f2afca491a9 24add91e64b3f0a5 821e38276f58333b f18b8415345b8b1e b0a29f855a0cae76 2a293589d8bb6c89 4978eb7b8e176940 e6925cf563b61e44
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=0 sampled=0
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=204 max=464
+s8_multi3    min=68 max=253
+best2        min=66 max=253
+rotate_m3    min=364 max=375
+norepeat_m3  min=362 max=375
+===== rho=0.005 g=0.20 =====
+# MA16 row_budget=3200 sampled=0 rho=0.0050 g_oracle=0.200 sessions=8 gen=400
+# cost: t_fixed=0.111288 t_row=0.00055644 t_draft_row=0.00019475 t_q_byte=5.307e-10 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       193     3202        0     2378  12.3212    23.260       41   0.1424   0.1424       6.0    16.59
+s8_multi3         72     3243      327      902  12.5278    10.060       73   0.3044   0.3044      26.7    45.04
+best2             76     3391      341      954  12.5526    10.598       75   0.3044   0.3044      26.7    44.62
+rotate_m3        350     3200        0     2966   8.4743    40.732       85   0.1246   0.1335       6.0     9.14
+norepeat_m3      348     3200        0     2955   8.4914    40.509       85   0.1246   0.1335       6.0     9.20
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1437         0       107
+s8_multi3          332       202        42
+best2              354       213        41
+rotate_m3         2775         0        25
+norepeat_m3       2758         0        26
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1704     1704      880       90      824
+s8_multi3        2667     2667      326      220     2341
+best2            2783     2783      346      228     2437
+rotate_m3         400      400      166       23      234
+norepeat_m3       416      416      171       24      245
+
+# losslessness: committed stream hash per session
+ordinary     553a7f9f0558a347 f4a38ce0e127cf73 277f6b66c87ef484 3b71209ada9f3dbb 3c74a656356b5df3 3e286eee87ebacb8 294cc67c38f723db 22550719866ee51c
+s8_default   96cb1aced1cb44cc 1ba41039ff35ce84 06a76ad6b7366d3e 16387b17bd4e1c56 6b2dc1210c874c31 b85e5ed4a2a310cf 7465d40c4c116377 8617da77e51af6e1
+s8_multi3    a504507a3a8e6b59 281bc27db16b60de 1012624f0586c7b6 d93346d20dbe3da8 7e7f41fe0effae9e c322493b2e828efd b345e5f483e83a20 e9c02d5320bcc2fb
+best2        4cda2e9e8e78808d 2bb912c2caedadc8 285218c2a157282a d93346d20dbe3da8 6d8b427a495a0280 c322493b2e828efd 7476ad7beca3cdd3 5000c9e1090f15fd
+rotate_m3    d3574034e0118eb0 431e659196099985 64b58cc0557f7b64 0bc8be8e5fb5d9b8 de08d7509b65d788 30591fb77f34ef31 e8eb54f6ed857e6b 82820af871532f62
+norepeat_m3  d5db0f2afca491a9 24add91e64b3f0a5 821e38276f58333b f18b8415345b8b1e b0a29f855a0cae76 2a293589d8bb6c89 4978eb7b8e176940 e6925cf563b61e44
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=0 sampled=0
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=204 max=464
+s8_multi3    min=73 max=229
+best2        min=77 max=229
+rotate_m3    min=364 max=375
+norepeat_m3  min=362 max=375
+===== rho=0.100 g=0.20 =====
+# MA16 row_budget=3200 sampled=0 rho=0.1000 g_oracle=0.200 sessions=8 gen=400
+# cost: t_fixed=0.064300 t_row=0.00643000 t_draft_row=0.00225050 t_q_byte=6.132e-09 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       193     3202        0     2378  12.3212    32.999       33   0.4244   0.4244       6.0    16.59
+s8_multi3         72     3243      327      902  12.5278    28.292       23   2.2958   2.2958      26.7    45.04
+best2             76     3391      341      954  12.5526    29.621       24   2.2958   2.2958      26.7    44.62
+rotate_m3        350     3200        0     2966   8.4743    43.081       77   0.2186   0.3215       6.0     9.14
+norepeat_m3      348     3200        0     2955   8.4914    42.952       77   0.2186   0.3215       6.0     9.20
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1437         0       107
+s8_multi3          332       202        42
+best2              354       213        41
+rotate_m3         2775         0        25
+norepeat_m3       2758         0        26
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1704     1704      880       90      824
+s8_multi3        2667     2667      326      220     2341
+best2            2783     2783      346      228     2437
+rotate_m3         400      400      166       23      234
+norepeat_m3       416      416      171       24      245
+
+# losslessness: committed stream hash per session
+ordinary     553a7f9f0558a347 f4a38ce0e127cf73 277f6b66c87ef484 3b71209ada9f3dbb 3c74a656356b5df3 3e286eee87ebacb8 294cc67c38f723db 22550719866ee51c
+s8_default   96cb1aced1cb44cc 1ba41039ff35ce84 06a76ad6b7366d3e 16387b17bd4e1c56 6b2dc1210c874c31 b85e5ed4a2a310cf 7465d40c4c116377 8617da77e51af6e1
+s8_multi3    a504507a3a8e6b59 281bc27db16b60de 1012624f0586c7b6 d93346d20dbe3da8 7e7f41fe0effae9e c322493b2e828efd b345e5f483e83a20 e9c02d5320bcc2fb
+best2        4cda2e9e8e78808d 2bb912c2caedadc8 285218c2a157282a d93346d20dbe3da8 6d8b427a495a0280 c322493b2e828efd 7476ad7beca3cdd3 5000c9e1090f15fd
+rotate_m3    d3574034e0118eb0 431e659196099985 64b58cc0557f7b64 0bc8be8e5fb5d9b8 de08d7509b65d788 30591fb77f34ef31 e8eb54f6ed857e6b 82820af871532f62
+norepeat_m3  d5db0f2afca491a9 24add91e64b3f0a5 821e38276f58333b f18b8415345b8b1e b0a29f855a0cae76 2a293589d8bb6c89 4978eb7b8e176940 e6925cf563b61e44
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=0 sampled=0
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=204 max=464
+s8_multi3    min=73 max=229
+best2        min=77 max=229
+rotate_m3    min=364 max=375
+norepeat_m3  min=362 max=375
+===== sampled g=0.20 =====
+# MA16 row_budget=3200 sampled=1 rho=0.0200 g_oracle=0.200 sessions=8 gen=400
+# cost: t_fixed=0.099776 t_row=0.00199552 t_draft_row=0.00069843 t_q_byte=1.903e-09 (L2 model)
+arm            steps     rows draftrow  commits tok/step    time_s   min10s   p99gap maxstall residentMB rows/step
+ordinary         400     3200        0     3200   8.0000    46.296       86   0.1157   0.1157       6.0     8.00
+s8_default       184     3200        0     1834   9.9674    24.744       71   0.1796   0.2115       6.0    17.39
+s8_multi3        139     3214      463     1291   9.2878    21.517       65   0.3758   0.7923      26.7    23.12
+best2            138     3212      434     1241   8.9928    21.336       66   0.3898   0.7923      26.7    23.28
+rotate_m3        332     3200        0     2724   8.2048    39.511       82   0.1477   0.1796       6.0     9.64
+norepeat_m3      328     3200        0     2691   8.2043    39.112       82   0.1477   0.1796       6.0     9.76
+
+# eligibility by source, counted per session-step: none / learned / suffix
+ordinary          3200         0         0
+s8_default        1364         0       108
+s8_multi3          682       366        64
+best2              705       344        55
+rotate_m3         2622         0        34
+norepeat_m3       2588         0        36
+
+# proposal accounting: offered realized accepted rejected discarded
+ordinary            0        0        0        0        0
+s8_default       1728     1728      362      107     1366
+s8_multi3        2102     2102      179      362     1923
+best2            2108     2108      137      347     1971
+rotate_m3         544      544       68       34      476
+norepeat_m3       576      576       67       36      509
+
+# losslessness: committed stream hash per session
+ordinary     648622f38892ae19 6d03a1c69aa65884 1b1d7d38c4cdf360 fba375ae300675ea 2952cabf6886c1f8 9e3c37fe6bb18e51 49d83d5fa8e97d7e ce6d1ee553b1cd12
+s8_default   c976f91544128a98 a510a38b570e4b00 08e66fb8c0fc5345 bd1095aadd32c83f 7d64fe047330586e 2ea3eebcb4d0a7fe 8ff01a6f34b3c15c b58b8ac94b4c4105
+s8_multi3    09900142eecbee80 8fba4d8e77f61b78 96cb703226ce4c02 ef3ea9d2cab87c70 410b619d226833d1 6aad2f06d4144dbc 523d82f853edcade 0a2190d3f53351ff
+best2        862edf7f805330de 831c3f3d2c1d8cca 29f1e56c51dc8aab 1e265b625cb07471 a6ee64fb9349e646 ba449e845bc247ef 62951551320d0807 620126452670ba76
+rotate_m3    f25616ef22cca100 6fb24266ccb2b92b 8084e8c29df65dcb f7aa65dae3aa300a 927335467c51f962 93c48ebdad57986e e96cbad83ef3cce2 8fd3ea8c630add9e
+norepeat_m3  9d10fb624564070b 04bb773b97a6430b 30169eb3b23c4f1f 7653852235467ec9 bbc014d89af3546d 08c1a6de5914bd66 d4c1baa4ebbf05e7 987b69d6b4e0b04c
+
+COMMITTED_TOKENS_DIFFERING_FROM_TARGET=2003 sampled=1
+
+# no-withholding invariant (every session commits in every arm)
+ordinary     min=400 max=400
+s8_default   min=185 max=307
+s8_multi3    min=142 max=185
+best2        min=145 max=177
+rotate_m3    min=338 max=342
+norepeat_m3  min=334 max=337

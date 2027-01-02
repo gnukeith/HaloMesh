@@ -1,0 +1,55 @@
+
+=== impossibility control: splitting one dispatch ===
+Part A. Fixed tile T. ceil(a/T)+ceil(b/T) >= ceil((a+b)/T) and |union| <= sum
+of sizes, so no partition can remove a read. Exhaustive over every set
+partition of R rows.
+    R     T  partitions   single    worse    equal   better
+    4    16          51       24        0       51        0
+    5    16         202       29      150       52        0
+    6    16         876       34      824       52        0
+    7    16        4139       40     3936      203        0
+    8    16       21146       44    20943      203        0
+    9    16      115974       49   115771      203        0
+    4    32          51       24        0       51        0
+    5    32         202       29      150       52        0
+    6    32         876       34      824       52        0
+    7    32        4139       40     3936      203        0
+    8    32       21146       44    20943      203        0
+    9    32      115974       49   115771      203        0
+    4    64          51       24        0       51        0
+    5    64         202       29      150       52        0
+    6    64         876       34      824       52        0
+    7    64        4139       40     3936      203        0
+    8    64       21146       44    20943      203        0
+    9    64      115974       49   115771      203        0
+
+Part B. v8's m-dependent rule (grouped tile = hm::expert_rows(m), dedup below
+65). Here a partition CAN win, because the tile shrinks with m. 20000 random
+partitions per size.
+     R mode          single      worse      equal   best delta
+     8 uniform           47      19979         21            0
+     8 zipf              28      19975         25            0
+     8 skew               7      19976         24            0
+    16 uniform           85      20000          0            0
+    16 zipf              51      20000          0            0
+    16 skew               7      20000          0            0
+    32 uniform          156      20000          0            0
+    32 zipf              89      20000          0            0
+    32 skew               7      20000          0            0
+    64 uniform          253      20000          0            0
+    64 zipf             139      20000          0            0
+    64 skew               7      20000          0            0
+    72 uniform          267      20000          0            0
+    72 zipf             155      20000          0            0
+    72 skew              32      11428          0           18
+   128 uniform          337      20000          0            0
+   128 zipf             215      20000          0            0
+   128 skew              50       2922          0           36
+   512 uniform          393      20000          0            0
+   512 zipf             443      20000          0            0
+   512 skew             200      16192        100          119
+
+partitions that beat the single dispatch: fixed tile 0, v8 rule 29358
+The v8-rule wins are not cross-step rendezvous. They are same-step splits that
+cross the 65-row dedup/grouped boundary or shrink hm::expert_rows. That is a
+tile-choice defect, not a scheduling opportunity, and it is measured next.

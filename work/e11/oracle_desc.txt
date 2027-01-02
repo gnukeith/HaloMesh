@@ -1,0 +1,4 @@
+oracle slices (re-derived from the published ownership rule)
+rank 0: w1 rows [0,22) w2 cols [0,22) up rows [0,22)
+rank 1: w1 rows [22,43) w2 cols [22,43) up rows [22,43)
+rank 2: w1 rows [43,64) w2 cols [43,64) up rows [43,64)

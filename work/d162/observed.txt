@@ -1,0 +1,22 @@
+FILTERED Psum=1 Qsum=1 reject_mass=0.2180217786401305 residual_mass=0.21802177864013045 max_err=1.11e-16 order_mismatch=45/64 target_u=0.053772142175258386 verify_u=0.61051445507955349 onehot=60/60
+DENSE_TRACE emitted=3,1,1 draws=1,1,1 rows=accept,accept,bonus pd/qd/u: [0.668188/0.450166/u=0.506528] [0.331812/0.549834/u=0.497147]
+DENSE_REJECT step=2 u=0.73185350179573594 u_res=0.50888758382808919 draws=2 residual_mass=0.21802177864013045 tok=3 valid_rows=1
+TARGET_ONLY_FILTERED emitted=1,1,1
+S1 temp0.6_log20 inv=1.66666663 max_v=33.3333321 sum_v=1 float_prod=33.3333321 double_prod=33.333332538604736 draft_tok=1 qd_v=1.0000004768372719 qd_fix=1 status_v=PROTOCOL status_fix=OK pd_v=1.0000004768372719 pd_fix=1 target_gumbel_hits=8/8
+S1 temp0.01_log0.1 inv=100 max_v=10 sum_v=1 float_prod=10 double_prod=10.000000149011612 draft_tok=7 qd_v=1.000000149011623 qd_fix=1 status_v=PROTOCOL status_fix=OK pd_v=1.000000149011623 pd_fix=1 target_gumbel_hits=8/8
+S2 temp=0.3 target{1,2} p_v=0.58257306581,0.417428660928 p_fix=0.582568963756,0.417431026258 target_f32=0.582568969573,0.417431030427 double_ref=0.582572059861,0.417427940139
+S2_MASS reject_v=0.58257132663208855 residual_kernel_v=0.5825689435005188 diff_v=2.38e-06 reject_fix=0.58256896130135938 residual_kernel_fix=0.5825689435005188 diff_fix=1.78e-08
+S2_LAW tv_v=2.35706e-06 tv_fix=8.272e-09 tv_floor=2.3695e-06 tv_floor_fix=4.16841e-09 out_v=0.582571326632,0.417428673368 out_fix=0.582568961301,0.417431038699
+S2_CORRECTION u_res=0.5 owner=0 target=0.291284472 tok=1 boundary_u=0.5 v_tok=2 floor_tok=0
+S2_DRAWS draft_tok=0 draft_draws=1 draft_is_target_token2=0 p_d=0 q_d=0.5 u_accept=0.506528354 decision=reject row0_draws=2 row0_tok=1 bonus_u=0.497146831 bonus_draws=1 bonus_tok=1
+ROLLBACK cases=38 valid_rows_eq_emitted=1 pos_advance_ok=1
+DRAW target_filtered one uniform per position=1
+DRAW one_hot one target uniform per row=1
+DRAW dense_filtered accept/uniform=1
+DRAW dense_filtered reject/acceptance+residual=2
+DRAW dense_filtered bonus/uniform=1
+DRAW sharded_unfiltered accept/uniform=1
+DRAW sharded_unfiltered reject/acceptance+residual=2
+DRAW sharded_unfiltered bonus/uniform=1
+DRAW sharded_unfiltered draft sample per draft depth=1
+DONE
