@@ -1042,7 +1042,7 @@ void test_nemo_budget_sequence() {
 
 void test_route_order() {
     auto h = std::make_unique<NemoHost>();
-    for (uint32_t n : {1u, 8u, 72u, uint32_t(kMaxRows)}) {
+    for (uint32_t n : {1u, 8u, 72u, 502u, 819u, 820u, uint32_t(kMaxRows)}) {
         for (uint32_t i = 0; i < n * nemo::kTopK; ++i) {
             // Visit all three owners, including both split boundaries.
             h->ids[i] = (i * 171u + 170u) % nemo::kExperts;
@@ -1064,6 +1064,13 @@ void test_route_order() {
                 CHECK(std::memcmp(&h->expert_weights[j], &h->weights[i], sizeof(float)) == 0);
             }
             CHECK(h->offset[last - first] == local);
+            for (uint32_t start = 0; start < last - first;) {
+                const auto end = h->expert_batch_end(start, last - first);
+                CHECK(start < end && end <= last - first);
+                CHECK(h->offset[end] - h->offset[start] <= kMaxRows);
+                CHECK(end == last - first || h->offset[end + 1] - h->offset[start] > kMaxRows);
+                start = end;
+            }
         }
     }
     CHECK(!h->group_routes(kMaxRows + 1, 0, 171));

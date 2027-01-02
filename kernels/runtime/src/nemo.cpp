@@ -970,10 +970,12 @@ static hm_engine_status_t lin_f32x(Engine &e, NemoScratch &ws, const TensorRef &
 static hm_engine_status_t lin_f32w(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full) {
     if (w.replicated) {
-        ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols);
+        if (!ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols))
+            return HM_ENGINE_E_HIP;
         return HM_ENGINE_OK;
     }
-    ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols);
+    if (!ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols))
+        return HM_ENGINE_E_HIP;
     return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full, w.glob_rows);
 }
 
@@ -1190,7 +1192,8 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                 if (!ops::nemo_linear(ws.x, L.idx_proj.ptr, ws.idx_w, rows, nemo::kIdxHeads,
                                   nemo::kD, nemo::kIdxHeads)) return HM_ENGINE_E_HIP;
 #else
-                ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD);
+                if (!ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD))
+                    return HM_ENGINE_E_HIP;
 #endif
                 ops::scale_f32(ws.idx_w, size_t(rows) * nemo::kIdxHeads, nemo::kIdxProjScale);
             }
@@ -1291,28 +1294,32 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                      hipMemcpyAsync(rd, host.expert_dest, bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
                      hipMemcpyAsync(rw, host.expert_weights, bytes, hipMemcpyHostToDevice, stream) != hipSuccess))
                     return HM_ENGINE_E_HIP;
-                for (uint32_t ei = 0; ei < L.experts.size(); ++ei) {
+                for (uint32_t ei = 0; ei < L.experts.size();) {
+                    const uint32_t end = HM_NEMO_NANO ? host.expert_batch_end(ei, L.experts.size()) : ei + 1;
+                    if (end == ei) return HM_ENGINE_E_CAPACITY;
                     const uint32_t off = host.offset[ei];
-                    const uint32_t m = host.offset[ei + 1] - off;
-                    if (!m) continue;
-                    ops::gather_rows_f32(ws.mixed, nemo::kLatent, ri + off, m, ws.expert_in);
-                    const hm_weights upw = L.experts[ei].w1;
-                    const hm_weights dnw = L.experts[ei].w2;
-                    hm_status_t hs = m == 1
-                        ? hm_mxfp4_gemv_f32(ctx, ws.expert_in, upw, {}, ws.expert_mid, HM_FP32,
-                                            nemo::kMoeF, nemo::kLatent)
-                        : hm_mxfp4_gemm_wmma_f32(ctx, ws.expert_in, upw, ws.expert_mid, HM_FP32, m,
-                                                 nemo::kMoeF, nemo::kLatent);
-                    if (hs != HM_OK) return HM_ENGINE_E_HIP;
-                    ops::relu2_f32_inplace(ws.expert_mid, size_t(m) * nemo::kMoeF);
-                    hs = m == 1
-                        ? hm_mxfp4_gemv_f32(ctx, ws.expert_mid, dnw, {}, ws.expert_down, HM_FP32,
-                                            nemo::kLatent, nemo::kMoeF)
-                        : hm_mxfp4_gemm_wmma_f32(ctx, ws.expert_mid, dnw, ws.expert_down, HM_FP32,
-                                                 m, nemo::kLatent, nemo::kMoeF);
-                    if (hs != HM_OK) return HM_ENGINE_E_HIP;
-                    ops::store_weighted_slots(ws.expert_down, rd + off, rw + off,
-                                              local_slots, m, nemo::kLatent);
+                    const uint32_t m = host.offset[end] - off;
+                    if (m) {
+                        auto project = [&](const float *x, float *y, bool down) {
+                            const unsigned n = down ? nemo::kLatent : nemo::kMoeF;
+                            const unsigned k = down ? nemo::kMoeF : nemo::kLatent;
+#if HM_NEMO_NANO
+                            return hm_mxfp4_experts_f32(ctx, x, L.experts.data() + ei,
+                                                        host.offset + ei, end - ei, y, m, n, k, down);
+#else
+                            const auto w = down ? L.experts[ei].w2 : L.experts[ei].w1;
+                            return m == 1 ? hm_mxfp4_gemv_f32(ctx, x, w, {}, y, HM_FP32, n, k)
+                                          : hm_mxfp4_gemm_wmma_f32(ctx, x, w, y, HM_FP32, m, n, k);
+#endif
+                        };
+                        ops::gather_rows_f32(ws.mixed, nemo::kLatent, ri + off, m, ws.expert_in);
+                        if (project(ws.expert_in, ws.expert_mid, false) != HM_OK) return HM_ENGINE_E_HIP;
+                        ops::relu2_f32_inplace(ws.expert_mid, size_t(m) * nemo::kMoeF);
+                        if (project(ws.expert_mid, ws.expert_down, true) != HM_OK) return HM_ENGINE_E_HIP;
+                        ops::store_weighted_slots(ws.expert_down, rd + off, rw + off,
+                                                  local_slots, m, nemo::kLatent);
+                    }
+                    ei = end;
                 }
 #if HM_NEMO_NANO
                 {
@@ -1397,15 +1404,14 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             SeqState *s = seq_lookup(e, plan.rows[r].seq_id, false);
             if (!s) return HM_ENGINE_E_PROTOCOL;
             const SampleParams &sp = s->sp;
-            uint32_t token = 0;
-            if (!(sp.temperature > 0.f)) {
-                token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV, 0.f, 0, 1.f,
-                                      s->rng);
-            } else {
-                Rng rng = filtered_rng(sp.seed, plan.step_id, s->seq_id, s->emitted);
-                token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV,
-                                      sp.temperature, sp.top_k, sp.top_p, rng);
-            }
+            const auto *logits = head_h + size_t(i) * nemo::kV;
+            Rng rng = sp.temperature > 0.f ? filtered_rng(sp.seed, plan.step_id, s->seq_id, s->emitted)
+                                           : s->rng;
+#if HM_NEMO_NANO
+            const uint32_t token = host.sample_row(logits, sp, rng);
+#else
+            const uint32_t token = sample_logits(logits, nemo::kV, sp.temperature, sp.top_k, sp.top_p, rng);
+#endif
             if (token >= uint32_t(nemo::kV)) return HM_ENGINE_E_PROTOCOL;
             sink.emit(*s, plan.rows[r].slot_index, token);
         }

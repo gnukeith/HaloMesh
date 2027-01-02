@@ -68,6 +68,19 @@ struct NemoHost {
     uint32_t emit[kMaxRows], offset[nemo::kExperts + 1];
 
     bool group_routes(uint32_t rows, uint32_t begin, uint32_t end);
+    // group_routes bounds each expert by kMaxRows. Keep it whole so a
+    // scratch boundary never changes the GEMV/GEMM reduction selected for it.
+    uint32_t expert_batch_end(uint32_t start, uint32_t count) const {
+        uint32_t end = start;
+        while (end < count && offset[end + 1] - offset[start] <= kMaxRows) ++end;
+        return end;
+    }
+#if HM_NEMO_NANO
+    uint32_t sort_a[nemo::kV], sort_b[nemo::kV];
+    double full_weight[nemo::kV];
+    uint32_t sample_row(const float *logits, const SampleParams &sp, Rng &rng);
+    uint32_t sample_full(const float *logits, float temperature, Rng &rng);
+#endif
 };
 static_assert(std::is_trivially_destructible_v<NemoHost> &&
               std::is_nothrow_default_constructible_v<NemoHost>);
@@ -132,7 +145,7 @@ hm_engine_status_t tokenizer_load_nemo(Engine &e, const nemo::TokenizerMeta &met
 
 // device glue (runtime_ops.hip)
 namespace ops {
-void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
+bool f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
 #if HM_NEMO_NANO
 void weighted_row(const float *down, const float *host_weights, float *dst);
 void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows);

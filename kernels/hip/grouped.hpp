@@ -2,6 +2,41 @@
 #include "selection.hpp"
 
 namespace hm {
+// Kernel arguments own their descriptors. A launch never reads a host list
+// after enqueue, and each job writes its original, disjoint slice of rows.
+struct ProjectionBatch {
+    static constexpr unsigned capacity = 32;
+    struct Job { hm_weights w; unsigned start, rows; } items[capacity];
+};
+
+// Pack only experts with identical projection dispatch. Keep large GEMMs
+// intact, including the 33..64-row case where the two projections differ.
+template <class Launch>
+hm_status_t projection_batches(const hm_expert *experts, const unsigned *offset, unsigned count,
+                               bool down, Launch launch) {
+    ProjectionBatch batch[4]{};
+    unsigned used[4]{};
+    auto flush = [&](unsigned kind) {
+        auto status = launch(batch[kind], used[kind], kind);
+        used[kind] = 0;
+        return status;
+    };
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned m = offset[i+1] - offset[i];
+        if (!m) continue;
+        const unsigned kind = m == 1 ? 0 : m <= 16 ? 1 : m <= 32 ? 2 : 3;
+        const auto w = down ? experts[i].w2 : experts[i].w1;
+        batch[kind].items[used[kind]++] = {w, offset[i] - offset[0], m};
+        if (kind == 3 || used[kind] == ProjectionBatch::capacity) {
+            if (auto st = flush(kind); st != HM_OK) return st;
+        }
+    }
+    for (unsigned kind = 0; kind < 3; ++kind)
+        if (used[kind])
+            if (auto st = flush(kind); st != HM_OK) return st;
+    return HM_OK;
+}
+
 #ifdef __HIPCC__
 #define HM_GROUPED __host__ __device__ __forceinline__
 #else

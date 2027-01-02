@@ -2,6 +2,7 @@
 #include "../../hip/hc.hpp"
 #include "runtime_internal.hpp"
 #include "nemo_q8.hpp"
+#include <type_traits>
 #include "vision_order.hpp"
 #include "vision_v1b.hpp"
 
@@ -4866,33 +4867,45 @@ __global__ void k_nemo_q8_embed(const nemo::Q8Block *w, const uint32_t *tokens, 
 // A wave owns eight rows by four columns. Share each input across all four
 // columns and each weight across eight rows. Lanes and block order are
 // identical to the one-row calculation, including the final wave sum.
-__global__ void k_nemo_prompt(const float *x, const nemo::Q8Block *w, float *y,
-                              uint32_t n, uint32_t k, uint32_t stride) {
+template <uint32_t Depth, class Weight>
+__global__ void k_nemo_prompt(const float *x, const Weight *w, float *y,
+                              uint32_t n, uint32_t width, uint32_t stride) {
+    const uint32_t k = Depth ? Depth : width;
     const uint32_t col = (blockIdx.x * 4u + threadIdx.x / 32u) * 4u;
     if (col >= n) return;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.y * 8u;
     const uint32_t blocks = k / 32u;
     float acc[4][8] = {};
+    const auto *src = x + size_t(row) * k;
+    constexpr bool raw = std::is_same_v<Weight, float>;
+    const auto *weight = w + size_t(col) * (raw ? k : blocks);
 #pragma unroll 2
     for (uint32_t b = 0; b < blocks; ++b) {
-        float in[8];
+        float in[8], v[4];
 #pragma unroll
         for (unsigned r = 0; r < 8; ++r)
-            in[r] = x[size_t(row + r) * k + b * 32u + lane];
+            in[r] = src[size_t(r) * k + lane];
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const float v = nemo::q8_block_value(w[size_t(col + j) * blocks + b], lane);
+        for (unsigned j = 0; j < 4; ++j)
+            if constexpr (raw) v[j] = weight[size_t(j) * k + lane];
+            else v[j] = nemo::q8_block_value(weight[size_t(j) * blocks], lane);
 #pragma unroll
-            for (unsigned r = 0; r < 8; ++r) acc[j][r] = fmaf(in[r], v, acc[j][r]);
-        }
+        for (unsigned j = 0; j < 4; ++j)
+#pragma unroll
+            for (unsigned r = 0; r < 8; ++r)
+                acc[j][r] = fmaf(in[r], v[j], acc[j][r]);
+        src += 32;
+        weight += raw ? 32u : 1u;
     }
 #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
+    for (unsigned r = 0; r < 8; ++r) {
 #pragma unroll
-        for (unsigned r = 0; r < 8; ++r) {
-            const float v = n_warp_sum(acc[j][r]);
-            if (!lane) y[size_t(row + r) * stride + col + j] = v;
+        for (unsigned j = 0; j < 4; ++j) acc[j][r] = n_warp_sum(acc[j][r]);
+        if (!lane) {
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                y[size_t(row + r) * stride + col + j] = acc[j][r];
         }
     }
 }
@@ -5348,9 +5361,7 @@ __device__ __forceinline__ uint32_t nemo_score_key(float x) {
 }
 __global__ void k_nemo_select_top2048(const float *scores, int32_t *out, uint32_t nkeys,
                                       uint32_t rows, unsigned *err) {
-    extern __shared__ uint32_t smem[];
-    uint32_t *hist = smem;         // 256
-    uint32_t *sel = smem + 256;    // 2048
+    __shared__ uint32_t hist[256];
     __shared__ uint32_t s_bucket, s_need, invalid;
     uint32_t r = blockIdx.x, t = threadIdx.x;
     if (r >= rows) return;
@@ -5372,10 +5383,10 @@ __global__ void k_nemo_select_top2048(const float *scores, int32_t *out, uint32_
         }
         __syncthreads();
         // Every lane must reach the same barriers, including on a bad score.
-        if (pass == 3 && invalid) {
-            if (!t) atomicOr(err, 1u);
+        if (pass == 3 && (invalid || nkeys <= 2048)) {
+            if (!t && invalid) atomicOr(err, 1u);
             for (uint32_t i = t; i < 2048; i += blockDim.x)
-                out[size_t(r) * 2048 + i] = -1;
+                out[size_t(r) * 2048 + i] = !invalid && i < nkeys ? int32_t(i) : -1;
             return;
         }
         if (t == 0) {
@@ -5390,48 +5401,58 @@ __global__ void k_nemo_select_top2048(const float *scores, int32_t *out, uint32_
         prefix |= s_bucket << (pass * 8);
         need = s_need;
     }
-    if (t == 0) {
-        uint32_t n = 0;
-        for (uint32_t i = 0; i < nkeys; ++i) {
-            float s = row[i];
-            uint32_t k = (s == -INFINITY) ? 0u : nemo_score_key(s);
-            if (k > prefix) sel[n++] = i;
-        }
-        uint32_t ties = need;
-        for (uint32_t i = 0; i < nkeys && ties; ++i) {
-            float s = row[i];
-            uint32_t k = (s == -INFINITY) ? 0u : nemo_score_key(s);
-            if (k == prefix) { sel[n++] = i; --ties; }
-        }
-        for (uint32_t i = n; i < 2048; ++i) sel[i] = 0xffffffffu;
-    }
-    __syncthreads();
-    for (uint32_t k = 2; k <= 2048; k <<= 1)
-        for (uint32_t j = k >> 1; j; j >>= 1) {
-            for (uint32_t i = t; i < 2048; i += blockDim.x) {
-                uint32_t x = i ^ j;
-                if (x > i) {
-                    bool asc = (i & k) == 0;
-                    if ((sel[i] > sel[x]) == asc) { uint32_t z = sel[i]; sel[i] = sel[x]; sel[x] = z; }
-                }
-            }
-            __syncthreads();
-        }
+    // Each 32-lane group owns 128 keys. Pack (greater, equal) in two
+    // 16-bit fields within a 1024-key tile, keeping row totals separate.
     int32_t *dst = out + size_t(r) * 2048;
-    for (uint32_t i = t; i < 2048; i += blockDim.x)
-        dst[i] = sel[i] == 0xffffffffu ? -1 : int32_t(sel[i]);
+    const uint32_t wave = t / 32, lane = t % 32, bit = 1u << lane;
+    const uint32_t shift = (t % warpSize) & 32u;
+    uint32_t greater = 0, equal = 0;
+    for (uint32_t base = 0; base < nkeys; base += 1024) {
+        const uint32_t start = base + wave * 128 + lane;
+        uint32_t gt[4], eq[4], counts = 0;
+        for (uint32_t j = 0; j < 4; ++j) {
+            uint32_t i = start + j * 32;
+            float s = i < nkeys ? row[i] : -INFINITY;
+            uint32_t k = (s == -INFINITY) ? 0u : nemo_score_key(s);
+            gt[j] = uint32_t(__ballot(k > prefix) >> shift);
+            eq[j] = uint32_t(__ballot(i < nkeys && k == prefix) >> shift);
+            counts += (__popc(gt[j]) << 16) + __popc(eq[j]);
+        }
+        // Alternate slots so the next tile cannot overwrite counts still
+        // being read. Its barrier precedes reuse two tiles later.
+        uint32_t *totals = hist + (base / 1024 % 2) * 8;
+        if (!lane) totals[wave] = counts;
+        __syncthreads();
+        uint32_t before = 0, total = 0;
+        for (uint32_t w = 0; w < 8; ++w) {
+            if (w < wave) before += totals[w];
+            total += totals[w];
+        }
+        for (uint32_t j = 0; j < 4; ++j) {
+            uint32_t g = greater + (before >> 16) + __popc(gt[j] & (bit - 1));
+            uint32_t e = equal + (before & 65535u) + __popc(eq[j] & (bit - 1));
+            // Only the earliest 'need' ties contribute to the output rank.
+            if ((gt[j] & bit) || ((eq[j] & bit) && e < need))
+                dst[g + min(e, need)] = int32_t(start + j * 32);
+            before += (__popc(gt[j]) << 16) + __popc(eq[j]);
+        }
+        greater += total >> 16;
+        equal += total & 65535u;
+    }
 }
 #if HM_NEMO_NANO
 // Each wave computes four independent keys for one head. Keep the original
 // eight-lane dot trees, then visit their scores in order for every output.
-__global__ void k_nemo_mqa_dense(const float *q, const uint8_t *pages, const uint32_t *tables,
+template <bool Sparse>
+__global__ void k_nemo_mqa_tiled(const float *q, const uint8_t *pages, const uint32_t *tables,
                                  const uint32_t *pos, const uint32_t *slot, float *out,
-                                 uint32_t layer, uint32_t page_bytes) {
+                                 uint32_t layer, uint32_t page_bytes, const int32_t *topk) {
     static_assert(nemo::kHeadDim == 256 && nemo::kPageTokens == 128 && nemo::kHeads == 16);
     // Offset the four groups by eight banks each for the strided K reads.
     __shared__ float sk[4][264], sv[4][256];
+    __shared__ bool valid[4];
     const uint32_t r = blockIdx.x, t = threadIdx.x, lane = t % 32, l = lane % 8;
-    const uint32_t h = blockIdx.y * 8 + t / 32;
+    const uint32_t h = Sparse ? t / 32 : blockIdx.y * 8 + t / 32;
     const size_t base = size_t(r) * nemo::kAttnDim + h * nemo::kHeadDim;
     const uint32_t n = pos[r] + 1;
     const uint32_t *table = tables + size_t(slot[r]) * 8192u;
@@ -5439,19 +5460,48 @@ __global__ void k_nemo_mqa_dense(const float *q, const uint8_t *pages, const uin
 #pragma unroll
     for (int j = 0; j < 32; ++j) qv[j] = q[base + l + 8 * j];
     float m = -INFINITY, denom = 0.f;
-    for (uint32_t first = 0; first < n; first += nemo::kPageTokens) {
-        const uint32_t phys = table[first / nemo::kPageTokens];
-        if (phys == UINT32_MAX) continue;
-        const auto *kb = reinterpret_cast<const uint16_t *>(
-            pages + size_t(phys) * page_bytes + size_t(layer) * 131072u);
-        const uint32_t count = min(n - first, nemo::kPageTokens);
+    constexpr uint32_t span = Sparse ? nemo::kIdxTopK : nemo::kPageTokens;
+    static_assert(span % 4 == 0);
+    const uint32_t end = Sparse ? min(n, span) : n;
+    for (uint32_t first = 0; first < end; first += span) {
+        const uint16_t *kb = nullptr;
+        if constexpr (!Sparse) {
+            const uint32_t phys = table[first / nemo::kPageTokens];
+            if (phys == UINT32_MAX) continue;
+            kb = reinterpret_cast<const uint16_t *>(
+                pages + size_t(phys) * page_bytes + size_t(layer) * 131072u);
+        }
+        const uint32_t count = min(end - first, span);
         for (uint32_t off = 0; off < count; off += 4) {
+            if constexpr (Sparse) {
+                // One set of four waves loads each key once for all 16 heads.
+                const uint32_t s = t / 128, d = t % 128 * 2;
+                // A short row in a mixed batch ignores the selection list.
+                const uint32_t key = n <= span ? off + s
+                    : uint32_t(topk[size_t(r) * span + off + s]);
+                const uint32_t phys = key < n ? table[key / nemo::kPageTokens] : UINT32_MAX;
+                if (!d) valid[s] = phys != UINT32_MAX;
+                uint16_t k[2]{}, v[2]{};
+                if (phys != UINT32_MAX) {
+                    kb = reinterpret_cast<const uint16_t *>(
+                        pages + size_t(phys) * page_bytes + size_t(layer) * 131072u) +
+                        (key % nemo::kPageTokens) * 256 + d;
+                    __builtin_memcpy(k, kb, sizeof(k));
+                    __builtin_memcpy(v, kb + 32768, sizeof(v));
+                }
 #pragma unroll
-            for (uint32_t s = 0; s < 4; ++s) {
-                const uint32_t d = (off + s) * 256 + t;
-                const bool live = off + s < count;
-                sk[s][t] = live ? float(__builtin_bit_cast(_Float16, kb[d])) : 0.f;
-                sv[s][t] = live ? float(__builtin_bit_cast(_Float16, kb[32768 + d])) : 0.f;
+                for (unsigned i = 0; i < 2; ++i) {
+                    sk[s][d + i] = float(__builtin_bit_cast(_Float16, k[i]));
+                    sv[s][d + i] = float(__builtin_bit_cast(_Float16, v[i]));
+                }
+            } else {
+#pragma unroll
+                for (uint32_t s = 0; s < 4; ++s) {
+                    const uint32_t d = (off + s) * 256 + t;
+                    const bool live = off + s < count;
+                    sk[s][t] = live ? float(__builtin_bit_cast(_Float16, kb[d])) : 0.f;
+                    sv[s][t] = live ? float(__builtin_bit_cast(_Float16, kb[32768 + d])) : 0.f;
+                }
             }
             __syncthreads();
             float dot = 0.f;
@@ -5462,7 +5512,9 @@ __global__ void k_nemo_mqa_dense(const float *q, const uint8_t *pages, const uin
             dot += __shfl_xor(dot, 4, 32);
 #pragma unroll
             for (uint32_t s = 0; s < 4; ++s) {
-                if (off + s >= count) break;
+                if constexpr (Sparse) {
+                    if (!valid[s]) continue;
+                } else if (off + s >= count) break;
                 const float score = __shfl(dot, s * 8 + l, 32) * nemo::kAttnScale;
                 float alpha, pv;
                 nemo::flash_attn_step_f32(score, m, denom, alpha, pv);
@@ -5477,7 +5529,7 @@ __global__ void k_nemo_mqa_dense(const float *q, const uint8_t *pages, const uin
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[base + lane + 32 * j] = acc[j] * inv;
 }
-#endif
+#else
 __global__ void k_nemo_mqa(const float *q, const uint8_t *pages, const uint32_t *tables,
                            const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                            float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes) {
@@ -5536,6 +5588,7 @@ __global__ void k_nemo_mqa(const float *q, const uint8_t *pages, const uint32_t 
 #pragma unroll
     for (int j = 0; j < 32; ++j) dst[l + 8u * j] = acc[j] * inv;
 }
+#endif
 #if HM_NEMO_NANO
 struct SlotWeights { float values[nemo::kTopK]; };
 __global__ void k_nemo_weighted_row(const float *down, SlotWeights w, float *dst) {
@@ -5576,9 +5629,24 @@ __global__ void k_nemo_gather_rows_f32(const float *src, uint32_t cols, const ui
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) d[c] = s[c];
 }
 } // namespace
-void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k) {
-    if (m && n && k)
-        k_nemo_f32w_mm<<<dim3((n + 3u) / 4u, m), 128, 0, g_stream>>>(x, w, y, m, n, k);
+bool f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k) {
+    if (!m || !n || !k) return false;
+#if HM_NEMO_NANO
+    // The router uses ordinary FP32 weights. Tile only complete groups, so
+    // every score keeps its original lane assignment and ordered FMAs.
+    if (m >= 8 && n == nemo::kExperts && k == nemo::kD) {
+        const uint32_t grouped = m - m % 8;
+        k_nemo_prompt<nemo::kD><<<dim3((n + 15u) / 16u, grouped / 8), 128, 0, g_stream>>>(
+            x, w, y, n, k, n);
+        if (hipGetLastError() != hipSuccess) return false;
+        m -= grouped;
+        if (!m) return true;
+        x += size_t(grouped) * k;
+        y += size_t(grouped) * n;
+    }
+#endif
+    k_nemo_f32w_mm<<<dim3((n + 3u) / 4u, m), 128, 0, g_stream>>>(x, w, y, m, n, k);
+    return hipGetLastError() == hipSuccess;
 }
 #if HM_NEMO_NANO
 void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows) {
@@ -5606,8 +5674,12 @@ bool nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_
     };
     if (m >= 8 && n % 4 == 0) {
         const uint32_t grouped = m - m % 8;
-        k_nemo_prompt<<<dim3((n + 15u) / 16u, grouped / 8), 128, 0, g_stream>>>(
-            x, reinterpret_cast<const nemo::Q8Block *>(w), y, n, k, y_stride);
+        const auto project = [&]<uint32_t Depth>() {
+            k_nemo_prompt<Depth><<<dim3((n + 15u) / 16u, grouped / 8), 128, 0, g_stream>>>(
+                x, reinterpret_cast<const nemo::Q8Block *>(w), y, n, k, y_stride);
+        };
+        if (k == nemo::kD) project.template operator()<nemo::kD>();
+        else project.template operator()<0>();
         if (hipGetLastError() != hipSuccess) return false;
         m -= grouped;
         if (!m) return true;
@@ -5711,23 +5783,24 @@ void index_scores(const float *idx_q, const float *idx_w, const uint8_t *pages,
 void select_top2048(const float *scores, uint32_t nkeys, int32_t *out, uint32_t rows,
                     unsigned *err) {
     if (rows)
-        k_nemo_select_top2048<<<rows, 256, (256u + 2048u) * 4u, g_stream>>>(scores, out, nkeys,
-                                                                           rows, err);
+        k_nemo_select_top2048<<<rows, 256, 0, g_stream>>>(scores, out, nkeys, rows, err);
 }
 bool mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
                    const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                    float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes) {
+    if (!rows) return false;
 #if HM_NEMO_NANO
-    if (rows && !topk) {
-        k_nemo_mqa_dense<<<dim3(rows, 2), 256, 0, g_stream>>>(
-            q, pages, tables, pos, slot, out, layer, page_bytes);
-        return hipGetLastError() == hipSuccess;
-    }
+    if (topk)
+        k_nemo_mqa_tiled<true><<<rows, 512, 0, g_stream>>>(
+            q, pages, tables, pos, slot, out, layer, page_bytes, topk);
+    else
+        k_nemo_mqa_tiled<false><<<dim3(rows, 2), 256, 0, g_stream>>>(
+            q, pages, tables, pos, slot, out, layer, page_bytes, nullptr);
+#else
+    k_nemo_mqa<<<rows, 8u * nemo::kHeads, 0, g_stream>>>(
+        q, pages, tables, pos, slot, topk, out, rows, layer, page_bytes);
 #endif
-    if (rows)
-        k_nemo_mqa<<<rows, 8u * nemo::kHeads, 0, g_stream>>>(q, pages, tables, pos, slot, topk, out, rows, layer,
-                                               page_bytes);
-    return rows && hipGetLastError() == hipSuccess;
+    return hipGetLastError() == hipSuccess;
 }
 #if HM_NEMO_NANO
 void weighted_row(const float *down, const float *host_weights, float *dst) {

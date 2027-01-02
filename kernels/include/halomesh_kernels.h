@@ -153,6 +153,13 @@ hm_status_t hm_bf16_gemm_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm
 typedef struct {
     hm_weights w1, w3, w2;
 } hm_expert;
+
+// Host offsets[0..count] partition rows of x and y by expert, relative to
+// offsets[0]. Empty experts are allowed. Project w1 (down=0) or w2 (down=1).
+// Same native arithmetic and alignment as hm_mxfp4_gemm_wmma_f32.
+hm_status_t hm_mxfp4_experts_f32(hm_context, const float *x, const hm_expert *experts,
+                                 const uint32_t *offsets, uint32_t count, float *y, uint32_t rows,
+                                 uint32_t n, uint32_t k, uint32_t down);
 typedef struct {
     const hm_bf16 *x;
     const hm_expert *expert;

@@ -1,5 +1,5 @@
 #include "v6_moe.hpp"
-#include "../hip/selection.hpp"
+#include "../hip/grouped.hpp"
 
 // Model the four dot2 accumulators and wave32 reduction on a host without gfx11.
 static vector<float> project(const vector<hm_bf16> &x, const v6::Matrix &w, bool shared,
@@ -98,7 +98,46 @@ static void dense_accuracy(unsigned k) {
     }
 }
 
+// Exhaust every small projection class and the transitions to the original GEMMs.
+// Nonzero initial offsets model subsequent slabs of a long prompt.
+static void check_projection_batches() {
+    constexpr unsigned count = 512;
+    hm_expert experts[count]{};
+    unsigned offsets[count + 1]{1234};
+    uint8_t markers[count][2];
+    for (unsigned i = 0; i < count; ++i) {
+        experts[i].w1 = {markers[i], markers[i] + 1};
+        experts[i].w2 = {markers[i] + 1, markers[i]};
+        offsets[i + 1] = offsets[i] + (i < 66 ? i : i % 33);
+    }
+    for (bool down : {false, true}) {
+        unsigned seen[count]{};
+        auto check = [&](const hm::ProjectionBatch &batch, unsigned jobs, unsigned kind) {
+            if (!jobs || jobs > hm::ProjectionBatch::capacity) fail("bad projection count");
+            for (unsigned i = 0; i < jobs; ++i) {
+                const auto &job = batch.items[i];
+                unsigned e = 0;
+                while (e < count && job.w.data != markers[e] + down) ++e;
+                if (e == count || ++seen[e] != 1 || job.w.scales != markers[e] + !down ||
+                    job.start != offsets[e] - offsets[0] || job.rows != offsets[e+1] - offsets[e] ||
+                    kind != (job.rows == 1 ? 0u : job.rows <= 16 ? 1u : job.rows <= 32 ? 2u : 3u) ||
+                    (kind == 3 && jobs != 1)) fail("changed expert placement");
+            }
+            return HM_OK;
+        };
+        if (hm::projection_batches(experts, offsets, count, down, check) != HM_OK)
+            fail("batch traversal failed");
+        for (unsigned i = 0; i < count; ++i)
+            if (seen[i] != (offsets[i + 1] != offsets[i])) fail("missing projection");
+        unsigned calls = 0;
+        auto reject = [&](auto &, unsigned, unsigned) { ++calls; return HM_HIP_ERROR; };
+        if (hm::projection_batches(experts, offsets, count, down, reject) != HM_HIP_ERROR || calls != 1)
+            fail("continued after launch failure");
+    }
+}
+
 int main() {
+    check_projection_batches();
     alignas(16) hm_bf16 x[32]{}, w[32]{}, y[32]{};
     unsigned error = 0;
     hm_context c{nullptr, &error};
@@ -132,6 +171,21 @@ int main() {
         grouped(3, INT32_MAX, UINT32_MAX - 31) != HM_INVALID_ARGUMENT)
         fail("invalid grouped projection accepted");
     alignas(16) hm_expert experts[7]{};
+    const unsigned split[]{17, 18, 20}, inverted[]{17, 21, 20};
+    experts[0].w1 = experts[1].w1 = {data, data};
+    auto project = [&](const unsigned *bounds, unsigned count, unsigned rows, unsigned down) {
+        return hm_mxfp4_experts_f32(c, input, experts, bounds, count, out, rows, 32, 32, down);
+    };
+    if (project(split, 0, 3, 0) != HM_INVALID_ARGUMENT ||
+        project(split, 2, 2, 0) != HM_INVALID_ARGUMENT ||
+        project(inverted, 2, 3, 0) != HM_INVALID_ARGUMENT ||
+        project(split, 2, 3, 1) != HM_INVALID_ARGUMENT ||
+        project(split, 2, 3, 2) != HM_INVALID_ARGUMENT ||
+        project(nullptr, 2, 3, 0) != HM_INVALID_ARGUMENT)
+        fail("invalid expert projection accepted");
+    experts[1].w1.scales = nullptr;
+    if (project(split, 2, 3, 0) != HM_INVALID_ARGUMENT) fail("partial expert list accepted");
+    experts[0] = experts[1] = {};
     unsigned ids[6]{};
     float routes[6]{};
     hm_moe p{x, experts, ids, routes, data, out, 1, 32, 32, 6, 1000};
