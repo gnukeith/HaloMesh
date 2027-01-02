@@ -2,11 +2,13 @@
 
 #include "halomesh_armor.h"
 #include "safetensors.hpp"
+#include "thread_pool.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -157,6 +159,9 @@ private:
     Config cfg_;
     int threads_ = 1;
     int max_tokens_ = 2048;
+    mutable std::unique_ptr<pool::PersistentThreadPool> pool_;
+    size_t scores_thread_stride_ = 0;
+    size_t keys_thread_stride_ = 0;
     st::Header header_;
     const st::Header *st_ = nullptr;
     std::set<std::string> seen_;
@@ -169,7 +174,7 @@ private:
     size_t map_size_ = 0;
     bool locked_ = false;
 
-    // Packed N48_K2 text-tower weights (2 MiB THP-backed bit-exact BF16 copy for 8x48 VDPBF16PS).
+    // Packed N32_K2 text-tower weights (2 MiB THP-backed bit-exact BF16 copy for 12x32 VDPBF16PS).
     HugeBuf<uint16_t> packed_weights_;
 
     // Resident workspace, reused across calls.

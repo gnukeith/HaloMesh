@@ -39,7 +39,7 @@ static void matmul_parity() {
         for (auto &x : w) x = hm::kernels::f32_to_bf16(dist(rng));
         std::vector<float> fast(size_t(m) * n), packed(size_t(m) * n), ref(size_t(m) * n);
         std::vector<uint16_t> wp(hm::kernels::packed_bf16_elems(n, k));
-        hm::kernels::pack_bf16_n48k2(w.data(), wp.data(), n, k);
+        hm::kernels::pack_bf16_n32k2(w.data(), wp.data(), n, k);
         hm::kernels::matmul_bf16(a.data(), w.data(), fast.data(), m, n, k, 4);
         hm::kernels::matmul_bf16_packed(a.data(), wp.data(), packed.data(), m, n, k, 4);
         hm::kernels::matmul_fp32_ref(a.data(), w.data(), ref.data(), m, n, k);
@@ -65,13 +65,13 @@ static void matmul_parity() {
         std::vector<uint16_t> w1p(hm::kernels::packed_bf16_elems(inter, h));
         std::vector<uint16_t> w3p(hm::kernels::packed_bf16_elems(inter, h));
         std::vector<uint16_t> w2p(hm::kernels::packed_bf16_elems(out_n, inter));
-        hm::kernels::pack_bf16_n48k2(w1.data(), w1p.data(), inter, h);
-        hm::kernels::pack_bf16_n48k2(w3.data(), w3p.data(), inter, h);
-        hm::kernels::pack_bf16_n48k2(w2.data(), w2p.data(), out_n, inter);
+        hm::kernels::pack_bf16_n32k2(w1.data(), w1p.data(), inter, h);
+        hm::kernels::pack_bf16_n32k2(w3.data(), w3p.data(), inter, h);
+        hm::kernels::pack_bf16_n32k2(w2.data(), w2p.data(), out_n, inter);
 
         std::vector<uint32_t> ap_h(hm::kernels::packed_a_u32_elems(m, h));
         std::vector<uint32_t> ap_i(hm::kernels::packed_a_u32_elems(m, inter));
-        hm::kernels::pack_a_m8k2_bf16(a.data(), ap_h.data(), m, h, 4);
+        hm::kernels::pack_a_m12k2_bf16(a.data(), ap_h.data(), m, h, 4);
         hm::kernels::ffn_swiglu_pack_a(ap_h.data(), w1p.data(), w3p.data(), ap_i.data(), m, inter,
                                        h, 4);
         std::vector<float> fused_out(size_t(m) * out_n, 0.0f);

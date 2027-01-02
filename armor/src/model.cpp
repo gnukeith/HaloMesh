@@ -10,7 +10,6 @@
 #include <fcntl.h>
 #include <fstream>
 #include <immintrin.h>
-#include <omp.h>
 #include <set>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -172,6 +171,9 @@ template struct HugeBuf<uint32_t>;
 Model::~Model() { unload(); }
 
 void Model::unload() {
+    pool_.reset();
+    scores_thread_stride_ = 0;
+    keys_thread_stride_ = 0;
     if (map_) {
         if (locked_) ::munlock(map_, map_size_);
         ::munmap(map_, map_size_);
@@ -377,7 +379,7 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
     if (!load_weights(err)) { st_ = nullptr; unload(); return HM_ARMOR_ERR_LOAD; }
     st_ = nullptr;
 
-    // Pack all text-tower linear matrices into bit-exact N48_K2 layout.
+    // Pack all text-tower linear matrices into bit-exact N32_K2 layout.
     // Fused projections ([q, k, v, gate] or [k, v] + [q, gate]) pack directly across slices
     // with zero inter-slice padding.
     struct PackJob {
@@ -447,12 +449,23 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
         unload();
         return HM_ARMOR_ERR_IO;
     }
-#pragma omp parallel for schedule(dynamic) num_threads(threads_)
-    for (size_t idx = 0; idx < jobs.size(); ++idx) {
-        const PackJob &j = jobs[idx];
-        kernels::pack_bf16_concat_n48k2(j.slices, j.n_slices, packed_weights_.data() + j.dst_off,
-                                        j.k);
+    pool::PoolConfig pcfg;
+    pcfg.num_threads = uint32_t(threads_);
+    pcfg.pin_threads = false;
+    if (const char *pin = std::getenv("HALOMESH_ARMOR_PIN_CORES"); pin && std::strcmp(pin, "1") == 0) {
+        pcfg.pin_threads = true;
     }
+    if (pool::PersistentThreadPool::create(pcfg, pool_, err) != pool::PoolStatus::Ok) {
+        unload();
+        return HM_ARMOR_ERR_LOAD;
+    }
+    (void)pool_->parallel_for(int(jobs.size()), [&](int /*tid*/, int begin, int end) {
+        for (int idx = begin; idx < end; ++idx) {
+            const PackJob &j = jobs[size_t(idx)];
+            kernels::pack_bf16_concat_n32k2(j.slices, j.n_slices,
+                                            packed_weights_.data() + j.dst_off, j.k);
+        }
+    });
 
     // Precompute exact RoPE cos/sin tables for all positions 0..max_tokens-1.
     const int half = cfg_.head_dim / 2;
@@ -491,8 +504,10 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
     v_pack_.resize(size_t(cfg_.kv_heads) * T * size_t(cfg_.head_dim));
     h_sub_.resize(T * Hs);
     h_out_.resize(T * Hs);
-    scores_.resize(T * 4u * size_t(std::max(threads_, 1)));
-    keys_.resize(T * size_t(std::max(threads_, 1)));
+    scores_thread_stride_ = ((T * 4u + 15u) / 16u) * 16u;
+    keys_thread_stride_ = ((T + 15u) / 16u) * 16u;
+    scores_.resize(scores_thread_stride_ * size_t(std::max(threads_, 1)));
+    keys_.resize(keys_thread_stride_ * size_t(std::max(threads_, 1)));
     slot_to_out_.reserve(HM_ARMOR_MAX_QUESTIONS);
     s_out_.reserve(HM_ARMOR_MAX_QUESTIONS);
     pos_to_s22_.reserve(T);
@@ -548,23 +563,23 @@ void Model::rmsnorm(const float *x, const uint16_t *w, float *y, int dim) const 
 
 void Model::rmsnorm_to_ap_strip(const float *x, const uint16_t *w, uint32_t *ap, int m,
                                 int dim) const {
-    // Keep the same OpenMP team even for the few strips at the pruned tail.
-    // Resizing between adjacent regions can repeatedly tear down workers.
     const int strips = (m + kernels::kPackM - 1) / kernels::kPackM;
-    const int k_pairs = (dim + 1) / 2;
-    const size_t strip_stride = size_t(k_pairs) * size_t(kernels::kPackM);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-    for (int s = 0; s < strips; ++s) {
+    const size_t strip_stride = kernels::packed_a_strip_stride_u32(dim);
+    auto body = [&](int /*tid*/, int begin, int end) {
         alignas(64) float tmp[2048];
-        const int m0 = s * kernels::kPackM;
-        const int rows = std::min(kernels::kPackM, m - m0);
-        uint32_t *ap_strip = ap + size_t(s) * strip_stride;
-        for (int r = 0; r < rows; ++r) {
-            rmsnorm(x + size_t(m0 + r) * size_t(dim), w, tmp, dim);
-            pack_f32_row_to_ap(tmp, ap_strip, r, dim);
+        for (int s = begin; s < end; ++s) {
+            const int m0 = s * kernels::kPackM;
+            const int rows = std::min(kernels::kPackM, m - m0);
+            uint32_t *ap_strip = ap + size_t(s) * strip_stride;
+            for (int r = 0; r < rows; ++r) {
+                rmsnorm(x + size_t(m0 + r) * size_t(dim), w, tmp, dim);
+                pack_f32_row_to_ap(tmp, ap_strip, r, dim);
+            }
+            zero_ap_tail_rows(ap_strip, rows, dim);
         }
-        zero_ap_tail_rows(ap_strip, rows, dim);
-    }
+    };
+    if (pool_) (void)pool_->parallel_for(strips, body);
+    else body(0, 0, strips);
 }
 
 void Model::rope(float *x, int pos, bool full) const {
@@ -703,7 +718,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
 
     auto gemm = [&](const uint32_t *ap, const Linear &lin, float *c, int m) {
         kernels::matmul_bf16_packed_ap(ap, packed_weights_.data() + lin.packed_off, c, m, lin.n,
-                                       lin.k, threads_);
+                                       lin.k, pool_.get());
     };
 
     // Fused post-operator norm + residual add + FFN norm directly into packed A, followed by
@@ -711,52 +726,55 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
     auto run_post_op_and_ffn = [&](const Layer &l, float *res_h, const float *op_out, int m,
                                    const uint16_t *next_op_norm = nullptr) {
         const int strips = (m + kernels::kPackM - 1) / kernels::kPackM;
-        const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-        for (int s = 0; s < strips; ++s) {
+        const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
+        (void)pool_->parallel_for(strips, [&](int /*tid*/, int begin, int end) {
             alignas(64) float tmp[2048];
-            const int m0 = s * kernels::kPackM;
-            const int rows = std::min(kernels::kPackM, m - m0);
-            uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
-            for (int r = 0; r < rows; ++r) {
-                float *rh = res_h + size_t(m0 + r) * size_t(H);
-                rmsnorm(op_out + size_t(m0 + r) * size_t(H), l.post_op_norm, tmp, H);
-                add_f32_inplace(rh, tmp, H);
-                rmsnorm(rh, l.ffn_norm, tmp, H);
-                pack_f32_row_to_ap(tmp, ap_strip, r, H);
-            }
-            zero_ap_tail_rows(ap_strip, rows, H);
-        }
-
-        kernels::ffn_swiglu_pack_a(ap_h_.data(), packed_weights_.data() + l.w1.packed_off,
-                                   packed_weights_.data() + l.w3.packed_off, ap_i_.data(), m, I, H,
-                                   threads_);
-        gemm(ap_i_.data(), l.w2, hn_.data(), m);
-
-        if (next_op_norm) {
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int s = 0; s < strips; ++s) {
-                alignas(64) float tmp[2048];
+            for (int s = begin; s < end; ++s) {
                 const int m0 = s * kernels::kPackM;
                 const int rows = std::min(kernels::kPackM, m - m0);
                 uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
                 for (int r = 0; r < rows; ++r) {
                     float *rh = res_h + size_t(m0 + r) * size_t(H);
-                    rmsnorm(hn_.data() + size_t(m0 + r) * size_t(H), l.post_ffn_norm, tmp, H);
+                    rmsnorm(op_out + size_t(m0 + r) * size_t(H), l.post_op_norm, tmp, H);
                     add_f32_inplace(rh, tmp, H);
-                    rmsnorm(rh, next_op_norm, tmp, H);
+                    rmsnorm(rh, l.ffn_norm, tmp, H);
                     pack_f32_row_to_ap(tmp, ap_strip, r, H);
                 }
                 zero_ap_tail_rows(ap_strip, rows, H);
             }
-        } else {
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < m; ++t) {
+        });
+
+        kernels::ffn_swiglu_pack_a(ap_h_.data(), packed_weights_.data() + l.w1.packed_off,
+                                   packed_weights_.data() + l.w3.packed_off, ap_i_.data(), m, I, H,
+                                   pool_.get());
+        gemm(ap_i_.data(), l.w2, hn_.data(), m);
+
+        if (next_op_norm) {
+            (void)pool_->parallel_for(strips, [&](int /*tid*/, int begin, int end) {
                 alignas(64) float tmp[2048];
-                float *rh = res_h + size_t(t) * size_t(H);
-                rmsnorm(hn_.data() + size_t(t) * size_t(H), l.post_ffn_norm, tmp, H);
-                add_f32_inplace(rh, tmp, H);
-            }
+                for (int s = begin; s < end; ++s) {
+                    const int m0 = s * kernels::kPackM;
+                    const int rows = std::min(kernels::kPackM, m - m0);
+                    uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+                    for (int r = 0; r < rows; ++r) {
+                        float *rh = res_h + size_t(m0 + r) * size_t(H);
+                        rmsnorm(hn_.data() + size_t(m0 + r) * size_t(H), l.post_ffn_norm, tmp, H);
+                        add_f32_inplace(rh, tmp, H);
+                        rmsnorm(rh, next_op_norm, tmp, H);
+                        pack_f32_row_to_ap(tmp, ap_strip, r, H);
+                    }
+                    zero_ap_tail_rows(ap_strip, rows, H);
+                }
+            });
+        } else {
+            (void)pool_->parallel_for(m, [&](int /*tid*/, int begin, int end) {
+                alignas(64) float tmp[2048];
+                for (int t = begin; t < end; ++t) {
+                    float *rh = res_h + size_t(t) * size_t(H);
+                    rmsnorm(hn_.data() + size_t(t) * size_t(H), l.post_ffn_norm, tmp, H);
+                    add_f32_inplace(rh, tmp, H);
+                }
+            });
         }
     };
 
@@ -766,19 +784,16 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                               int q_stride, int g_off) -> bool {
         const float scale = 1.0f / std::sqrt(float(HD));
         const int strips = (m_q + kernels::kPackM - 1) / kernels::kPackM;
-        const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
+        const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
         const int tasks = strips * NKV;
         const size_t kv_head_stride = size_t(T) * size_t(HD);
         std::atomic<bool> attn_failed{false};
-#pragma omp parallel num_threads(threads_)
-        {
-            const int tid = omp_get_thread_num();
-            int *keys = keys_.data() + size_t(tid) * size_t(T);
-            float *sc_base = scores_.data() + size_t(tid) * size_t(T) * 4u;
+        (void)pool_->parallel_for(tasks, [&](int tid, int begin, int end) {
+            int *keys = keys_.data() + size_t(tid) * keys_thread_stride_;
+            float *sc_base = scores_.data() + size_t(tid) * scores_thread_stride_;
             float *sc[4] = {sc_base, sc_base + T, sc_base + 2 * T, sc_base + 3 * T};
             alignas(64) float group_out[512];
-#pragma omp for schedule(static)
-            for (int task = 0; task < tasks; ++task) {
+            for (int task = begin; task < end; ++task) {
                 const int s = task / NKV;
                 const int kh = task % NKV;
                 const int m0 = s * kernels::kPackM;
@@ -903,7 +918,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 }
                 zero_ap_slice_tail_rows(ap_strip, kh * 256, rows, 512);
             }
-        }
+        });
         return !attn_failed.load();
     };
 
@@ -937,14 +952,17 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                     std::copy_n(cache.conv_history[li].data(), size_t(history) * H,
                                 p2_.data() + size_t(prefix - history) * H);
             }
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < count; ++t) {
-                const float *b = p1_.data() + size_t(t) * size_t(3 * H);
-                const float *x = b + 2 * H;
-                float *hv = p2_.data() + size_t(offset + t) * size_t(H);
-                for (int ch = 0; ch < H; ch += 16)
-                    _mm512_storeu_ps(hv + ch, _mm512_mul_ps(_mm512_loadu_ps(b + ch), _mm512_loadu_ps(x + ch)));
-            }
+            (void)pool_->parallel_for(count, [&](int /*tid*/, int begin, int end) {
+                for (int t = begin; t < end; ++t) {
+                    const float *b = p1_.data() + size_t(t) * size_t(3 * H);
+                    const float *x = b + 2 * H;
+                    float *hv = p2_.data() + size_t(offset + t) * size_t(H);
+                    for (int ch = 0; ch < H; ch += 16)
+                        _mm512_storeu_ps(hv + ch,
+                                         _mm512_mul_ps(_mm512_loadu_ps(b + ch),
+                                                       _mm512_loadu_ps(x + ch)));
+                }
+            });
             if (li < 2 && save_slot)
                 std::copy_n(p2_.data() + size_t(save_end - history) * H, size_t(history) * H,
                             save_slot->conv_tail[li].data());
@@ -952,32 +970,35 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 std::copy_n(p2_.data() + size_t(prefix - history) * H, size_t(history) * H,
                             cache.conv_history[li].data());
             const int strips = (count + kernels::kPackM - 1) / kernels::kPackM;
-            const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int s = 0; s < strips; ++s) {
-                const int m0 = s * kernels::kPackM;
-                const int rows = std::min(kernels::kPackM, count - m0);
-                uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+            const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
+            (void)pool_->parallel_for(strips, [&](int /*tid*/, int begin, int end) {
                 alignas(64) float row_buf[2048];
-                for (int r = 0; r < rows; ++r) {
-                    const int t = m0 + r;
-                    const float *c_ptr = p1_.data() + size_t(t) * size_t(3 * H) + H;
-                    for (int ch0 = 0; ch0 < H; ch0 += 16) {
-                        __m512 acc = _mm512_setzero_ps();
-                        for (int j = 0; j < lag_count; ++j) {
-                            int src = offset + t - history + j;
-                            if (src < 0) continue;
-                            acc = _mm512_fmadd_ps(
-                                _mm512_loadu_ps(l.conv_w_f32.data() + size_t(j) * size_t(H) + ch0),
-                                _mm512_loadu_ps(p2_.data() + size_t(src) * size_t(H) + ch0), acc);
+                for (int s = begin; s < end; ++s) {
+                    const int m0 = s * kernels::kPackM;
+                    const int rows = std::min(kernels::kPackM, count - m0);
+                    uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+                    for (int r = 0; r < rows; ++r) {
+                        const int t = m0 + r;
+                        const float *c_ptr = p1_.data() + size_t(t) * size_t(3 * H) + H;
+                        for (int ch0 = 0; ch0 < H; ch0 += 16) {
+                            __m512 acc = _mm512_setzero_ps();
+                            for (int j = 0; j < lag_count; ++j) {
+                                int src = offset + t - history + j;
+                                if (src < 0) continue;
+                                acc = _mm512_fmadd_ps(
+                                    _mm512_loadu_ps(l.conv_w_f32.data() + size_t(j) * size_t(H) +
+                                                    ch0),
+                                    _mm512_loadu_ps(p2_.data() + size_t(src) * size_t(H) + ch0),
+                                    acc);
+                            }
+                            _mm512_store_ps(row_buf + ch0,
+                                            _mm512_mul_ps(acc, _mm512_loadu_ps(c_ptr + ch0)));
                         }
-                        _mm512_store_ps(row_buf + ch0,
-                                        _mm512_mul_ps(acc, _mm512_loadu_ps(c_ptr + ch0)));
+                        pack_f32_row_to_ap(row_buf, ap_strip, r, H);
                     }
-                    pack_f32_row_to_ap(row_buf, ap_strip, r, H);
+                    zero_ap_tail_rows(ap_strip, rows, H);
                 }
-                zero_ap_tail_rows(ap_strip, rows, H);
-            }
+            });
             gemm(ap_h_.data(), l.conv_out, hn_.data(), count);
             run_post_op_and_ffn(l, h_.data() + size_t(offset) * H, hn_.data(), count, next_op);
         } else {
@@ -1015,29 +1036,30 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 std::copy_n(qkvg_.data(), size_t(save_end) * qkvg_stride, save_slot->qkvg.data());
             }
             const bool full = l.type == LayerType::Full;
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < T; ++t) {
+            (void)pool_->parallel_for(T, [&](int /*tid*/, int begin, int end) {
                 alignas(64) float tmp[256];
-                float *base = qkvg_.data() + size_t(t) * size_t(qkvg_stride);
-                float *q_row = base;
-                float *k_row = base + H;
-                const float *v_row = base + H + KV;
-                float *g_row = base + H + 2 * KV;
-                for (int h = 0; h < NH; ++h) {
-                    float *qh = q_row + size_t(h) * HD;
-                    rmsnorm(qh, l.q_norm, tmp, HD);
-                    std::memcpy(qh, tmp, size_t(HD) * sizeof(float));
-                    rope(qh, t, full);
+                for (int t = begin; t < end; ++t) {
+                    float *base = qkvg_.data() + size_t(t) * size_t(qkvg_stride);
+                    float *q_row = base;
+                    float *k_row = base + H;
+                    const float *v_row = base + H + KV;
+                    float *g_row = base + H + 2 * KV;
+                    for (int h = 0; h < NH; ++h) {
+                        float *qh = q_row + size_t(h) * HD;
+                        rmsnorm(qh, l.q_norm, tmp, HD);
+                        std::memcpy(qh, tmp, size_t(HD) * sizeof(float));
+                        rope(qh, t, full);
+                    }
+                    for (int kh = 0; kh < NKV; ++kh) {
+                        float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
+                        rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
+                        rope(kd, t, full);
+                        std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
+                                    v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
+                    }
+                    for (int h = 0; h < NH; ++h) g_row[h] = sigmoid(g_row[h]);
                 }
-                for (int kh = 0; kh < NKV; ++kh) {
-                    float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
-                    rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
-                    rope(kd, t, full);
-                    std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
-                                v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
-                }
-                for (int h = 0; h < NH; ++h) g_row[h] = sigmoid(g_row[h]);
-            }
+            });
             if (!run_gqa4_to_ap(l.type, T, nullptr, qkvg_.data(), qkvg_stride, H + 2 * KV)) {
                 err = "attention mask/softmax produced invalid state";
                 return HM_ARMOR_ERR_NUMERIC;
@@ -1090,18 +1112,19 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 rmsnorm_to_ap_strip(h_.data(), l.op_norm, ap_h_.data(), T, H);
             }
             gemm(ap_h_.data(), l.kv, kv_buf_.data(), T);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < T; ++t) {
-                const float *k_row = kv_buf_.data() + size_t(t) * size_t(2 * KV);
-                const float *v_row = k_row + KV;
-                for (int kh = 0; kh < NKV; ++kh) {
-                    float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
-                    rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
-                    rope(kd, t, true);
-                    std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
-                                v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
+            (void)pool_->parallel_for(T, [&](int /*tid*/, int begin, int end) {
+                for (int t = begin; t < end; ++t) {
+                    const float *k_row = kv_buf_.data() + size_t(t) * size_t(2 * KV);
+                    const float *v_row = k_row + KV;
+                    for (int kh = 0; kh < NKV; ++kh) {
+                        float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
+                        rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
+                        rope(kd, t, true);
+                        std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
+                                    v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
+                    }
                 }
-            }
+            });
 
             for (int i = 0; i < M_22; ++i) {
                 std::memcpy(h_sub_.data() + size_t(i) * size_t(H),
@@ -1151,7 +1174,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             }
 
             const int strips = (M_out + kernels::kPackM - 1) / kernels::kPackM;
-            const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
+            const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
             for (int s = 0; s < strips; ++s) {
                 const int m0 = s * kernels::kPackM;
                 const int rows = std::min(kernels::kPackM, M_out - m0);
