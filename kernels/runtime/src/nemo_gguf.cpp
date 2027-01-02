@@ -636,9 +636,8 @@ bool parse_gguf(const std::array<std::string, kParts> &paths,
             // These shards store every tensor as 4 dims padded with trailing
             // 1s. Require exactly that layout, then expose the effective rank
             // so slicing sees the same 1-D/2-D/3-D contract as the six parts.
-            if (nd != 4 || !t.dims[1] || !t.dims[2] || t.dims[3] != 1)
-                return fail("tensor padded nd " + t.name);
-            while (t.nd > 1 && t.dims[t.nd - 1] == 1) --t.nd;
+            if (nd != 4 || t.dims[3] != 1) return fail("tensor padded nd " + t.name);
+            t.nd = 1u + uint32_t(t.dims[1] > 1) + uint32_t(t.dims[2] > 1);
 #endif
             t.dtype = c.num<uint32_t>();
             t.rel_off = c.num<uint64_t>();

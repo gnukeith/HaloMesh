@@ -1171,17 +1171,6 @@ struct BatchMockEngine {
     cancel_release: (Mutex<bool>, Condvar),
 }
 
-#[must_use]
-struct ReleaseCancel<'a>(&'a BatchMockEngine);
-
-impl Drop for ReleaseCancel<'_> {
-    fn drop(&mut self) {
-        let (mu, cv) = &self.0.cancel_release;
-        *mu.lock().expect("cancel release") = true;
-        cv.notify_all();
-    }
-}
-
 impl BatchMockEngine {
     fn new(tokens_per_seq: u32) -> Self {
         Self {
@@ -1210,16 +1199,18 @@ impl BatchMockEngine {
         self.cancel_block.store(true, Ordering::SeqCst);
     }
 
-    fn wait_for_cancel_step(&self) -> ReleaseCancel<'_> {
-        let release = ReleaseCancel(self);
+    fn wait_for_cancel_step(&self) {
         let (mu, cv) = &self.cancel_entered;
-        let (entered, _) = cv
-            .wait_timeout_while(mu.lock().unwrap(), Duration::from_secs(5), |v| !*v)
-            .unwrap();
-        let started = *entered;
-        drop(entered);
-        assert!(started, "no cancel step");
-        release
+        let mut entered = mu.lock().expect("cancel_entered");
+        while !*entered {
+            entered = cv.wait(entered).expect("cancel_entered wait");
+        }
+    }
+
+    fn release_cancel_step(&self) {
+        let (mu, cv) = &self.cancel_release;
+        *mu.lock().expect("cancel_release") = true;
+        cv.notify_all();
     }
 
     fn with_emit_tokens(self, tokens: Vec<u32>) -> Self {
@@ -1251,17 +1242,10 @@ impl BatchMockEngine {
     }
 
     fn wait_for_steps(&self, count: usize) {
-        let (watch, _) = self
-            .cv
-            .wait_timeout_while(
-                self.watch.lock().expect("watch"),
-                Duration::from_secs(5),
-                |w| w.step_count < count,
-            )
-            .unwrap();
-        let seen = watch.step_count;
-        drop(watch);
-        assert!(seen >= count, "missing mock engine step");
+        let mut watch = self.watch.lock().expect("watch");
+        while watch.step_count < count {
+            watch = self.cv.wait(watch).expect("watch wait");
+        }
     }
 
     fn records(&self) -> Vec<BatchRecord> {
@@ -1411,15 +1395,9 @@ unsafe extern "C" fn batch_mock_step(
             cv.notify_all();
         }
         let (mu, cv) = &engine.cancel_release;
-        let (released, _) = cv
-            .wait_timeout_while(
-                mu.lock().expect("cancel_release"),
-                Duration::from_secs(10),
-                |v| !*v,
-            )
-            .expect("cancel release wait");
-        if !*released {
-            return -2;
+        let mut released = mu.lock().expect("cancel_release");
+        while !*released {
+            released = cv.wait(released).expect("cancel_release wait");
         }
     }
     if !engine.first_step_started.swap(true, Ordering::SeqCst) && !engine.first_step_delay.is_zero()
@@ -1724,13 +1702,13 @@ fn nano_ready_prompts_pack_only_whole_chunks_and_keep_sinks_separate() {
         };
         // Queue four prompts during teardown so all are ready at the next admission.
         let (_, first) = submit(0, 1);
-        let release = engine.wait_for_cancel_step();
+        engine.wait_for_cancel_step();
         let jobs = lengths
             .into_iter()
             .enumerate()
             .map(|(i, len)| submit(i, len))
             .collect::<Vec<_>>();
-        drop(release);
+        engine.release_cancel_step();
         let wait = Duration::from_secs(5);
         first.recv_timeout(wait).unwrap().unwrap();
         for (i, (sink, rx)) in jobs.into_iter().enumerate() {
@@ -5360,106 +5338,6 @@ fn nemo_parked_and_resumed_sessions_replace_page_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "nemo-nano")]
-#[test]
-fn nemo_rechecks_replacement_after_retiring_parked_owner() {
-    for expected in [
-        BackendError::Cancelled,
-        BackendError::KeyRevoked,
-        BackendError::Unavailable,
-    ] {
-        let engine = BatchMockEngine::new(1);
-        engine.block_cancels();
-        let backend = nemo_backend(&engine, batch_ext());
-        let dir = temp_dir("retire-owner");
-        let keys = Arc::new(
-            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
-        );
-        let key = keys.add_key(Some(7), false, false).expect("key");
-        let auth = keys.verify(&key.raw_key).expect("auth");
-        let budget = Arc::new(Mutex::new(
-            MemoryBudget::new(600_000 + 3 * NEMO_SEQ_STATE_BYTES, 500_000, 100_000).unwrap(),
-        ));
-        let scheduler = Scheduler::new(
-            keys.clone(),
-            budget.clone(),
-            backend.clone(),
-            SchedulerConfig {
-                model_arch: ModelArch::NemoChonk,
-                native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 2,
-                ..SchedulerConfig::default()
-            },
-        );
-        let session = nemo_session(&scheduler, &auth, true);
-        scheduler
-            .submit_batch_with_session(
-                &auth,
-                7,
-                "nemochonk",
-                vec![1, 2],
-                1,
-                session.clone(),
-                &StringSink::default(),
-            )
-            .expect("park first turn");
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel();
-        scheduler
-            .submit_async_with_images(
-                &auth,
-                7,
-                "nemochonk",
-                vec![9, 8],
-                1,
-                SamplingParams::default(),
-                false,
-                None,
-                None,
-                cancel.clone(),
-                Vec::new(),
-                Some(session),
-                None,
-                Arc::new(StringSink::default()),
-                Box::new(move |result| {
-                    let _ = tx.send(result);
-                }),
-            )
-            .expect("submit divergent turn");
-        let release = engine.wait_for_cancel_step();
-        match expected {
-            BackendError::Cancelled => cancel.store(true, Ordering::Release),
-            BackendError::KeyRevoked => {
-                keys.revoke(auth.key_id).expect("revoke");
-            }
-            BackendError::Unavailable => backend.begin_shutdown(),
-            _ => unreachable!(),
-        }
-        drop(release);
-        let result = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("replacement completion");
-        drop(scheduler);
-        drop(backend);
-        let _ = std::fs::remove_dir_all(dir);
-        assert_eq!(
-            engine.samples.lock().unwrap().len(),
-            1,
-            "replacement bound sampling after {expected:?}"
-        );
-        assert_eq!(
-            engine
-                .records()
-                .iter()
-                .flat_map(|step| &step.slots)
-                .filter(|s| s.kind == HM_STEP_KIND_PREFILL)
-                .count(),
-            1
-        );
-        assert_eq!(result.unwrap_err(), SchedulerError::Backend(expected));
-        assert_eq!(budget.lock().unwrap().kv_used(), 0);
-    }
-}
-
 #[test]
 fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
     let engine = BatchMockEngine::new(1);
@@ -5496,7 +5374,7 @@ fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
 
     let purge_scheduler = scheduler.clone();
     let purge = std::thread::spawn(move || purge_scheduler.purge_user(7));
-    let release = engine.wait_for_cancel_step();
+    engine.wait_for_cancel_step();
 
     assert_eq!(
         budget.lock().expect("budget").kv_used(),
@@ -5529,7 +5407,7 @@ fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
         cancel_probe.store(true, Ordering::Release);
     }
 
-    drop(release);
+    engine.release_cancel_step();
     assert_eq!(purge.join().expect("purge join"), 1);
     if admitted_before_cancel_ack {
         let _ = rx.recv_timeout(Duration::from_secs(5));
@@ -6701,58 +6579,6 @@ fn nano_steady_decode_defers_a_whole_prompt_over_the_step_budget() {
         }
     }
     assert_eq!(prefills, [(1, 502), (2, 502)]);
-    drop(scheduler);
-    assert_eq!(budget.lock().unwrap().kv_used(), 0);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(feature = "nemo-nano")]
-#[test]
-fn nano_parked_sessions_keep_their_owners_until_release() {
-    let engine = BatchMockEngine::new(2);
-    let (dir, auths, scheduler, budget) =
-        nemo_scheduler_with_pool(nemo_backend(&engine, batch_ext()), &[7, 8, 9, 10], 256, 5);
-    let turn = |i: usize, prompt: Vec<u32>, park| {
-        let auth = &auths[i];
-        scheduler.submit_batch_with_session(
-            auth,
-            auth.user_id,
-            "nemochonk",
-            prompt,
-            1,
-            nemo_session(&scheduler, auth, park),
-            &StringSink::default(),
-        )
-    };
-    for i in 0..3 {
-        turn(i, vec![1, 2], true).expect("park one owner");
-    }
-    assert_eq!(scheduler.running(), 3);
-    let plain = || {
-        submit_async_request(&scheduler, &auths[3], 10, vec![42; 12], 1, None, None)
-            .1
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-    };
-    let before = engine.records().len();
-    let extra = plain();
-    assert_eq!(extra.unwrap_err(), SchedulerError::Capacity);
-    assert_eq!(engine.records().len(), before);
-    assert_eq!(scheduler.running(), 3);
-    assert_eq!(budget.lock().unwrap().kv_used(), 3 * NEMO_SEQ_STATE_BYTES);
-    // Resuming an existing owner remains valid at capacity.
-    let resumed = turn(0, vec![1, 2, 1000, 42], false).expect("resume full set");
-    assert_eq!(resumed.cache_hit_tokens, 3);
-    plain().expect("replacement prompt after release");
-    // A divergent session has to retire the old owner before its replacement.
-    turn(3, vec![3, 4], true).expect("fill third owner");
-    let start = engine.records().len();
-    turn(1, vec![9, 8], false).expect("replace divergent session");
-    let records = engine.records();
-    assert_eq!(records[start].slots[0].kind, HM_STEP_KIND_CANCEL);
-    assert_eq!(records[start].slots[0].seq_id, 2);
-    assert_eq!(records[start + 1].slots[0].kind, HM_STEP_KIND_PREFILL);
-    assert_eq!(scheduler.running(), 2);
     drop(scheduler);
     assert_eq!(budget.lock().unwrap().kv_used(), 0);
     std::fs::remove_dir_all(dir).unwrap();

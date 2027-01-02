@@ -1525,19 +1525,6 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn check_admission(&self, job: &Job) -> Result<(), BackendError> {
-        if self.closed {
-            return Err(BackendError::Unavailable);
-        }
-        if !job.authorized() {
-            return Err(BackendError::KeyRevoked);
-        }
-        if self.blocked(job.request.user_id) {
-            return Err(BackendError::Unavailable);
-        }
-        Ok(())
-    }
-
     fn collecting(&self, width: usize) -> bool {
         !self.closed
             && self.controls.is_empty()
@@ -1629,8 +1616,14 @@ impl JobQueue {
 
     fn push(&self, job: Job) -> Result<(), (Job, BackendError)> {
         let mut state = self.lock();
-        if let Err(err) = state.check_admission(&job) {
-            return Err((job, err));
+        if state.closed {
+            return Err((job, BackendError::Unavailable));
+        }
+        if !job.authorized() {
+            return Err((job, BackendError::KeyRevoked));
+        }
+        if state.blocked(job.request.user_id) {
+            return Err((job, BackendError::Unavailable));
         }
         state.pending.push_back(job);
         self.cv.notify_one();
@@ -2456,13 +2449,6 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
-    fn nano_replay(&self) -> bool {
-        cfg!(feature = "nemo-nano")
-            && self.model_arch == ModelArch::NemoChonk
-            && self.resumed
-            && self.prefill_offset == 0
-    }
-
     /// A parked sequence replays its last output once. Each decode slot
     /// shares the workspace, and one image token expands to a whole grid.
     fn prefill_chunk(&self, token_limit: usize, decode_slots: usize) -> usize {
@@ -2601,25 +2587,6 @@ enum StepTiming {
     MixedPrefill { tokens: usize },
 }
 
-// Independent owners prefill in parallel. The longest prompt sets the
-// elapsed cost for estimating a later per-owner chunk, not the token sum.
-fn ring_timing(
-    chunks: &[(usize, usize)],
-    decodes: usize,
-    replay: impl Fn(usize) -> bool,
-) -> StepTiming {
-    let tokens = chunks
-        .iter()
-        .map(|&(i, n)| n + usize::from(replay(i)))
-        .max()
-        .unwrap_or(0);
-    if decodes == 0 {
-        StepTiming::Prefill { tokens }
-    } else {
-        StepTiming::MixedPrefill { tokens }
-    }
-}
-
 fn shared_aligned_prefix_tokens(a: &[u32], b: &[u32]) -> usize {
     let gran = HM_LIVE_PREFIX_GRANULARITY as usize;
     let limit = a.len().min(b.len()).saturating_sub(1) / gran * gran;
@@ -2640,32 +2607,6 @@ impl Default for EmaState {
         Self {
             prefill_us_per_tok: (DEFAULT_PREFILL_MS_PER_TOK * 1000.0).round() as u64,
             decode_step_us: (DEFAULT_DECODE_STEP_MS * 1000.0).round() as u64,
-        }
-    }
-}
-
-impl EmaState {
-    fn observe(&mut self, timing: StepTiming, elapsed_us: u64) {
-        match timing {
-            StepTiming::None => {}
-            StepTiming::Decode => {
-                self.decode_step_us = ema_update_integer(self.decode_step_us, elapsed_us);
-            }
-            StepTiming::Prefill { tokens } if tokens >= 16 => {
-                if elapsed_us > 0 {
-                    let sample = (elapsed_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
-                    self.prefill_us_per_tok = ema_update_integer(self.prefill_us_per_tok, sample);
-                }
-            }
-            StepTiming::MixedPrefill { tokens } if tokens >= 16 => {
-                let marginal_us = elapsed_us.saturating_sub(self.decode_step_us);
-                if marginal_us > 0 {
-                    let sample =
-                        (marginal_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
-                    self.prefill_us_per_tok = ema_update_integer(self.prefill_us_per_tok, sample);
-                }
-            }
-            StepTiming::Prefill { .. } | StepTiming::MixedPrefill { .. } => {}
         }
     }
 }
@@ -2865,7 +2806,27 @@ impl EngineWorker {
             return Err(status);
         }
         let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        ema.observe(timing, elapsed_us);
+        match timing {
+            StepTiming::None => {}
+            StepTiming::Decode => {
+                ema.decode_step_us = ema_update_integer(ema.decode_step_us, elapsed_us);
+            }
+            StepTiming::Prefill { tokens } if tokens >= 16 => {
+                if elapsed_us > 0 {
+                    let sample = (elapsed_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
+                    ema.prefill_us_per_tok = ema_update_integer(ema.prefill_us_per_tok, sample);
+                }
+            }
+            StepTiming::MixedPrefill { tokens } if tokens >= 16 => {
+                let marginal_us = elapsed_us.saturating_sub(ema.decode_step_us);
+                if marginal_us > 0 {
+                    let sample =
+                        (marginal_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
+                    ema.prefill_us_per_tok = ema_update_integer(ema.prefill_us_per_tok, sample);
+                }
+            }
+            StepTiming::Prefill { .. } | StepTiming::MixedPrefill { .. } => {}
+        }
         *next_step_id = next_step_id.saturating_add(1);
         Ok(())
     }
@@ -3482,32 +3443,6 @@ impl EngineWorker {
                 Self::complete(job, Err(err));
                 continue;
             }
-            if cfg!(feature = "nemo-nano") && self.model_arch == ModelArch::NemoChonk && !resumed {
-                // Parked recurrent state still occupies its owner. A divergent
-                // turn cannot reuse that rank until the old cancel completes.
-                if !self.orphan_cancels.is_empty() {
-                    self.flush_orphan_cancels();
-                    if self.broken.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Unavailable));
-                        break;
-                    }
-                    // This job left the queue before the blocking native call.
-                    // Drop the queue lock before running any completion.
-                    let admission = self.queue.lock().check_admission(&job);
-                    if let Err(err) = admission {
-                        Self::complete(job, Err(err));
-                        continue;
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Cancelled));
-                        continue;
-                    }
-                }
-                if active.len() + self.parked.len() >= usize::from(HM_ENGINE_WORLD_SIZE) {
-                    Self::complete(job, Err(BackendError::Capacity));
-                    continue;
-                }
-            }
 
             let seq_id = match resumed_seq_id {
                 Some(id) => id,
@@ -4015,7 +3950,7 @@ impl EngineWorker {
                 let chunk = seq.prefill_chunk(remaining.min(self.solo_chunk_cap(remaining)), 0);
                 // The ring is synchronous. Defer a long chunk instead of
                 // stalling every decode or changing this prompt's arithmetic.
-                let cost = chunk + usize::from(seq.nano_replay());
+                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
                 if n_decode > 0
                     && (!self.mixed_batch_enabled
                         || cost > mixed_cap
@@ -4135,7 +4070,15 @@ impl EngineWorker {
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
-            ring_timing(chunks, n_decode, |i| active[i].nano_replay()),
+            if n_decode == 0 {
+                StepTiming::Prefill {
+                    tokens: self.mixed_tokens.len(),
+                }
+            } else {
+                StepTiming::MixedPrefill {
+                    tokens: self.mixed_tokens.len() - n_decode,
+                }
+            },
             batch_token_callback,
             ctx_ptr,
         );
@@ -4277,7 +4220,7 @@ impl EngineWorker {
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
-            ring_timing(&[(chosen, chunk)], 0, |i| active[i].nano_replay()),
+            StepTiming::Prefill { tokens: chunk },
             batch_token_callback,
             ctx_ptr,
         );
@@ -7794,10 +7737,6 @@ mod tests {
             !queued.authorized(),
             "admit recheck rejects revoked queued job"
         );
-        assert_eq!(
-            q.lock().check_admission(&queued),
-            Err(BackendError::KeyRevoked)
-        );
         let rejected = make_job(gate);
         assert!(
             matches!(q.push(rejected), Err((_, BackendError::KeyRevoked))),
@@ -8855,38 +8794,6 @@ mod tests {
         assert!(!q.lock().next_gen.contains_key(&72));
     }
 
-    #[test]
-    fn first_solo_replay_reaches_prefill_timing_threshold() {
-        let mut ema = EmaState::default();
-        let before = ema.prefill_us_per_tok;
-        let prompt = [(1, 15)];
-        ema.observe(ring_timing(&prompt, 0, |_| false), 16 * 3000);
-        assert_eq!(ema.prefill_us_per_tok, before);
-        ema.observe(ring_timing(&prompt, 0, |i| i == 1), 16 * 3000);
-        assert_eq!(ema.prefill_us_per_tok, ema_update_integer(before, 3000));
-    }
-
-    #[test]
-    fn parallel_prefill_cost_uses_the_longest_owner() {
-        for (prompts, decodes) in [
-            (&[(0, 502)][..], 0),
-            (&[(0, 502), (1, 502), (2, 502)], 0),
-            (&[(0, 120), (1, 502), (2, 305)], 0),
-            (&[(1, 502), (2, 502)], 1),
-            (&[(0, 502)], 2),
-        ] {
-            let mut ema = EmaState::default();
-            let expected = ema_update_integer(ema.prefill_us_per_tok, 3000);
-            let elapsed = 502 * 3000 + if decodes == 0 { 0 } else { ema.decode_step_us };
-            ema.observe(ring_timing(prompts, decodes, |_| false), elapsed);
-            assert_eq!(ema.prefill_us_per_tok, expected);
-            let mut replay = EmaState::default();
-            let rows: Vec<_> = prompts.iter().map(|&(i, n)| (i, n - 1)).collect();
-            replay.observe(ring_timing(&rows, decodes, |_| true), elapsed);
-            assert_eq!(replay.prefill_us_per_tok, expected);
-        }
-    }
-
     fn pending_test_job() -> Job {
         struct NoopSink;
         impl TokenSink for NoopSink {
@@ -8976,10 +8883,6 @@ mod tests {
             .is_ok()
         );
         let job = pending_test_job();
-        assert_eq!(
-            q.lock().check_admission(&job),
-            Err(BackendError::Unavailable)
-        );
         assert!(
             matches!(q.push(job), Err((_, BackendError::Unavailable))),
             "blocked valid job must be 503 not 401"
