@@ -215,7 +215,8 @@ hm_ocr_status_t vtable_detect_page(void *ctx,
 
         for (auto &dr : post.regions) {
             hm_ocr_layout_region_t reg{};
-            reg.reading_order = dr.reading_order;
+            // The OCR ABI requires contiguous region indices even for tied query ranks.
+            reg.reading_order = static_cast<uint32_t>(tok->regions.size());
             reg.class_id = dr.class_id;
             reg.suggested_task = dr.suggested_task;
             reg.score = dr.score;

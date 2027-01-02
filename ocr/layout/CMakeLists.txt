@@ -28,6 +28,8 @@ if(NOT EXISTS "${HALOMESH_OCR_ABI_DIR}/halomesh_ocr.h")
 endif()
 
 set(LAYOUT_SOURCES
+    src/layout_log.cpp
+    src/gelu.cpp
     src/safetensors.cpp
     src/config.cpp
     src/preprocess.cpp
@@ -36,6 +38,12 @@ set(LAYOUT_SOURCES
     src/postprocess.cpp
     src/layout_api.cpp
 )
+
+# VML rounds every reduced logarithm multiply before the next addition.
+set_source_files_properties(src/layout_log.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+
+# Bicubic coefficients require explicit FMA boundaries before uint8 rounding.
+set_source_files_properties(src/preprocess.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 set(LAYOUT_CXX_FLAGS
     -std=c++20
