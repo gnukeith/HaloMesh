@@ -529,7 +529,9 @@ fn publish_checkpoint(
 
 fn map_scheduler_error(error: SchedulerError) -> ApiError {
     match error {
-        SchedulerError::KeyRevoked => ApiError::unauthorized(),
+        SchedulerError::KeyRevoked | SchedulerError::Backend(BackendError::KeyRevoked) => {
+            ApiError::unauthorized()
+        }
         SchedulerError::Capacity => ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit",
@@ -1353,6 +1355,7 @@ async fn chat_completions(
             }
             let ring_result = match result {
                 Ok(value) => Ok(value),
+                Err(SchedulerError::KeyRevoked) => Err(BackendError::KeyRevoked),
                 Err(SchedulerError::Backend(err)) => Err(err),
                 Err(other) => Err(BackendError::Rejected(other.to_string())),
             };
@@ -1683,6 +1686,9 @@ impl SseState {
                     eprintln!("halomesh-control-plane: backend rejected request: {message}");
                 }
                 let (kind, code, message) = match err {
+                    BackendError::KeyRevoked => {
+                        ("authentication_error", 401, "invalid or revoked API key")
+                    }
                     BackendError::Unavailable => {
                         ("service_unavailable", 503, "model backend is not available")
                     }

@@ -1511,6 +1511,54 @@ fn batch_backend_default(
 }
 
 #[test]
+fn ffi_rechecks_queued_credentials_before_using_the_engine() {
+    for delete in [false, true] {
+        let dir = temp_dir("queued-admission");
+        let keys =
+            Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).unwrap());
+        let issue = || {
+            let key = keys.add_key(Some(7), true, false).unwrap();
+            keys.verify(&key.raw_key).unwrap()
+        };
+        let keep = issue();
+        let invalidate = issue();
+        let engine = BatchMockEngine::new(1);
+        let idle = MemoryBudget::new(512 * 1024 * 1024, 500_000, 100_000).unwrap();
+        let budget = Arc::new(Mutex::new(idle.clone()));
+        let scheduler = Arc::new(Scheduler::new(
+            keys.clone(),
+            budget.clone(),
+            batch_backend_opts(&engine, batch_ext(), false, 1),
+            SchedulerConfig::default(),
+        ));
+        let send = |auth| submit_async_request(&scheduler, auth, 7, vec![1, 2, 3], 1, None, None).1;
+        // Keep the only worker slot busy in the first sampling callback.
+        let hold = engine.samples.lock().unwrap();
+        let first = send(&keep);
+        let pending = send(&invalidate);
+        assert_eq!(scheduler.running(), 2);
+        if delete {
+            assert!(keys.delete(invalidate.key_id).unwrap());
+        } else {
+            assert!(keys.revoke(invalidate.key_id).unwrap());
+        }
+        drop(hold);
+        let timeout = Duration::from_secs(10);
+        first
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("other key stays valid");
+        let denied = pending.recv_timeout(timeout).unwrap();
+        assert_eq!(scheduler.running(), 0);
+        assert_eq!(*budget.lock().unwrap(), idle);
+        drop(scheduler);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(denied, Err(SchedulerError::KeyRevoked));
+        assert_eq!(engine.samples.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn ffi_concurrent_requests_share_one_step_batch() {
     let engine = BatchMockEngine::new(4).with_first_step_delay(Duration::from_millis(50));
     let backend = batch_backend(&engine, batch_ext());

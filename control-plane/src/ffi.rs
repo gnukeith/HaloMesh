@@ -26,14 +26,7 @@ use crate::session::{
 use crate::speculation::{SpecScope, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
 
-/// Proof that a batch passed `Scheduler` admission (`halomesh_core::dispatch_gate`,
-/// `seq_try_admit`, `choose_prefill_chunk`, and `MemoryBudget::try_reserve`).
-/// Constructible only inside `crate::scheduler`, preventing safe callers from
-/// invoking `Backend::submit_batch` without passing the verified guards.
-#[derive(Debug, Clone)]
-pub struct DispatchTicket {
-    pub(crate) _private: (),
-}
+pub use crate::scheduler::DispatchTicket;
 
 pub const HM_ENGINE_ABI_VERSION: u32 = 3;
 pub const HM_ENGINE_WORLD_SIZE: u16 = 3;
@@ -855,6 +848,7 @@ impl TokenSink for RingSink {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
+    KeyRevoked,
     Unavailable,
     Rejected(String),
     TimedOut,
@@ -1168,6 +1162,7 @@ pub trait Backend: Send + Sync {
 }
 
 struct Job {
+    ticket: DispatchTicket,
     request: Arc<BatchRequest>,
     sink: Arc<dyn TokenSink>,
     lease: Option<Arc<AdmissionLease>>,
@@ -1773,7 +1768,7 @@ impl FfiBackend {
 
     fn submit_async_inner(
         &self,
-        _ticket: DispatchTicket,
+        ticket: DispatchTicket,
         request: Arc<BatchRequest>,
         sink: Arc<dyn TokenSink>,
         lease: Option<Arc<AdmissionLease>>,
@@ -1808,6 +1803,7 @@ impl FfiBackend {
             return Err(BackendError::Unavailable);
         }
         let job = Job {
+            ticket,
             request,
             sink,
             lease,
@@ -2627,6 +2623,12 @@ impl EngineWorker {
             let cancel = request.cancel.clone();
             if cancel.load(Ordering::Acquire) {
                 Self::complete(job, Err(BackendError::Cancelled));
+                continue;
+            }
+            // Credentials can change while the worker is occupied. Check
+            // before allocating a sequence or touching any saved state.
+            if !job.ticket.live(request.user_id) {
+                Self::complete(job, Err(BackendError::KeyRevoked));
                 continue;
             }
             let session = request.session.clone();
@@ -5068,7 +5070,8 @@ mod tests {
             .with_set_seq_images_scoped(mock_set_images_scoped)
             .with_purge_scope(mock_purge_scope);
 
-        let ticket = DispatchTicket { _private: () };
+        let ticket = DispatchTicket::fixture(11);
+        let ticket_b = DispatchTicket::fixture(22);
         let image = ImageRecord {
             digest: [9u8; 32],
             media_type: "image/png".to_owned(),
@@ -5104,7 +5107,7 @@ mod tests {
             .submit_batch(&ticket, &req_a, &NoopSink)
             .expect("user A vision request succeeds");
         backend
-            .submit_batch(&ticket, &req_b, &NoopSink)
+            .submit_batch(&ticket_b, &req_b, &NoopSink)
             .expect("user B vision request succeeds");
         let _ = backend.purge_sessions(11);
         drop(backend);
@@ -5139,7 +5142,7 @@ mod tests {
 
         let backend = unsafe { FfiBackend::new(std::ptr::null_mut(), mock_hip_fail) };
         assert!(backend.is_available());
-        let ticket = DispatchTicket { _private: () };
+        let ticket = DispatchTicket::fixture(1);
         let req = BatchRequest {
             user_id: 1,
             scope_hash: 1,

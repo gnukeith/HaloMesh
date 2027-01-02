@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::ffi::{
     Backend, BackendCompletion, BackendCompletionFn, BackendError, BatchRequest, BatchResult,
-    DispatchTicket, ImageRecord, PrefixAttach, SamplingParams, TokenSink,
+    ImageRecord, PrefixAttach, SamplingParams, TokenSink,
 };
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{
@@ -648,6 +648,42 @@ impl DrrPlanner {
     }
 }
 
+/// Proof of admission. The worker checks the original principal again after
+/// queueing. A parked sequence can exchange leases, never dispatch authority.
+#[derive(Clone)]
+pub struct DispatchTicket {
+    keys: Arc<KeyStore>,
+    auth: AuthContext,
+}
+
+impl fmt::Debug for DispatchTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchTicket").finish_non_exhaustive()
+    }
+}
+
+impl DispatchTicket {
+    pub(crate) fn live(&self, owner: u32) -> bool {
+        self.keys.dispatch_gate(&self.auth, owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(owner: u32) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!("hm-ticket-{}-{owner}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let keys =
+            Arc::new(KeyStore::open(path.join("keys.db"), path.join("pepper.bin"), None).unwrap());
+        let key = keys.add_key(Some(owner), true, false).unwrap();
+        let auth = keys.verify(&key.raw_key).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+        Self { keys, auth }
+    }
+}
+
 /// Shared admission reservation released when a request completes, fails, or
 /// its parked session is evicted/revoked.
 pub struct AdmissionLease {
@@ -1149,14 +1185,20 @@ impl Scheduler {
             if self.keys.epoch() != epoch || !self.keys.dispatch_gate(auth, seq_owner) {
                 return Err(SchedulerError::KeyRevoked);
             }
-            DispatchTicket { _private: () }
+            DispatchTicket {
+                keys: self.keys.clone(),
+                auth: auth.clone(),
+            }
         };
         let completion_lease = lease.clone();
         let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {
             if !outcome.parked {
                 completion_lease.release();
             }
-            on_complete(outcome.result.map_err(SchedulerError::Backend));
+            on_complete(outcome.result.map_err(|err| match err {
+                BackendError::KeyRevoked => SchedulerError::KeyRevoked,
+                other => SchedulerError::Backend(other),
+            }));
         });
         self.backend
             .clone()
