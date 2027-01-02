@@ -66,6 +66,7 @@ int main() {
         }
     }
     if (!check_prompt<8>(3072, 32) || !check_prompt<4>(3072, 0) ||
+        !check_prompt<4>(1536, 0) || !check_prompt<4>(12288, 0) ||
         !check_prompt<4>(32, 0) || !check_prompt<4>(1376, 16)) return 1;
     return 0;
 }
