@@ -4872,42 +4872,20 @@ __global__ void k_nemo_linear(const float *x, const uint8_t *w, float *y, uint32
     if (col >= n || row >= m) return;
     float acc[Rows] = {};
 #if HM_NEMO_NANO
-    // Q8_0 rows are whole 32-value blocks, so b walks full blocks and lane
-    // keeps its i%32 index. Unrolling only prefetches loads; each row still
-    // accumulates blocks in order before the unchanged warp reduction.
-    const uint32_t nb = k >> 5;
-    const auto *wb = reinterpret_cast<const nemo::Q8Block *>(w) + size_t(col) * nb;
-    const float *xr = x + size_t(row) * k;
-    constexpr uint32_t kUnroll = Rows <= 2u ? 8u : 4u;
-    uint32_t b = 0;
-    for (; b + kUnroll <= nb; b += kUnroll) {
-        float value[kUnroll];
-#pragma unroll
-        for (unsigned u = 0; u < kUnroll; ++u)
-            value[u] = nemo::q8_block_value(wb[b + u], lane);
-#pragma unroll
-        for (unsigned u = 0; u < kUnroll; ++u)
-#pragma unroll
-            for (unsigned j = 0; j < Rows; ++j)
-                acc[j] = fmaf(xr[size_t(j) * k + u * 32u + lane], value[u], acc[j]);
-        xr += kUnroll * 32u;
-    }
-    for (; b < nb; ++b) {
-        const float value = nemo::q8_block_value(wb[b], lane);
-#pragma unroll
-        for (unsigned j = 0; j < Rows; ++j)
-            acc[j] = fmaf(xr[size_t(j) * k + lane], value, acc[j]);
-        xr += 32u;
-    }
+    const auto *wr = reinterpret_cast<const nemo::Q8Block *>(w) + size_t(col) * (k / 32);
 #else
     const auto *wr = reinterpret_cast<const uint16_t *>(w) + size_t(col) * k;
+#endif
     for (uint32_t i = lane; i < k; i += 32u) {
+#if HM_NEMO_NANO
+        const float value = nemo::q8_value(wr, i);
+#else
         const float value = nemo::bf16_expand(wr[i]);
+#endif
 #pragma unroll
         for (unsigned j = 0; j < Rows; ++j)
             acc[j] = fmaf(x[size_t(row + j) * k + i], value, acc[j]);
     }
-#endif
 #pragma unroll
     for (unsigned j = 0; j < Rows; ++j) {
         const float sum = n_warp_sum(acc[j]);
@@ -5461,21 +5439,15 @@ void nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_
     if (!m || !n || !k) return;
     const uint32_t grid = (n + 3u) / 4u;
 #if HM_NEMO_NANO
-    const auto tile = [&]<unsigned Rows>() {
-        if (m < Rows) return;
-        const uint32_t grouped = m - m % Rows;
-        k_nemo_linear<Rows><<<dim3(grid, grouped / Rows), 128, 0, g_stream>>>(
+    if (m >= 4) {
+        const uint32_t grouped = m - m % 4u;
+        k_nemo_linear<4><<<dim3(grid, grouped / 4u), 128, 0, g_stream>>>(
             x, w, y, grouped, n, k, y_stride);
-        m -= grouped;
-        if (!m) return;
+        if (m == grouped) return;
         x += size_t(grouped) * k;
         y += size_t(grouped) * y_stride;
-    };
-    tile.operator()<16>();
-    tile.operator()<8>();
-    tile.operator()<4>();
-    tile.operator()<2>();
-    if (!m) return;
+        m -= grouped;
+    }
 #endif
     k_nemo_linear<1><<<dim3(grid, m), 128, 0, g_stream>>>(x, w, y, m, n, k, y_stride);
 }

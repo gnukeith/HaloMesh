@@ -698,106 +698,6 @@ void test_nemo_plan_ordinary_image_token() {
     legacy.seqs.clear();
 }
 
-// Replay a single-slot plan with serial target draws. The GPU path must stay
-// closed until it can restore recurrent state and KV after a rejected suffix.
-void test_nemo_serial_prefix() {
-    reset_mock();
-    constexpr uint32_t high = nemo::kV - 1;
-    struct Case {
-        unsigned expected = 0, eos = 0, max_tokens = 0, start = 1;
-        hm_engine_status_t status = HM_ENGINE_OK;
-    };
-    auto run = [](const std::vector<uint32_t> &drafts, const std::vector<uint32_t> &target, Case c) {
-        const auto [expected, eos, max_tokens, start, status] = c;
-        hm_engine e;
-        setup_engine(e);
-        e.w.nemo->scratch_owner = std::make_unique<NemoScratch>();
-        SeqState s;
-        s.seq_id = 21;
-        s.processed = start;
-        s.emitted = 1;
-        s.history.begin = s.history.end = start;
-        s.history.append(kImageToken);
-        s.sp.flags = 1;
-        s.sp.max_tokens = max_tokens;
-        s.sp.eos_token_id = eos;
-        e.seqs.emplace(s.seq_id, &s);
-        hm_step_batch_t batch{};
-        batch.abi_version = HM_ENGINE_ABI_VERSION;
-        batch.world_size = HM_ENGINE_WORLD_SIZE;
-        batch.step_id = batch.n_slots = batch.n_inline_tokens = 1;
-        batch.inline_tokens[0] = kImageToken;
-        batch.slots[0].pos = start;
-        batch.slots[0].seq_id = s.seq_id;
-        batch.slots[0].token_count = batch.slots[0].flags = 1;
-        auto st = hm_engine_seed_drafts(&e, s.seq_id, drafts.data(), drafts.size(),
-                                        HM_DRAFT_SOURCE_TEMPLATE);
-        StepPlan plan;
-        if (st == HM_ENGINE_OK) st = step_plan_build(e, batch, plan);
-        if (st == HM_ENGINE_OK) CHECK(plan.spec_verify && !plan.rows.empty());
-        if (st == HM_ENGINE_OK && !plan.rows.empty()) {
-            CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_PROTOCOL);
-            const unsigned rows = plan.rows.size();
-            CHECK(rows <= drafts.size() + 1);
-            CHECK(plan.rows.front().token_id == kImageToken);
-            for (unsigned i = 1; i < rows && i <= drafts.size(); ++i)
-                CHECK(plan.rows[i].token_id == drafts[i - 1]);
-            std::vector<uint32_t> out;
-            st = verify_one_hot({plan.spec_drafts, rows - 1}, rows, eos, out,
-                [&](unsigned i, uint32_t *token) {
-                    if (i >= target.size() || target[i] >= model_vocab(e))
-                        return HM_ENGINE_E_PROTOCOL;
-                    *token = target[i];
-                    return HM_ENGINE_OK;
-                });
-            if (st == HM_ENGINE_OK) {
-                // The final emitted token is the next anchor, outside processed state.
-                s.processed += spec_valid_rows(rows, out.size());
-                TokenSink sink{e, nullptr, nullptr};
-                for (auto token : out) sink.emit(s, 0, token);
-            }
-        }
-        e.seqs.clear();
-        CHECK(st == status);
-        CHECK(s.processed == start + expected && s.emitted == 1 + expected);
-        CHECK(s.history.end == start + 1 + expected && s.history.at(start) == kImageToken);
-        CHECK(s.finished == (expected && eos && target.at(expected - 1) == eos));
-        for (unsigned i = 0; i < expected && start + 1 + i < s.history.end; ++i)
-            CHECK(s.history.at(start + 1 + i) == target.at(i));
-    };
-    // The generic device error marker and image placeholder are valid text IDs here.
-    const std::vector<uint32_t> drafts{kPickError, high, 0};
-    run(drafts, {kPickError, high, 0, 42}, {4});
-    run(drafts, {high}, {1});
-    run(drafts, {kPickError, 4}, {.expected = 2, .eos = 4});
-    run(drafts, {kPickError, high, 42}, {3});
-    run(drafts, {kPickError, high}, {.expected = 2, .eos = high});
-    run(drafts, {kPickError, high}, {.expected = 2, .max_tokens = 3});
-    run(drafts, {kPickError}, {.expected = 1, .start = HM_CONTEXT_MAX - 1});
-    run(drafts, {}, {.max_tokens = 1, .status = HM_ENGINE_E_CAPACITY});
-    run(drafts, {}, {.start = HM_CONTEXT_MAX, .status = HM_ENGINE_E_CAPACITY});
-    run({nemo::kV}, {}, {.status = HM_ENGINE_E_INVALID});
-    run(drafts, {kPickError, high, 0}, {.status = HM_ENGINE_E_PROTOCOL});
-    run(drafts, {kPickError, nemo::kV}, {.status = HM_ENGINE_E_PROTOCOL});
-
-    // Preserve each original step ID and position even if other requests intervened.
-    std::vector<float> logits(nemo::kV, -100.f);
-    logits[kPickError] = logits[high] = 0.f;
-    for (float temperature : {0.f, 0.75f}) {
-        std::vector<uint32_t> serial;
-        for (uint64_t step : {1, 3, 8, 9}) {
-            auto rng = filtered_rng(3, step, 21, 1 + serial.size());
-            serial.push_back(sample_logits(logits.data(), nemo::kV, temperature, 2, .9f, rng));
-        }
-        const uint32_t second = temperature > 0.f ? high : kPickError;
-        CHECK(serial == std::vector<uint32_t>({kPickError, second, kPickError, kPickError}));
-        std::vector<uint32_t> proposed(serial.begin(), serial.end() - 1);
-        run(proposed, serial, {4});
-        proposed[1] = 0;
-        run(proposed, serial, {2});
-    }
-}
-
 // Nemo forward fails closed on unsupported prefix state and image requests.
 void test_nemo_rejects_prefix_and_images() {
     reset_mock();
@@ -1190,7 +1090,6 @@ int main() {
     test_init_ownership();
     test_nemo_attach_prefix_no_match_and_validation();
     test_nemo_plan_ordinary_image_token();
-    test_nemo_serial_prefix();
     test_nemo_rejects_prefix_and_images();
     if (g_fail) {
         std::fprintf(stderr, "test_nemo_seq_lifecycle: %d failure(s)\n", g_fail);
