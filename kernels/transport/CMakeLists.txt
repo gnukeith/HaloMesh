@@ -17,6 +17,9 @@ find_package(Threads REQUIRED)
 add_library(halomesh_transport STATIC
     src/rdma_fabric.cpp
     src/engram_io.cpp
+    src/engram_hmf8.cpp
+    src/hmb16_codec.cpp
+    src/engram_policy.cpp
 )
 set_target_properties(halomesh_transport PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(halomesh_transport PUBLIC include)
@@ -52,3 +55,17 @@ target_link_libraries(test_collectives PRIVATE halomesh_transport)
 target_include_directories(test_collectives PRIVATE ${IBVERBS_INCLUDE_DIRS})
 target_compile_options(test_collectives PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
 add_test(NAME collective_simulation COMMAND test_collectives)
+
+add_executable(test_engram_hmf8_hmb16_policy tests/test_engram_hmf8_hmb16_policy.cpp)
+target_link_libraries(test_engram_hmf8_hmb16_policy PRIVATE halomesh_transport)
+target_compile_options(test_engram_hmf8_hmb16_policy PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+add_test(NAME engram_hmf8_hmb16_policy_tests COMMAND test_engram_hmf8_hmb16_policy)
+
+add_executable(engram_hmf8_bench bench/engram_hmf8_bench.cpp)
+target_link_libraries(engram_hmf8_bench PRIVATE halomesh_transport)
+target_compile_options(engram_hmf8_bench PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+
+add_executable(test_engram_hmf8_integration tests/test_engram_hmf8_integration.cpp)
+target_link_libraries(test_engram_hmf8_integration PRIVATE halomesh_transport)
+target_compile_options(test_engram_hmf8_integration PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+add_test(NAME engram_hmf8_integration_tests COMMAND test_engram_hmf8_integration)

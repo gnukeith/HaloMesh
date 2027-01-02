@@ -1053,7 +1053,7 @@ struct Engine {
     uint32_t dspark_k = kMtpBlock;
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
-    bool yoco_skip = true, pair_qkv = true, cp_graph = false;
+    bool yoco_skip = true, pair_qkv = true, cp_graph = false, engram_hmf8 = false;
     bool pingpong = true, rdma_zero_copy = true;
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }

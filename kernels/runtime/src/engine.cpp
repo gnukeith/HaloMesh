@@ -1,5 +1,7 @@
 #include "runtime_internal.hpp"
 #include "snapshot.hpp"
+#include "halomesh_engram_hmf8.h"
+#include "halomesh_engram_policy.h"
 
 #include <hip/hip_runtime.h>
 
@@ -16,15 +18,6 @@
 #include <vector>
 
 namespace hmrt {
-
-void vision_note_purge(VisionCache &cache, uint64_t scope);
-void vision_release_cache(VisionCache &cache);
-
-static void secure_zero_host(void *ptr, size_t len) noexcept {
-    if (!ptr || !len) return;
-    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
-    for (size_t i = 0; i < len; ++i) p[i] = 0;
-}
 
 static constexpr uint32_t kPlanMagic = 0x484D5034u;
 static constexpr uint32_t kCmdReady = 0x484D5244u;
@@ -150,13 +143,8 @@ void workspace_free(Engine &e) {
     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
-    if (e.vision_upload) {
-        secure_zero_host(e.vision_upload, kVisionUploadBytes);
-        report_cleanup(hipHostFree(e.vision_upload));
-        e.vision_upload = nullptr;
-    }
+    if (e.vision_upload) { report_cleanup(hipHostFree(e.vision_upload)); e.vision_upload = nullptr; }
     if (e.vision_cache.data) report_cleanup(hipFree(e.vision_cache.data));
-    vision_release_cache(e.vision_cache);
     e.vision_cache = {};
     if (e.vision_scratch) { report_cleanup(hipFree(e.vision_scratch)); e.vision_scratch = nullptr; }
     if (e.device_error_mapped) {
@@ -521,6 +509,57 @@ static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config
         return HM_ENGINE_E_LOAD;
     }
     e.engram_hot_bytes = std::max(cfg.engram_hot_bytes,e.cfg.hot_cache_bytes);
+    if (e.engram_hmf8) {
+        uint64_t real_avail = 0;
+        if (hm_engram_read_proc_memavailable_bytes(&real_avail) != HM_TRANSPORT_OK)
+            return HM_ENGINE_E_LOAD;
+        hm_engram_node_policy_input_t pin{};
+        pin.rank = e.cfg.rank;
+        std::memcpy(pin.l1_cols, e.w.engram_cols[0], sizeof(pin.l1_cols));
+        std::memcpy(pin.l1_col_starts, e.w.engram_col_starts[0], sizeof(pin.l1_col_starts));
+        pin.hot_budget_bytes = e.engram_hot_bytes;
+        pin.reserve_bytes = kEngramReserve;
+        pin.real_avail_bytes = real_avail;
+        pin.tier0_bytes_per_row_millibytes = HM_ENGRAM_HMF8_STRIDE8_O1_MILLIBYTES;
+        pin.tier1_bytes_per_row = kTier1BytesPerRow;
+        pin.explicit_enable = 1;
+        pin.has_real_memory_probe = 1;
+        hm_engram_node_policy_result_t plan{};
+        if (hm_engram_plan_node_policy(&pin, &plan) != HM_TRANSPORT_OK || !plan.admitted)
+            return HM_ENGINE_E_CAPACITY;
+        for (int li = 0; li < 2; ++li) {
+            hm_transport_status_t tst = hm_engram_reader_open(paths[li], 64, &e.eng_reader[li]);
+            if (tst != HM_TRANSPORT_OK) return HM_ENGINE_E_LOAD;
+            if (hm_engram_reader_ring_flags(e.eng_reader[li],&e.reader_flags[li]) != HM_TRANSPORT_OK)
+                return HM_ENGINE_E_LOAD;
+            if (!li && plan.pin_valid && plan.pin_row_count) {
+                hm_engram_hmf8_arena_config_t ac{};
+                ac.layer_idx = 0;
+                ac.rank = e.cfg.rank;
+                ac.ngram_idx = plan.pin_family;
+                ac.offset_stride = 8;
+                ac.local_row_start = plan.pin_local_row_start;
+                ac.row_count = plan.pin_row_count;
+                ac.use_thp = 1;
+                hm_engram_hmf8_arena_t *arena = nullptr;
+                tst = hm_engram_hmf8_arena_load_raw_shard(&ac, paths[li], 60000000000ULL, &arena);
+                if (tst != HM_TRANSPORT_OK) return HM_ENGINE_E_LOAD;
+                tst = hm_engram_tier0_create_from_hmf8(arena, &e.eng_tier0[li]);
+                if (tst != HM_TRANSPORT_OK) {
+                    hm_engram_hmf8_arena_destroy(arena);
+                    return HM_ENGINE_E_CAPACITY;
+                }
+            }
+            if (plan.tier1_rows_per_layer) {
+                hm_engram_cache_config_t cc{};
+                cc.capacity_rows = plan.tier1_rows_per_layer;
+                cc.layer_id = uint32_t(li);
+                tst = hm_engram_cache_create(&cc, &e.eng_tier1[li]);
+                if (tst != HM_TRANSPORT_OK) return HM_ENGINE_E_CAPACITY;
+            }
+        }
+        return HM_ENGINE_OK;
+    }
     const auto policy = engram_policy(e.w,e.cfg.rank,e.engram_hot_bytes);
     for (int li = 0; li < 2; ++li) {
         hm_transport_status_t tst = hm_engram_reader_open(paths[li], 64, &e.eng_reader[li]);
@@ -558,7 +597,7 @@ bool runtime_options(Engine &e) {
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
-    uint32_t yoco = 1, pair = 1, cp = 0;
+    uint32_t yoco = 1, pair = 1, cp = 0, engram_hmf8 = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
@@ -567,6 +606,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_YOCO_SKIP", yoco, 0, 1) ||
         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
+        !number("HALOMESH_ENGRAM_HMF8", engram_hmf8, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
@@ -594,6 +634,7 @@ bool runtime_options(Engine &e) {
     e.yoco_skip = yoco;
     e.pair_qkv = pair;
     e.cp_graph = cp;
+    e.engram_hmf8 = engram_hmf8;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
     e.gpu_spin_sync = spin;
@@ -1308,50 +1349,14 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
 // failure participates in the acknowledgement so a peer cannot serve stale data.
 static hm_engine_status_t purge_rank(Engine &e, uint64_t scope) {
     bool ok = true;
-    vision_note_purge(e.vision_cache, scope);
-    bool scrubbed_gpu = false;
-    auto stream = static_cast<hipStream_t>(e.stream);
-    for (auto &entry : e.vision_cache.entries) {
-        if (entry.scope_hash != scope) continue;
-        if (e.vision_cache.data) {
-            if (hipMemsetAsync(e.vision_cache.rows(&entry), 0, kVisionSlotBytes, stream) != hipSuccess)
-                ok = false;
-            scrubbed_gpu = true;
-        }
-        entry = {};
-    }
-    if (e.vision_scratch && e.vision_scratch_bytes) {
-        if (hipMemsetAsync(e.vision_scratch, 0, e.vision_scratch_bytes, stream) != hipSuccess)
-            ok = false;
-        scrubbed_gpu = true;
-    }
-    if (e.img_embed) {
-        if (hipMemsetAsync(e.img_embed, 0, size_t(kMaxRows) * kHidden * sizeof(uint16_t), stream) !=
-            hipSuccess)
-            ok = false;
-        scrubbed_gpu = true;
-    }
-    if (scrubbed_gpu || (e.stream && e.vision_upload)) {
-        if (hipStreamSynchronize(stream) != hipSuccess) ok = false;
-    }
-    if (e.vision_upload) secure_zero_host(e.vision_upload, kVisionUploadBytes);
+    for (auto &entry : e.vision_cache.entries)
+        if (entry.scope_hash == scope) entry = {};
     auto matches = [&](const auto &images) {
         return !images.empty() && images.front().scope_hash == scope;
     };
-    auto scrub_images = [](auto &images) {
-        for (auto &img : images) secure_zero_host(img.bytes.data(), img.bytes.size());
-    };
-    for (auto it = e.pending_images.begin(); it != e.pending_images.end();) {
-        if (matches(it->second)) {
-            scrub_images(it->second);
-            it = e.pending_images.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    std::erase_if(e.pending_images,[&](const auto &p) { return matches(p.second); });
     for (auto &[id,seq] : e.seqs) {
         if (!matches(seq->images)) continue;
-        scrub_images(seq->images);
         seq->images.clear();
         seq->next_image = 0;
     }

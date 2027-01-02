@@ -5,6 +5,7 @@
 //! prefix caching, DRR continuous-batch admission, per-user suffix
 //! speculation, metrics, audio routing, and the single HTTP front door.
 
+pub mod alch;
 pub mod ffi;
 pub mod http;
 pub mod keys;

@@ -680,8 +680,19 @@ typedef struct hm_engram_tier0_config {
 
 typedef struct hm_engram_tier0 hm_engram_tier0_t;
 
+#ifndef HM_ENGRAM_HMF8_ARENA_TYPEDEF
+#define HM_ENGRAM_HMF8_ARENA_TYPEDEF
+typedef struct hm_engram_hmf8_arena hm_engram_hmf8_arena_t;
+#endif
+
 hm_transport_status_t hm_engram_tier0_create(
     const hm_engram_tier0_config_t *config,
+    hm_engram_tier0_t **out_tier0);
+/* Opt-in compressed flat HMF8-Engram Tier-0 handle. Takes ownership of arena
+ * on HM_TRANSPORT_OK; hm_engram_tier0_destroy releases it. hm_engram_tier0_peek
+ * returns NULL (compressed rows decode into caller buffers via lookup/gather). */
+hm_transport_status_t hm_engram_tier0_create_from_hmf8(
+    hm_engram_hmf8_arena_t *arena,
     hm_engram_tier0_t **out_tier0);
 hm_transport_status_t hm_engram_tier0_load(
     hm_engram_tier0_t *tier0,

@@ -1,4 +1,5 @@
 #include "engram_reader.hpp"
+#include "halomesh_engram_hmf8.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -545,6 +546,7 @@ struct hm_engram_tier0 {
     uint64_t local_row_start = 0;
     uint64_t row_count = 0;
     std::vector<uint8_t> rows;
+    hm_engram_hmf8_arena_t *hmf8 = nullptr; /* opt-in compressed flat Tier-0 */
     /* 0 = unready/failed, 1 = loading, 2 = immutable ready handle. */
     std::atomic<uint8_t> state{0};
 };
@@ -1421,11 +1423,35 @@ hm_transport_status_t hm_engram_tier0_create(
     }
 }
 
+hm_transport_status_t hm_engram_tier0_create_from_hmf8(
+    hm_engram_hmf8_arena_t *arena,
+    hm_engram_tier0_t **out_tier0) {
+    if (arena == nullptr || out_tier0 == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    *out_tier0 = nullptr;
+    hm_engram_hmf8_arena_stats_t st{};
+    hm_transport_status_t rc = hm_engram_hmf8_arena_stats(arena, &st);
+    if (rc != HM_TRANSPORT_OK || st.row_count == 0u) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    hm_engram_tier0_t *tier0 = new (std::nothrow) hm_engram_tier0();
+    if (!tier0) {
+        return HM_TRANSPORT_E_CAPACITY;
+    }
+    tier0->row_count = st.row_count;
+    tier0->hmf8 = arena;
+    tier0->state.store(2, std::memory_order_release);
+    *out_tier0 = tier0;
+    return HM_TRANSPORT_OK;
+}
+
 hm_transport_status_t hm_engram_tier0_load(
     hm_engram_tier0_t *tier0,
     const char *shard_path,
     uint64_t timeout_ns) {
-    if (tier0 == nullptr || shard_path == nullptr || tier0->row_count == 0) {
+    if (tier0 == nullptr || shard_path == nullptr || tier0->row_count == 0 ||
+        tier0->hmf8 != nullptr) {
         return HM_TRANSPORT_E_INVALID;
     }
     /* Invalidate any previous handle before touching rows; concurrent load fails. */
@@ -1523,7 +1549,8 @@ hm_transport_status_t hm_engram_tier0_load(
 const uint8_t *hm_engram_tier0_peek(
     const hm_engram_tier0_t *tier0,
     uint64_t local_row) {
-    if (tier0 == nullptr || tier0->state.load(std::memory_order_acquire) != 2 ||
+    if (tier0 == nullptr || tier0->hmf8 != nullptr ||
+        tier0->state.load(std::memory_order_acquire) != 2 ||
         local_row < tier0->local_row_start) {
         return nullptr;
     }
@@ -1542,6 +1569,13 @@ hm_transport_status_t hm_engram_tier0_lookup(
     if (tier0 == nullptr || payload_out == nullptr || hit_out == nullptr) {
         return HM_TRANSPORT_E_INVALID;
     }
+    if (tier0->hmf8 != nullptr) {
+        if (tier0->state.load(std::memory_order_acquire) != 2) {
+            *hit_out = 0;
+            return HM_TRANSPORT_OK;
+        }
+        return hm_engram_hmf8_arena_lookup(tier0->hmf8, local_row, payload_out, hit_out);
+    }
     const uint8_t *p = hm_engram_tier0_peek(tier0, local_row);
     if (!p) {
         *hit_out = 0;
@@ -1553,6 +1587,10 @@ hm_transport_status_t hm_engram_tier0_lookup(
 }
 
 void hm_engram_tier0_destroy(hm_engram_tier0_t *tier0) {
+    if (tier0 != nullptr && tier0->hmf8 != nullptr) {
+        hm_engram_hmf8_arena_destroy(tier0->hmf8);
+        tier0->hmf8 = nullptr;
+    }
     delete tier0;
 }
 
@@ -1579,10 +1617,20 @@ hm_transport_status_t hm_engram_gather_8col(
             uint64_t row = local_rows[i];
             if (reader && row >= reader->row_limit()) return HM_TRANSPORT_E_BAD_LAYOUT;
             out_rows[i].local_row = row;
-            const uint8_t *p = tier0 ? hm_engram_tier0_peek(tier0, row) : nullptr;
-            if (p) {
-                std::memcpy(out_rows[i].payload, p, HM_ENGRAM_ROW_SLOT_BYTES);
-                continue;
+            if (tier0 != nullptr) {
+                if (tier0->hmf8 != nullptr) {
+                    int hit = 0;
+                    hm_transport_status_t st =
+                        hm_engram_tier0_lookup(tier0, row, out_rows[i].payload, &hit);
+                    if (st != HM_TRANSPORT_OK) return st;
+                    if (hit) continue;
+                } else {
+                    const uint8_t *p = hm_engram_tier0_peek(tier0, row);
+                    if (p) {
+                        std::memcpy(out_rows[i].payload, p, HM_ENGRAM_ROW_SLOT_BYTES);
+                        continue;
+                    }
+                }
             }
             if (tier1) {
                 int hit = 0;
@@ -1678,10 +1726,20 @@ hm_transport_status_t gather_8col_progressive_impl(
                 return HM_TRANSPORT_E_BAD_LAYOUT;
             }
             sink.set_row(idx, row);
-            const uint8_t *p = tier0 ? hm_engram_tier0_peek(tier0, row) : nullptr;
-            if (p) {
-                std::memcpy(sink.payload(idx), p, HM_ENGRAM_ROW_SLOT_BYTES);
-                continue;
+            if (tier0 != nullptr) {
+                if (tier0->hmf8 != nullptr) {
+                    int hit = 0;
+                    hm_transport_status_t st =
+                        hm_engram_tier0_lookup(tier0, row, sink.payload(idx), &hit);
+                    if (st != HM_TRANSPORT_OK) return st;
+                    if (hit) continue;
+                } else {
+                    const uint8_t *p = hm_engram_tier0_peek(tier0, row);
+                    if (p) {
+                        std::memcpy(sink.payload(idx), p, HM_ENGRAM_ROW_SLOT_BYTES);
+                        continue;
+                    }
+                }
             }
             if (tier1) {
                 int hit = 0;

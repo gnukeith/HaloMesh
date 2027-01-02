@@ -34,7 +34,9 @@ if(HALOMESH_TRANSPORT_ARCHIVE)
 else()
     add_library(halomesh_transport_pic STATIC
         "${CMAKE_CURRENT_SOURCE_DIR}/../transport/src/rdma_fabric.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../transport/src/engram_io.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../transport/src/engram_io.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../transport/src/engram_hmf8.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../transport/src/engram_policy.cpp")
     set_target_properties(halomesh_transport_pic PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(halomesh_transport_pic PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../transport/include")
     target_compile_options(halomesh_transport_pic PRIVATE -O3 -DNDEBUG -Wall -Wextra -Werror -fPIC
