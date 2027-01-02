@@ -10,6 +10,7 @@
 #define HM_NEMO_NANO 0
 #endif
 
+#include "../../hip/nemo_activation.hpp"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -60,7 +61,6 @@ constexpr float kExpertWeightSumMin = 6.103515625e-5f; // build_moe_ffn F16 min 
 // The shards carry no nemochonk.ssm.decay_min, so llama.cpp keeps its 0
 // default and build_gdp skips the clamp (src-models-nemochonk.cpp:16,404).
 constexpr float kDecayMin = 0.0f;
-constexpr float kReluClamp = 16.0f;
 constexpr const char *kPattern =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 constexpr int kParts = 2;
@@ -99,7 +99,6 @@ constexpr float kAttnScale = 1.0f / 16.0f; // 1/sqrtf(kHeadDim), exact binary
 constexpr float kIdxProjScale = 1.0f / 32.0f; // 1/sqrtf(kIdxProjDim), exact binary
 constexpr float kExpertWeightSumMin = 6.103515625e-5f; // build_moe_ffn F16 min clamp
 constexpr float kDecayMin = -20.0f;
-constexpr float kReluClamp = 16.0f;
 constexpr const char *kPattern =
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
 constexpr int kParts = 6;
@@ -293,7 +292,23 @@ struct NemoArenaAccounting {
     uint32_t bind_count = 0;
     uint32_t expert_tables = 0;
 };
-bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out);
+// Placement is fixed by the build. Single and fully sharded layouts also
+// serve as independent references for the Nano arena tests.
+enum class Placement { Sharded, Single, HeadOnly };
+constexpr auto kServicePlacement = HM_NEMO_NANO ? Placement::HeadOnly : Placement::Sharded;
+inline Split placed_split(Placement plan, const std::string &name, Split split) {
+    if (plan == Placement::Sharded) return split;
+    return plan == Placement::HeadOnly && name == "output.weight" ? Split::Row32 : Split::Full;
+}
+bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out,
+                           Placement plan = Placement::Sharded);
+#if HM_NEMO_NANO
+// Preserve the cluster's three independent Q8 dot products, including the
+// shorter last slice. Only rearrange whole, unmodified blocks in host RAM.
+constexpr unsigned kSharedBlocks[3] = {43, 43, 42};
+static_assert(32 * (kSharedBlocks[0] + kSharedBlocks[1] + kSharedBlocks[2]) == kMoeF);
+void pack_shared_down_row(uint8_t *dst, const uint8_t *row, uint32_t y);
+#endif
 
 // Expert ownership: 171/171/170 contiguous experts; layers E have up/down.
 constexpr uint32_t kExpertBegin[3] = {0, 171, 342};
@@ -415,14 +430,6 @@ NEMO_HD float f16_to_f32(uint16_t h) {
 
 NEMO_HD float f16_round_f32(float x) {
     return f16_to_f32(f16_bits_from_f32(x));
-}
-
-// LLM_FFN_RELU_SQR / build_relu_clamp: scale(tanh(scale(x, 1/limit)), limit),
-// relu, then square (src-llama-graph.cpp:2281-2285,2407-2414,2842-2849).
-NEMO_HD float squared_relu_clamp(float x) {
-    const float v = kReluClamp * tanhf(x * (1.0f / kReluClamp));
-    const float r = v > 0.0f ? v : 0.0f;
-    return r * r;
 }
 
 // Expert selection value. build_moe_ffn adds the bias to the logits in logit
@@ -610,6 +617,17 @@ NEMO_HD float expert_weighted_mul_f32(float weight, float value) {
 NEMO_HD float expert_add_f32(float acc, float value) {
     return acc + value;
 }
+
+#if HM_NEMO_NANO
+// One row in top-k order. Start at slot zero to preserve the sign of zero.
+// As in the unfused path, runtime_ops is built with FP contraction disabled.
+NEMO_HD float weighted_column(const float *column, const float *weights) {
+    float sum = expert_weighted_mul_f32(weights[0], column[0]);
+    for (int i = 1; i < kTopK; ++i)
+        sum = expert_add_f32(sum, expert_weighted_mul_f32(weights[i], column[i * kLatent]));
+    return sum;
+}
+#endif
 
 #undef NEMO_HD
 

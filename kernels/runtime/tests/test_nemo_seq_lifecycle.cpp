@@ -101,7 +101,11 @@ extern "C" hipError_t hipMalloc(void **out, size_t bytes) {
 
 extern "C" hipError_t hipHostMalloc(void **out, size_t n, unsigned flags) {
     if (n == sizeof(NemoHost)) CHECK(flags == hipHostMallocDefault);
+#if HM_NEMO_NANO
+    else CHECK(n == (4ull << 20) && flags == (hipHostMallocMapped | hipHostMallocCoherent));
+#else
     else CHECK(n == (72ull << 20) && flags == (hipHostMallocMapped | hipHostMallocCoherent));
+#endif
     return hipMalloc(out, n);
 }
 
@@ -705,6 +709,13 @@ void test_nemo_rejects_prefix_and_images() {
     setup_engine(e, true);
     e.w.nemo->scratch_owner = std::make_unique<NemoScratch>();
     StepPlan plan;
+    plan.rows.resize(1);
+    e.cfg.world_size = 1;
+    CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_PROTOCOL);
+    e.cfg.world_size = HM_ENGINE_WORLD_SIZE;
+    CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_RDMA);
+    CHECK(e.seqs.empty() && allocations.empty());
+    plan.rows.clear();
     plan.prefix_pins[0] = 1;
     CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_PROTOCOL);
     plan.prefix_pins = {};
@@ -785,6 +796,86 @@ bool filled(const void *p, size_t n, uint8_t b) {
     auto start = static_cast<const uint8_t *>(p);
     return std::all_of(start, start + n, [b](uint8_t x) { return x == b; });
 }
+
+#if HM_NEMO_NANO
+void test_nano_placement() {
+    constexpr auto bytes = NanoPlacement::hidden_bytes;
+    for (unsigned r = 0; r < HM_ENGINE_WORLD_SIZE; ++r) {
+        reset_mock();
+        Engine e;
+        setup_engine(e);
+        e.cfg.rank = r;
+        auto *a = add_sequence(e, 13, 0);
+        auto *b = add_sequence(e, 16, 1);
+        auto *c = add_sequence(e, 19, 2);
+        StepPlan p;
+        auto append = [&](uint32_t id, uint32_t count, bool emit) {
+            SlotMeta sm{};
+            sm.seq_id = id;
+            sm.pos = e.seqs.at(id)->processed;
+            sm.token_count = count;
+            sm.kind = count > 1;
+            sm.flags = emit;
+            p.slots.push_back(sm);
+            for (unsigned i = 0; i < count; ++i) {
+                RowPlan row{};
+                row.seq_id = id;
+                row.slot_index = uint32_t(p.slots.size() - 1);
+                row.abs_pos = sm.pos + i;
+                row.flags = emit && i + 1 == count ? 3 : 1;
+                p.rows.push_back(row);
+            }
+        };
+        append(13, 7, true);
+        append(16, 1, true);
+        append(19, 5, false);
+        NanoPlacement first;
+        CHECK(first.prepare(e, p) == HM_ENGINE_OK);
+        CHECK(first.local_run == r && first.prefill);
+        CHECK(first.bytes[0] == bytes && first.bytes[1] == bytes && first.bytes[2] == 0);
+        CHECK(first.offsets[0] == 0 && first.offsets[1] == bytes);
+        a->processed = 7;
+        c->processed = 5;
+        CHECK(seq_reset(e, *b) == HM_ENGINE_OK);
+        // The gateway may allocate a replacement before freeing the cancelled slot.
+        auto *d = add_sequence(e, 22, r ? 1 : 3);
+        p.clear();
+        append(19, 1, true);
+        auto &cancel = p.slots.emplace_back();
+        cancel.seq_id = 16;
+        cancel.kind = 3;
+        append(22, 1, true);
+        append(13, 1, true);
+        NanoPlacement next;
+        CHECK(next.prepare(e, p) == HM_ENGINE_OK);
+        CHECK(next.local_run == 2 - r && !next.prefill);
+        CHECK(next.offsets[2] == 0 && next.offsets[1] == bytes && next.offsets[0] == 2 * bytes);
+        CHECK(a->nemo->owner == 0 && c->nemo->owner == 2 && d->nemo->owner == 1);
+
+        p.clear();
+        append(19, kMaxRows, false);
+        NanoPlacement chunk;
+        CHECK(chunk.prepare(e, p) == HM_ENGINE_OK);
+        CHECK(chunk.local_run == (r == 2 ? 0u : UINT32_MAX) && chunk.prefill);
+        CHECK(!chunk.bytes[0] && !chunk.bytes[1] && !chunk.bytes[2]);
+        p.rows[0].flags |= 2;
+        CHECK(NanoPlacement{}.prepare(e, p) == HM_ENGINE_E_PROTOCOL);
+        p.rows[0].flags = 1;
+        p.rows[1].seq_id = 22;
+        CHECK(NanoPlacement{}.prepare(e, p) == HM_ENGINE_E_PROTOCOL);
+        p.clear();
+        append(13, 1, true);
+        append(13, 1, true);
+        CHECK(NanoPlacement{}.prepare(e, p) == HM_ENGINE_E_PROTOCOL);
+        auto *extra = add_sequence(e, 25, 4);
+        CHECK(NanoPlacement{}.prepare(e, p) == HM_ENGINE_E_CAPACITY);
+        CHECK(seq_reset(e, *extra) == HM_ENGINE_OK);
+        CHECK(seq_reset(e, *a) == HM_ENGINE_OK);
+        CHECK(seq_reset(e, *c) == HM_ENGINE_OK);
+        CHECK(seq_reset(e, *d) == HM_ENGINE_OK);
+    }
+}
+#endif
 
 void test_nemo_cancel_before_revoke() {
     for (unsigned rank = 0; rank < HM_ENGINE_WORLD_SIZE; ++rank) {
@@ -934,6 +1025,12 @@ void test_host_lifetime() {
         CHECK(owner->allocate_host() == (fail ? HM_ENGINE_E_HIP : HM_ENGINE_OK));
         CHECK(bool(owner->host) == (fail != 1));
         CHECK(bool(owner->ag_host) == !fail);
+        if (owner->ag_host) {
+            const size_t allocated = find_allocation(owner->ag_host)->bytes.size();
+            CHECK(allocated == owner->ag_bytes);
+            CHECK(allocated >= size_t(NemoHost::kHeadChunk) * nemo::kV * sizeof(float));
+            owner->ag_host[allocated - 1] = 0xa5;
+        }
         if (owner->host) {
             CHECK(owner->allocate_host() == HM_ENGINE_E_PROTOCOL);
             auto *staging = owner->host;
@@ -1025,7 +1122,7 @@ void test_nemo_budget_sequence() {
 
 void test_route_order() {
     auto h = std::make_unique<NemoHost>();
-    for (uint32_t n : {1u, 8u, 72u, uint32_t(kMaxRows)}) {
+    for (uint32_t n : {1u, 8u, 72u, 502u, 819u, 820u, uint32_t(kMaxRows)}) {
         for (uint32_t i = 0; i < n * nemo::kTopK; ++i) {
             // Visit all three owners, including both split boundaries.
             h->ids[i] = (i * 171u + 170u) % nemo::kExperts;
@@ -1047,6 +1144,13 @@ void test_route_order() {
                 CHECK(std::memcmp(&h->expert_weights[j], &h->weights[i], sizeof(float)) == 0);
             }
             CHECK(h->offset[last - first] == local);
+            for (uint32_t start = 0; start < last - first;) {
+                const auto end = h->expert_batch_end(start, last - first);
+                CHECK(start < end && end <= last - first);
+                CHECK(h->offset[end] - h->offset[start] <= kMaxRows);
+                CHECK(end == last - first || h->offset[end + 1] - h->offset[start] > kMaxRows);
+                start = end;
+            }
         }
     }
     CHECK(!h->group_routes(kMaxRows + 1, 0, 171));
@@ -1114,6 +1218,9 @@ int main() {
     test_route_order();
     test_host_lifetime();
     test_native_revoke();
+#if HM_NEMO_NANO
+    test_nano_placement();
+#endif
     test_nemo_cancel_before_revoke();
     test_nemo_revoke_after_peer_drains();
     test_nemo_kv_wipe_failure();

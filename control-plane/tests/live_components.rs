@@ -1151,6 +1151,7 @@ struct BatchWatch {
 }
 
 struct BatchMockEngine {
+    step_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     tokens_per_seq: u32,
     first_step_delay: Duration,
     step_delay: Duration,
@@ -1170,9 +1171,21 @@ struct BatchMockEngine {
     cancel_release: (Mutex<bool>, Condvar),
 }
 
+#[must_use]
+struct ReleaseCancel<'a>(&'a BatchMockEngine);
+
+impl Drop for ReleaseCancel<'_> {
+    fn drop(&mut self) {
+        let (mu, cv) = &self.0.cancel_release;
+        *mu.lock().expect("cancel release") = true;
+        cv.notify_all();
+    }
+}
+
 impl BatchMockEngine {
     fn new(tokens_per_seq: u32) -> Self {
         Self {
+            step_gate: None,
             tokens_per_seq,
             first_step_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
@@ -1197,18 +1210,16 @@ impl BatchMockEngine {
         self.cancel_block.store(true, Ordering::SeqCst);
     }
 
-    fn wait_for_cancel_step(&self) {
+    fn wait_for_cancel_step(&self) -> ReleaseCancel<'_> {
+        let release = ReleaseCancel(self);
         let (mu, cv) = &self.cancel_entered;
-        let mut entered = mu.lock().expect("cancel_entered");
-        while !*entered {
-            entered = cv.wait(entered).expect("cancel_entered wait");
-        }
-    }
-
-    fn release_cancel_step(&self) {
-        let (mu, cv) = &self.cancel_release;
-        *mu.lock().expect("cancel_release") = true;
-        cv.notify_all();
+        let (entered, _) = cv
+            .wait_timeout_while(mu.lock().unwrap(), Duration::from_secs(5), |v| !*v)
+            .unwrap();
+        let started = *entered;
+        drop(entered);
+        assert!(started, "no cancel step");
+        release
     }
 
     fn with_emit_tokens(self, tokens: Vec<u32>) -> Self {
@@ -1240,10 +1251,17 @@ impl BatchMockEngine {
     }
 
     fn wait_for_steps(&self, count: usize) {
-        let mut watch = self.watch.lock().expect("watch");
-        while watch.step_count < count {
-            watch = self.cv.wait(watch).expect("watch wait");
-        }
+        let (watch, _) = self
+            .cv
+            .wait_timeout_while(
+                self.watch.lock().expect("watch"),
+                Duration::from_secs(5),
+                |w| w.step_count < count,
+            )
+            .unwrap();
+        let seen = watch.step_count;
+        drop(watch);
+        assert!(seen >= count, "missing mock engine step");
     }
 
     fn records(&self) -> Vec<BatchRecord> {
@@ -1330,6 +1348,14 @@ unsafe extern "C" fn batch_mock_step(
         "unexpected n_slots {}",
         batch.n_slots
     );
+    if let Some(gate) = &engine.step_gate
+        && matches!(
+            gate.lock().unwrap().recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        )
+    {
+        return -2;
+    }
     let slot_count = batch.n_slots as usize;
     let slots = (0..slot_count)
         .map(|index| {
@@ -1385,9 +1411,15 @@ unsafe extern "C" fn batch_mock_step(
             cv.notify_all();
         }
         let (mu, cv) = &engine.cancel_release;
-        let mut released = mu.lock().expect("cancel_release");
-        while !*released {
-            released = cv.wait(released).expect("cancel_release wait");
+        let (released, _) = cv
+            .wait_timeout_while(
+                mu.lock().expect("cancel_release"),
+                Duration::from_secs(10),
+                |v| !*v,
+            )
+            .expect("cancel release wait");
+        if !*released {
+            return -2;
         }
     }
     if !engine.first_step_started.swap(true, Ordering::SeqCst) && !engine.first_step_delay.is_zero()
@@ -1676,6 +1708,134 @@ fn ffi_concurrent_requests_share_one_step_batch() {
         .collect();
     assert_eq!(sample_seqs.len(), 4);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_ready_prompts_pack_only_whole_chunks_and_keep_sinks_separate() {
+    for (lengths, first_slots) in [([502, 512, 97, 64], 3), ([4096, 4096, 513, 64], 2)] {
+        let engine = BatchMockEngine::new(3);
+        engine.block_cancels();
+        let (dir, auths, scheduler, budget) =
+            nemo_scheduler_with_pool(nemo_backend(&engine, batch_ext()), &[7, 8, 9, 10], 512, 5);
+        let submit = |i: usize, len| {
+            let user = 7 + i as u32;
+            submit_async_request(&scheduler, &auths[i], user, vec![user; len], 3, None, None)
+        };
+        // Queue four prompts during teardown so all are ready at the next admission.
+        let (_, first) = submit(0, 1);
+        let release = engine.wait_for_cancel_step();
+        let jobs = lengths
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| submit(i, len))
+            .collect::<Vec<_>>();
+        drop(release);
+        let wait = Duration::from_secs(5);
+        first.recv_timeout(wait).unwrap().unwrap();
+        for (i, (sink, rx)) in jobs.into_iter().enumerate() {
+            assert_eq!(rx.recv_timeout(wait).unwrap().unwrap().output_tokens, 3);
+            let base = (i as u32 + 2) * 1000;
+            assert_eq!(*sink.token_ids.lock().unwrap(), [base, base + 1, base + 2]);
+        }
+        let records = engine.records();
+        let batch = records
+            .iter()
+            .find(|b| b.slots.iter().any(|s| s.seq_id == 2))
+            .unwrap();
+        assert_eq!(batch.n_slots, first_slots);
+        let mut offset = 0usize;
+        for (i, slot) in batch.slots.iter().enumerate() {
+            assert_eq!(usize::from(slot.token_offset), offset);
+            offset += lengths[i];
+        }
+        assert_eq!(batch.token_ring_count as usize, offset);
+        for record in &records {
+            assert!(record.n_slots <= 3);
+            for slot in record
+                .slots
+                .iter()
+                .filter(|s| s.kind == HM_STEP_KIND_PREFILL && s.seq_id >= 2)
+            {
+                let i = slot.seq_id as usize - 2;
+                let offset = usize::from(slot.token_offset);
+                assert_eq!(usize::from(slot.token_count), lengths[i]);
+                assert_eq!(
+                    slot.flags,
+                    HM_STEP_FLAG_FIRST_PREFILL | HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT
+                );
+                assert_eq!(
+                    &record.ring_tokens[offset..offset + lengths[i]],
+                    vec![7 + i as u32; lengths[i]]
+                );
+            }
+        }
+        assert!(
+            records.iter().any(|b| b.n_slots == first_slots
+                && b.slots.iter().all(|s| s.kind == HM_STEP_KIND_DECODE))
+        );
+        assert_eq!(scheduler.running(), 0);
+        assert_eq!(budget.lock().unwrap().kv_used(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_arrivals_keep_solo_chunks_and_long_prompts_wait_for_decodes() {
+    let engine = BatchMockEngine::new(4);
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the mock engine outlives the scheduler.
+    let backend = Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(batch_ext())
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_mixed_batch(true)
+            .with_max_batch_seqs(3)
+            .with_solo_prefill_chunk(8192),
+    );
+    let (dir, auths, scheduler, _) = nemo_scheduler_with_pool(backend, &[7], 256, 3);
+    let submit =
+        |len| submit_async_request(&scheduler, &auths[0], 7, vec![42; len], 4, None, None).1;
+    let hold_first_token = engine.emitted.lock().unwrap();
+    let first = submit(10);
+    engine.wait_for_steps(1);
+    let short = submit(512);
+    let long = submit(5000);
+    drop(hold_first_token);
+    for rx in [first, short, long] {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .output_tokens,
+            4
+        );
+    }
+    let records = engine.records();
+    let mixed = &records[1];
+    assert_eq!(mixed.n_slots, 2);
+    assert_eq!(mixed.slots[0].token_count, 512);
+    assert_eq!(mixed.slots[1].kind, HM_STEP_KIND_DECODE);
+    assert_eq!(mixed.slots[1].token_offset, 512);
+    assert_eq!(mixed.ring_tokens[512], 1000);
+    let mut chunks = Vec::new();
+    for record in &records {
+        for slot in &record.slots {
+            if slot.seq_id == 3 && slot.kind == HM_STEP_KIND_PREFILL {
+                assert!(record.slots.iter().all(|s| s.kind != HM_STEP_KIND_DECODE));
+                chunks.push((slot.pos, slot.token_count, slot.flags));
+            }
+        }
+    }
+    assert_eq!(
+        chunks,
+        [
+            (0, 4096, HM_STEP_FLAG_FIRST_PREFILL),
+            (4096, 904, HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT)
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -5200,6 +5360,106 @@ fn nemo_parked_and_resumed_sessions_replace_page_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nemo_rechecks_replacement_after_retiring_parked_owner() {
+    for expected in [
+        BackendError::Cancelled,
+        BackendError::KeyRevoked,
+        BackendError::Unavailable,
+    ] {
+        let engine = BatchMockEngine::new(1);
+        engine.block_cancels();
+        let backend = nemo_backend(&engine, batch_ext());
+        let dir = temp_dir("retire-owner");
+        let keys = Arc::new(
+            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
+        );
+        let key = keys.add_key(Some(7), false, false).expect("key");
+        let auth = keys.verify(&key.raw_key).expect("auth");
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(600_000 + 3 * NEMO_SEQ_STATE_BYTES, 500_000, 100_000).unwrap(),
+        ));
+        let scheduler = Scheduler::new(
+            keys.clone(),
+            budget.clone(),
+            backend.clone(),
+            SchedulerConfig {
+                model_arch: ModelArch::NemoChonk,
+                native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 2,
+                ..SchedulerConfig::default()
+            },
+        );
+        let session = nemo_session(&scheduler, &auth, true);
+        scheduler
+            .submit_batch_with_session(
+                &auth,
+                7,
+                "nemochonk",
+                vec![1, 2],
+                1,
+                session.clone(),
+                &StringSink::default(),
+            )
+            .expect("park first turn");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler
+            .submit_async_with_images(
+                &auth,
+                7,
+                "nemochonk",
+                vec![9, 8],
+                1,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                cancel.clone(),
+                Vec::new(),
+                Some(session),
+                None,
+                Arc::new(StringSink::default()),
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }),
+            )
+            .expect("submit divergent turn");
+        let release = engine.wait_for_cancel_step();
+        match expected {
+            BackendError::Cancelled => cancel.store(true, Ordering::Release),
+            BackendError::KeyRevoked => {
+                keys.revoke(auth.key_id).expect("revoke");
+            }
+            BackendError::Unavailable => backend.begin_shutdown(),
+            _ => unreachable!(),
+        }
+        drop(release);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replacement completion");
+        drop(scheduler);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            engine.samples.lock().unwrap().len(),
+            1,
+            "replacement bound sampling after {expected:?}"
+        );
+        assert_eq!(
+            engine
+                .records()
+                .iter()
+                .flat_map(|step| &step.slots)
+                .filter(|s| s.kind == HM_STEP_KIND_PREFILL)
+                .count(),
+            1
+        );
+        assert_eq!(result.unwrap_err(), SchedulerError::Backend(expected));
+        assert_eq!(budget.lock().unwrap().kv_used(), 0);
+    }
+}
+
 #[test]
 fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
     let engine = BatchMockEngine::new(1);
@@ -5236,7 +5496,7 @@ fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
 
     let purge_scheduler = scheduler.clone();
     let purge = std::thread::spawn(move || purge_scheduler.purge_user(7));
-    engine.wait_for_cancel_step();
+    let release = engine.wait_for_cancel_step();
 
     assert_eq!(
         budget.lock().expect("budget").kv_used(),
@@ -5269,7 +5529,7 @@ fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
         cancel_probe.store(true, Ordering::Release);
     }
 
-    engine.release_cancel_step();
+    drop(release);
     assert_eq!(purge.join().expect("purge join"), 1);
     if admitted_before_cancel_ack {
         let _ = rx.recv_timeout(Duration::from_secs(5));
@@ -6118,4 +6378,382 @@ fn nemo_scheduler_s8_reserves_eight_native_sequence_states() {
     assert_eq!(scheduler.running(), 0);
     assert_eq!(budget.lock().expect("budget").kv_used(), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "nemo-nano")]
+#[tokio::test]
+async fn nano_http_three_streams_deliver_content_before_completion() {
+    use futures_util::FutureExt;
+    use halomesh_control_plane::http::AppState;
+    use halomesh_control_plane::metrics::Metrics;
+    use halomesh_control_plane::prefix::{PrefixCache, PrefixCoalescer};
+    use halomesh_control_plane::tokenizer::HfTokenizer;
+    use halomesh_control_plane::wire::build_prompt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    unsafe extern "C" fn require_token_ids(_ctx: *mut c_void, mode: u32) -> i32 {
+        if mode == 1 { 0 } else { -1 }
+    }
+
+    unsafe extern "C" fn destroy(ctx: *mut c_void) {
+        // SAFETY: the backend owns one Arc from into_raw until its worker joins.
+        drop(unsafe { Arc::from_raw(ctx.cast::<BatchMockEngine>()) });
+    }
+
+    async fn next_event(
+        lines: &mut tokio::io::Lines<BufReader<TcpStream>>,
+        text: &mut String,
+    ) -> Option<serde_json::Value> {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("SSE closed before [DONE]");
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                return None;
+            }
+            let event: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert!(event["error"].is_null());
+            let delta = &event["choices"][0]["delta"];
+            assert!(
+                delta["reasoning_content"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+            );
+            if let Some(chunk) = delta["content"].as_str() {
+                text.push_str(chunk);
+            }
+            return Some(event);
+        }
+    }
+
+    const TOKENS: u32 = 12;
+    let shard = std::env::var("HALOMESH_GGUF_TEST_SHARD0").expect("Nano tokenizer shard");
+    let tokenizer = Arc::new(HfTokenizer::from_gguf_shard(shard).unwrap());
+    let (permit, steps) = std::sync::mpsc::channel();
+    let mut engine = BatchMockEngine::new(TOKENS);
+    engine.step_gate = Some(Mutex::new(steps));
+    let engine = Arc::new(engine);
+    let ctx = Arc::into_raw(engine.clone()).cast_mut().cast();
+    // SAFETY: the owned Arc keeps all callbacks valid even on test failure.
+    let backend = unsafe { FfiBackend::new(ctx, batch_mock_step) }
+        .with_destroy(destroy)
+        .with_extensions(FfiExtensions {
+            set_text_mode: Some(require_token_ids),
+            ..batch_ext()
+        })
+        .with_text_mode(true)
+        .with_eos_token_id(tokenizer.eos_token_id().unwrap())
+        .with_model_arch(ModelArch::NemoChonk)
+        .with_mixed_batch(true)
+        .with_max_batch_seqs(3);
+    let dir = temp_dir("nano-three-streams");
+    let keys = Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).unwrap());
+    let user = keys.add_key(Some(61), false, false).unwrap();
+    let budget = Arc::new(Mutex::new(
+        MemoryBudget::new(600_000 + 3 * NEMO_SEQ_STATE_BYTES, 500_000, 100_000).unwrap(),
+    ));
+    let scheduler = Arc::new(Scheduler::new(
+        keys.clone(),
+        budget.clone(),
+        Arc::new(backend),
+        SchedulerConfig {
+            model_arch: tokenizer.arch(),
+            tokenizer_fingerprint: tokenizer.hash(),
+            native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 12,
+            ..SchedulerConfig::default()
+        },
+    ));
+    let app = build_router(AppState {
+        keys,
+        cache: Arc::new(Mutex::new(PrefixCache::new(budget.clone()))),
+        coalescer: Arc::new(PrefixCoalescer::new()),
+        scheduler: scheduler.clone(),
+        armor: Arc::new(UnavailableArmor),
+        audio: Arc::new(UnavailableAudio),
+        metrics: Arc::new(Metrics::new()),
+        tokenizer: tokenizer.clone(),
+        config: AppConfig::default(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let clients = async move {
+        let mut streams = Vec::new();
+        for i in 1..=3 {
+            let body = serde_json::json!({
+                "model":"halomesh-model","messages":[{"role":"user","content":format!("Reply to {i}")}],
+                "stream":true,"stream_options":{"include_usage":true},"max_tokens":TOKENS,"temperature":0
+            }).to_string();
+            let plan =
+                build_prompt(&tokenizer, &serde_json::from_str(&body).unwrap(), false).unwrap();
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            // HTTP/1.0 keeps SSE lines free of chunk framing.
+            let request = format!(
+                "POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                user.raw_key,
+                body.len()
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(socket).lines();
+            assert!(lines.next_line().await.unwrap().unwrap().contains(" 200 "));
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            streams.push((lines, plan.tokens.len(), String::new()));
+        }
+        // Admit late arrivals, then freeze generation before any sequence can finish.
+        for _ in 0..4 {
+            permit.send(()).unwrap();
+        }
+        let mut first = HashSet::new();
+        for (lines, _, text) in &mut streams {
+            while text.is_empty() {
+                let event = next_event(lines, text).await.expect("premature [DONE]");
+                assert!(event["choices"][0]["finish_reason"].is_null() && event["usage"].is_null());
+            }
+            assert!(first.insert(text.clone()));
+        }
+        // Closing the channel also releases the worker on panic or timeout.
+        drop(permit);
+        for (index, (mut lines, prompt, mut text)) in streams.into_iter().enumerate() {
+            let before = text.len();
+            let mut stopped = false;
+            let mut usage = None;
+            let mut at_stop = None;
+            while let Some(event) = next_event(&mut lines, &mut text).await {
+                if stopped {
+                    assert_eq!(Some(text.len()), at_stop);
+                    assert!(event["usage"].is_object());
+                }
+                if !event["choices"][0]["finish_reason"].is_null() {
+                    assert!(!stopped);
+                    assert_eq!(event["choices"][0]["finish_reason"], "stop");
+                    stopped = true;
+                    at_stop = Some(text.len());
+                }
+                if !event["usage"].is_null() {
+                    assert!(stopped && usage.is_none());
+                    usage = Some(event["usage"].clone());
+                }
+            }
+            while let Some(line) = lines.next_line().await.unwrap() {
+                assert!(line.is_empty(), "unexpected data after DONE");
+            }
+            assert!(text.len() > before);
+            let base = (index as u32 + 1) * 1000;
+            assert_eq!(
+                text,
+                tokenizer
+                    .decode(&(base..base + TOKENS).collect::<Vec<_>>())
+                    .unwrap()
+            );
+            let usage = usage.unwrap();
+            assert_eq!(usage["prompt_tokens"], prompt);
+            assert_eq!(usage["completion_tokens"], TOKENS);
+            assert_eq!(usage["total_tokens"], prompt + TOKENS as usize);
+            assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+        }
+    };
+    let deadline = Duration::from_secs(5);
+    let result = timeout(
+        deadline,
+        std::panic::AssertUnwindSafe(clients).catch_unwind(),
+    )
+    .await;
+    shutdown.send(()).unwrap();
+    timeout(deadline, server).await.unwrap().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    result
+        .expect("three clients must see content before generation resumes")
+        .unwrap();
+    assert_eq!(scheduler.running(), 0);
+    assert_eq!(budget.lock().unwrap().kv_used(), 0);
+    drop(scheduler);
+    assert_eq!(Arc::strong_count(&engine), 1);
+    let records = engine.records();
+    assert!(
+        records
+            .iter()
+            .any(|b| b.n_slots == 3 && b.slots.iter().all(|s| s.kind == HM_STEP_KIND_DECODE))
+    );
+    let cancelled: HashSet<_> = records
+        .iter()
+        .flat_map(|b| &b.slots)
+        .filter(|s| s.kind == HM_STEP_KIND_CANCEL)
+        .map(|s| s.seq_id)
+        .collect();
+    assert_eq!(cancelled, HashSet::from([1, 2, 3]));
+}
+
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_mixed_prefill_honors_configured_limit_without_splitting() {
+    for limit in [16, 64, 256] {
+        let engine = BatchMockEngine::new(4);
+        let ctx = &engine as *const BatchMockEngine as *mut c_void;
+        // SAFETY: the mock outlives the scheduler and all submitted jobs.
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(ctx, batch_mock_step) }
+                .with_extensions(batch_ext())
+                .with_model_arch(ModelArch::NemoChonk)
+                .with_mixed_batch(true)
+                .with_mixed_prefill_chunk(limit)
+                .with_max_batch_seqs(3),
+        );
+        let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 256, 3);
+        let submit =
+            |n| submit_async_request(&scheduler, &auths[0], 7, vec![42; n], 4, None, None).1;
+        let hold = engine.emitted.lock().unwrap();
+        let first = submit(502);
+        engine.wait_for_steps(1);
+        let over = submit(limit + 1);
+        let exact = submit(limit);
+        drop(hold);
+        for rx in [first, over, exact] {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+                    .output_tokens,
+                4
+            );
+        }
+        let mut prompts = Vec::new();
+        for b in engine.records() {
+            let mixed = b.slots.iter().any(|s| s.kind == HM_STEP_KIND_DECODE);
+            for slot in b.slots {
+                if slot.kind == HM_STEP_KIND_PREFILL {
+                    assert_eq!(slot.pos, 0);
+                    assert_eq!(
+                        slot.flags,
+                        HM_STEP_FLAG_FIRST_PREFILL | HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT
+                    );
+                    prompts.push((slot.seq_id, usize::from(slot.token_count), mixed));
+                }
+            }
+        }
+        drop(scheduler);
+        assert_eq!(budget.lock().unwrap().kv_used(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            prompts,
+            [(1, 502, false), (3, limit, true), (2, limit + 1, false)]
+        );
+    }
+}
+
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_steady_decode_defers_a_whole_prompt_over_the_step_budget() {
+    let (permit, steps) = std::sync::mpsc::channel();
+    let mut engine = BatchMockEngine::new(6);
+    engine.step_gate = Some(Mutex::new(steps));
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the scheduler releases its backend before the mock is dropped.
+    let backend = Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(batch_ext())
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_mixed_batch(true)
+            .with_latency_budget(halomesh_control_plane::ffi::LatencyBudget {
+                step_budget_ms: 64.0,
+                min_chunk: 16,
+                max_chunk: 512,
+            })
+            .with_max_batch_seqs(3),
+    );
+    let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 256, 3);
+    let submit = |n| submit_async_request(&scheduler, &auths[0], 7, vec![42; n], 6, None, None).1;
+    let first = submit(502);
+    permit.send(()).unwrap();
+    permit.send(()).unwrap();
+    engine.wait_for_steps(2);
+    let later = submit(502);
+    drop(permit);
+    for rx in [first, later] {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .output_tokens,
+            6
+        );
+    }
+    let mut prefills = Vec::new();
+    for b in engine.records() {
+        for slot in b.slots.iter().filter(|s| s.kind == HM_STEP_KIND_PREFILL) {
+            assert!(!b.slots.iter().any(|s| s.kind == HM_STEP_KIND_DECODE));
+            prefills.push((slot.seq_id, slot.token_count));
+        }
+    }
+    assert_eq!(prefills, [(1, 502), (2, 502)]);
+    drop(scheduler);
+    assert_eq!(budget.lock().unwrap().kv_used(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_parked_sessions_keep_their_owners_until_release() {
+    let engine = BatchMockEngine::new(2);
+    let (dir, auths, scheduler, budget) =
+        nemo_scheduler_with_pool(nemo_backend(&engine, batch_ext()), &[7, 8, 9, 10], 256, 5);
+    let turn = |i: usize, prompt: Vec<u32>, park| {
+        let auth = &auths[i];
+        scheduler.submit_batch_with_session(
+            auth,
+            auth.user_id,
+            "nemochonk",
+            prompt,
+            1,
+            nemo_session(&scheduler, auth, park),
+            &StringSink::default(),
+        )
+    };
+    for i in 0..3 {
+        turn(i, vec![1, 2], true).expect("park one owner");
+    }
+    assert_eq!(scheduler.running(), 3);
+    let plain = || {
+        submit_async_request(&scheduler, &auths[3], 10, vec![42; 12], 1, None, None)
+            .1
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    };
+    let before = engine.records().len();
+    let extra = plain();
+    assert_eq!(extra.unwrap_err(), SchedulerError::Capacity);
+    assert_eq!(engine.records().len(), before);
+    assert_eq!(scheduler.running(), 3);
+    assert_eq!(budget.lock().unwrap().kv_used(), 3 * NEMO_SEQ_STATE_BYTES);
+    // Resuming an existing owner remains valid at capacity.
+    let resumed = turn(0, vec![1, 2, 1000, 42], false).expect("resume full set");
+    assert_eq!(resumed.cache_hit_tokens, 3);
+    plain().expect("replacement prompt after release");
+    // A divergent session has to retire the old owner before its replacement.
+    turn(3, vec![3, 4], true).expect("fill third owner");
+    let start = engine.records().len();
+    turn(1, vec![9, 8], false).expect("replace divergent session");
+    let records = engine.records();
+    assert_eq!(records[start].slots[0].kind, HM_STEP_KIND_CANCEL);
+    assert_eq!(records[start].slots[0].seq_id, 2);
+    assert_eq!(records[start + 1].slots[0].kind, HM_STEP_KIND_PREFILL);
+    assert_eq!(scheduler.running(), 2);
+    drop(scheduler);
+    assert_eq!(budget.lock().unwrap().kv_used(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -636,8 +636,9 @@ bool parse_gguf(const std::array<std::string, kParts> &paths,
             // These shards store every tensor as 4 dims padded with trailing
             // 1s. Require exactly that layout, then expose the effective rank
             // so slicing sees the same 1-D/2-D/3-D contract as the six parts.
-            if (nd != 4 || t.dims[3] != 1) return fail("tensor padded nd " + t.name);
-            t.nd = 1u + uint32_t(t.dims[1] > 1) + uint32_t(t.dims[2] > 1);
+            if (nd != 4 || !t.dims[1] || !t.dims[2] || t.dims[3] != 1)
+                return fail("tensor padded nd " + t.name);
+            while (t.nd > 1 && t.dims[t.nd - 1] == 1) --t.nd;
 #endif
             t.dtype = c.num<uint32_t>();
             t.rel_off = c.num<uint64_t>();
@@ -899,9 +900,21 @@ size_t nemo_model_meta_bytes(const ModelMeta &meta) {
     return total;
 }
 
-bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out) {
+#if HM_NEMO_NANO
+void pack_shared_down_row(uint8_t *dst, const uint8_t *row, uint32_t y) {
+    size_t base = 0;
+    for (size_t blocks : kSharedBlocks) {
+        const size_t width = blocks * 34;
+        std::memcpy(dst + base * kD + width * y, row + base, width);
+        base += width;
+    }
+}
+#endif
+
+bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out, Placement plan) {
     out = {};
-    if (rank >= 3) return false;
+    if (rank >= 3 || (plan == Placement::Single && rank != 0) ||
+        (plan != Placement::Sharded && !HM_NEMO_NANO)) return false;
     const auto schema = schema_map();
     std::unordered_map<std::string, Split> splits;
     for (const auto &b : expected_2d_binds()) splits.emplace(b.name, b.split);
@@ -913,7 +926,7 @@ bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out) {
         const std::string name = entry.first.substr(3);
         if (is_expert_table_name(name)) continue;
         auto sit = splits.find(name);
-        const Split split = sit == splits.end() ? Split::Full : sit->second;
+        const Split split = placed_split(plan, name, sit == splits.end() ? Split::Full : sit->second);
         const RankSlice rs = plan_slice(t, rank, split);
         if (!rs.bytes) return false;
         cursor = (cursor + 255u) / 256u * 256u;
@@ -922,7 +935,7 @@ bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out) {
         binds_bytes += bytes;
         ++bind_count;
     }
-    const uint32_t nex = kExpertEnd[rank] - kExpertBegin[rank];
+    const uint32_t nex = plan == Placement::Sharded ? kExpertEnd[rank] - kExpertBegin[rank] : kExperts;
     uint64_t experts_bytes = 0;
     uint32_t expert_tables = 0;
     for (int li = 0; li < kLayers; ++li) {
@@ -1009,7 +1022,11 @@ void ordered_route_layout(const uint32_t *ids, uint32_t total_rows, uint32_t row
 bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float *weights,
                     float routed_scale) {
     float sig[kExperts];
-    uint8_t used[kExperts] = {};
+    // Keep the best scores in descending order. Experts arrive in ID order,
+    // so only strictly better scores move past an existing entry.
+    float scores[kTopK];
+    uint32_t best[kTopK]{};
+    std::fill_n(scores, kTopK, -std::numeric_limits<float>::infinity());
     if (!std::isfinite(routed_scale)) return false;
     for (int e = 0; e < kExperts; ++e) {
 #if HM_NEMO_NANO
@@ -1019,21 +1036,23 @@ bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float
 #endif
         if (!std::isfinite(logits[e] + bias[e])) return false;
         sig[e] = 1.f / (1.f + std::exp(-logits[e]));
+        const float score = router_select_f32(logits[e], sig[e], bias[e]);
+        if (!(score > scores[kTopK - 1])) continue;
+        int i = kTopK - 1;
+        while (i && score > scores[i - 1]) {
+            scores[i] = scores[i - 1];
+            best[i] = best[i - 1];
+            --i;
+        }
+        scores[i] = score;
+        best[i] = uint32_t(e);
     }
+    if (!(scores[kTopK - 1] > -std::numeric_limits<float>::infinity())) return false;
     float total = 0.f;
     for (int k = 0; k < kTopK; ++k) {
-        int best = -1;
-        float bv = -std::numeric_limits<float>::infinity();
-        for (int e = 0; e < kExperts; ++e) {
-            if (used[e]) continue;
-            const float v = router_select_f32(logits[e], sig[e], bias[e]);
-            if (v > bv) { bv = v; best = e; }
-        }
-        if (best < 0) return false;
-        used[best] = 1;
-        ids[k] = uint32_t(best);
-        weights[k] = sig[best];
-        total += sig[best];
+        ids[k] = best[k];
+        weights[k] = sig[best[k]];
+        total += sig[best[k]];
     }
     for (int k = 0; k < kTopK; ++k)
         weights[k] = route_norm_weight_f32(weights[k], total, routed_scale);
