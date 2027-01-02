@@ -1,0 +1,112 @@
+{
+ "probe": "zzz_probe_field_absent_from_reader",
+ "rows": [
+  {
+   "mode": "normal",
+   "site": "snapshot",
+   "value": "'ZZZ'",
+   "what": "unknown snapshot key, string",
+   "base": {
+    "changed": false,
+    "verdict": "clean",
+    "codes": [],
+    "paths": []
+   },
+   "v4": {
+    "changed": true,
+    "verdict": "errors",
+    "codes": [
+     "count_type"
+    ],
+    "paths": [
+     ".capture_validity",
+     ".eligibility.block_reasons[0].code",
+     ".eligibility.block_reasons[0].message",
+     ".eligibility.performance_eligible"
+    ]
+   },
+   "origin": "new in v4"
+  },
+  {
+   "mode": "throw",
+   "site": "census",
+   "value": "'ZZZ'",
+   "what": "unknown unverified-census key, string",
+   "base": {
+    "changed": true,
+    "verdict": "errors",
+    "codes": [
+     "census_value"
+    ],
+    "paths": [
+     ".findings[0].code",
+     ".findings[0].message",
+     ".findings[0].severity",
+     ".findings[1].code"
+    ]
+   },
+   "v4": {
+    "changed": true,
+    "verdict": "errors",
+    "codes": [
+     "census_value",
+     "unknown_record_counts"
+    ],
+    "paths": [
+     ".capture_validity",
+     ".eligibility.block_reasons[0].code",
+     ".eligibility.block_reasons[0].message",
+     ".eligibility.block_reasons[1].code"
+    ]
+   },
+   "origin": "inherited"
+  },
+  {
+   "mode": "throw",
+   "site": "snapshot",
+   "value": "'ZZZ'",
+   "what": "unknown snapshot key, string",
+   "base": {
+    "changed": false,
+    "verdict": "clean",
+    "codes": [],
+    "paths": []
+   },
+   "v4": {
+    "changed": true,
+    "verdict": "errors",
+    "codes": [
+     "count_type",
+     "unknown_record_counts"
+    ],
+    "paths": [
+     ".capture_validity",
+     ".eligibility.block_reasons[0].code",
+     ".eligibility.block_reasons[0].message",
+     ".eligibility.block_reasons[1].code"
+    ]
+   },
+   "origin": "new in v4"
+  },
+  {
+   "mode": "normal",
+   "site": "snapshot",
+   "value": "987654",
+   "what": "unknown snapshot key, uint",
+   "base": {
+    "changed": false,
+    "verdict": "clean",
+    "codes": [],
+    "paths": []
+   },
+   "v4": {
+    "changed": false,
+    "verdict": "clean",
+    "codes": [],
+    "paths": []
+   },
+   "origin": "neither"
+  }
+ ],
+ "failures": []
+}

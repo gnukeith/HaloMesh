@@ -1,0 +1,44 @@
+{
+  "name": "d176_routed_w2_split_gate_vector",
+  "dimensions": {"N": 1536, "K": 7168, "group_size": 32, "G": 224, "split": [75,75,74], "offsets": [0,75,150]},
+  "defaults": {"inactive_codes": "0x00", "inactive_x_bits": "0x00000000", "inactive_ws_scale": 127, "inactive_asc_bits": "0x3f800000", "inactive_mask": 0},
+  "group_recipes": {
+    "A_1_plus_2m8": {"mask": "0x00000015", "ws_scale": 127, "asc_bits": "0x3f800000", "packed_bytes_hex": "02010100000000000000000000000000", "x_overrides": {"0":"0x3f800000", "2":"0x3b800000", "4":"0x3b800000"}, "term_bits": "0x3f808000"},
+    "B_2m24": {"mask": "0x00000001", "ws_scale": 104, "asc_bits": "0x3f800000", "packed_bytes_hex": "01000000000000000000000000000000", "x_overrides": {"0":"0x3f800000"}, "term_bits": "0x33800000"},
+    "C_2m8": {"mask": "0x00000001", "ws_scale": 120, "asc_bits": "0x3f800000", "packed_bytes_hex": "01000000000000000000000000000000", "x_overrides": {"0":"0x3f800000"}, "term_bits": "0x3b800000"}
+  },
+  "vectors": {
+    "W1_fp32_three_group": {
+      "output_row": 0, "active_groups": {"0":"A_1_plus_2m8", "76":"B_2m24", "82":"B_2m24"},
+      "term_bits": {"0":"0x3f808000", "76":"0x33800000", "82":"0x33800000"},
+      "canonical_wave_fp32": "0x3f808000", "canonical_seq_fp32": "0x3f808000",
+      "rank_partial_fp32": ["0x3f808000","0x34000000","0x00000000"],
+      "rank_sum_fp32_order_012": "0x3f808001", "rank_sum_fp32_order_021": "0x3f808001", "rank_sum_fp32_order_120": "0x3f808001",
+      "bf16_canonical_from_fp32": "0x3f80", "bf16_rank_fp32sum": "0x3f81", "bf16_rank_bf16partials": "0x3f80",
+      "expected": {"fp32_rank_sum_differs": true, "bf16_fp32sum_differs": true, "bf16_partial_sum_equals_canonical": true}
+    },
+    "W2_bf16_two_group": {
+      "output_row": 0, "active_groups": {"0":"A_1_plus_2m8", "76":"C_2m8"},
+      "term_bits": {"0":"0x3f808000", "76":"0x3b800000"},
+      "canonical_wave_fp32": "0x3f810000", "canonical_seq_fp32": "0x3f810000",
+      "rank_partial_fp32": ["0x3f808000","0x3b800000","0x00000000"],
+      "rank_sum_fp32_order_012": "0x3f810000",
+      "bf16_canonical_from_fp32": "0x3f81", "bf16_rank_bf16partials": "0x3f80",
+      "expected": {"fp32_rank_sum_equals_canonical": true, "bf16_partial_sum_differs": true}
+    },
+    "W3_all_three_ranks": {
+      "output_row": 0, "active_groups": {"2":"A_1_plus_2m8", "80":"B_2m24", "156":"B_2m24"},
+      "term_bits": {"2":"0x3f808000", "80":"0x33800000", "156":"0x33800000"},
+      "canonical_wave_fp32": "0x3f808001", "canonical_seq_fp32": "0x3f808000",
+      "rank_partial_fp32": ["0x3f808000","0x33800000","0x33800000"],
+      "rank_sum_fp32_order_012": "0x3f808000", "rank_sum_fp32_order_021": "0x3f808000", "rank_sum_fp32_order_120": "0x3f808001",
+      "bf16_canonical_wave": "0x3f81", "bf16_canonical_seq": "0x3f80", "bf16_rank_bf16partials": "0x3f80",
+      "expected": {"canonical_wave_differs_from_seq": true, "rank_order_012_matches_seq_not_wave": true, "rank_order_120_matches_wave": true}
+    }
+  },
+  "mutations": [
+    {"id":1, "change":"rank1 pre-sums its own groups instead of continuing the ordered accumulator", "caught_by":"W1 ordered_seq_chain vs canonical_seq"},
+    {"id":2, "change":"collapse 8-lane state to one rank partial at rank boundary", "caught_by":"W1 ordered_wave_chain vs canonical_wave"},
+    {"id":3, "change":"skip BF16 rounding at rank boundary and sum partials in FP32", "caught_by":"W2 bf16_partial_sum_differs expectation"}
+  ]
+}

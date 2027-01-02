@@ -1,0 +1,33 @@
+{
+ "rows": [
+  {
+   "case": "compact_unchanged",
+   "base_verdict": "clean",
+   "base_exit": 0,
+   "v4_verdict": "clean",
+   "v4_exit": 0,
+   "v4_codes": [],
+   "v4_task_success": null,
+   "v4_callback_ms": 0.001845,
+   "v4_callback_source": "terminal_frame",
+   "v4_eligible": true
+  },
+  {
+   "case": "compact_accepted_p1",
+   "base_verdict": "clean",
+   "base_exit": 0,
+   "v4_verdict": "errors",
+   "v4_exit": 1,
+   "v4_codes": [
+    "run_delivery",
+    "snapshot_delivery",
+    "total_regression"
+   ],
+   "v4_task_success": null,
+   "v4_callback_ms": 0.001845,
+   "v4_callback_source": "terminal_frame",
+   "v4_eligible": false
+  }
+ ],
+ "failures": []
+}

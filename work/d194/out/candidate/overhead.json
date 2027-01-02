@@ -1,0 +1,56 @@
+{
+ "rows": [
+  {
+   "mode": "normal",
+   "frames": 2,
+   "bytes": 6493,
+   "base_median_ms": 21.2,
+   "v4_median_ms": 24.74,
+   "delta_ms": 3.53,
+   "ratio": 1.167,
+   "reps": 7
+  },
+  {
+   "mode": "split",
+   "frames": 52,
+   "bytes": 42324,
+   "base_median_ms": 21.42,
+   "v4_median_ms": 25.87,
+   "delta_ms": 4.45,
+   "ratio": 1.208,
+   "reps": 7
+  },
+  {
+   "mode": "reuse",
+   "frames": 3,
+   "bytes": 8652,
+   "base_median_ms": 20.21,
+   "v4_median_ms": 24.07,
+   "delta_ms": 3.86,
+   "ratio": 1.191,
+   "reps": 7
+  },
+  {
+   "mode": "throw",
+   "frames": 2,
+   "bytes": 7725,
+   "base_median_ms": 20.38,
+   "v4_median_ms": 23.71,
+   "delta_ms": 3.33,
+   "ratio": 1.163,
+   "reps": 7
+  },
+  {
+   "mode": "prefill",
+   "frames": 1,
+   "bytes": 3514,
+   "base_median_ms": 20.28,
+   "v4_median_ms": 23.1,
+   "delta_ms": 2.81,
+   "ratio": 1.139,
+   "reps": 7
+  }
+ ],
+ "reps": 7,
+ "note": "dev-machine validation cost; no model, GPU or cluster involved"
+}

@@ -1,0 +1,25 @@
+--- a/runtime/src/spec.cpp
++++ b/runtime/src/spec.cpp
+@@ -169,9 +169,9 @@
+ 
+     for (uint32_t k = 0; k < n_sh; ++k) {
+         double qd = std::isfinite(out_logits[k])
+-                        ? std::exp(double(out_logits[k]) * double(inv_t[k]) -
+-                                   double(globals[k].max_v)) /
++                        ? std::exp(double(float(out_logits[k] * inv_t[k])) -
++                                   double(globals[k].max_v)) /
+                               globals[k].sum_v
+                         : 0.0;
+         if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
+         auto &seq = *sh_seq[k];
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -2503,7 +2503,7 @@
+                     return HM_ENGINE_E_PROTOCOL;
+                 const double p_d =
+                     std::isfinite(ps.draft_logit)
+-                        ? std::exp(double(ps.draft_logit) * double(qr.inv_t_p) - double(ps.max_v)) /
++                        ? std::exp(double(float(ps.draft_logit * qr.inv_t_p)) - double(ps.max_v)) /
+                               ps.sum_v
+                         : 0.0;
+                 const double u = vrng.uniform01();

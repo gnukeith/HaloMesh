@@ -1,0 +1,279 @@
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -1381,56 +1381,54 @@
+             // With a short query at long context, cache only selected rows.
+             // Per-batch window spans are bounded by rows+127, even for a tail.
+             const bool selected = stable && cnt*(kWindow+kIndexTopK) <= kSoloKvWidth;
+-            const auto &owner_plan = (e.owner ? e.owner : &e)->plan;
++            const auto &root = e.owner ? *e.owner : e;
++            const uint32_t cr_u = cr > 0 ? uint32_t(cr) : 0u;
++            const bool is_prefill = root.plan.slots[run.slot_index].kind == 1;
+             ops::SplitKvRequest split_request{};
+             split_request.p0 = p0;
+             split_request.count = cnt;
+-            split_request.cr = uint32_t(cr);
+-            split_request.prefill = owner_plan.slots[run.slot_index].kind == 1;
++            split_request.cr = cr_u;
++            split_request.prefill = is_prefill;
+             split_request.selected = selected;
+-            split_request.graph = graph;
+-            split_request.multi = multi;
+-            split_request.distributed = e.owner != nullptr;
++            // Same predicate as index_queries: do not split a run whose index
++            // scoring uses the distributed path, including on the root engine.
++            split_request.distributed = cr_u != 0u && dist_idx::eligible(
++                e.dist_index, root.cfg.world_size, root.cfg.rank, cnt, (p0 + cnt) / cr_u,
++                layer > kCandidateLayer, graph || root.cp_capture(), is_prefill);
+             split_request.scratch_aligned = !(reinterpret_cast<uintptr_t>(e.tmp_bf16) & 3u);
+             const ops::SplitKvPlan split = ops::split_kv_plan(split_request);
+             unsigned used = 0;
+             if (split.use) {
+                 // tmp_bf16 is the index scratch. Every index user of this layer
+                 // has already run and nothing writes it before the last
+-                // attention launch below.
+-                const ops::SplitKv &layout = split.layout;
+-                auto *kv_hi = e.tmp_bf16;
+-                auto *idx_hi = reinterpret_cast<int32_t *>(
+-                    e.tmp_bf16 + size_t(layout.overflow) * kHeadDim);
+-                ops::attention_kv_build_split(e.window_tmp, layout.win_span, e.kv_pages,
+-                    e.page_table_dev + size_t(slot) * kPageTableStride, e.kv_page_slot_count,
+-                    src_kind, layout.dense, layout.overflow, bank, map, kv_hi, idx_hi);
+-                for (uint32_t off = 0; off < cnt;) {
+-                    const LongKvBatch batch(p0 + off, cnt - off, uint32_t(cr));
+-                    ops::split_kv_indices(e.attn_idx_batch, batch, e.row_pos_dev + base + r0 + off,
+-                        w_start, layout.win_span, uint32_t(cr), layout.dense,
+-                        e.topk_pos + size_t(base + r0 + off) * kIndexTopK, map, idx_hi);
+-                    hm_attention pa{};
+-                    pa.q = reinterpret_cast<const hm_bf16 *>(
+-                        e.q_buf + size_t(r0 + off) * local_heads * kHeadDim);
+-                    pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
+-                    pa.indices = e.attn_idx_batch;
+-                    pa.positions = (e.row_pos_dev + base) + r0 + off;
+-                    pa.sink = reinterpret_cast<const float *>(L.sink.ptr);
+-                    pa.tree = nullptr;
+-                    pa.output = e.attn_packed + size_t(r0 + off) * local_heads * kWindowBytes;
+-                    pa.m = batch.rows;
+-                    pa.heads = local_heads;
+-                    pa.width = batch.stride;
+-                    pa.n = layout.slots;
+-                    pa.layer = layer;
+-                    pa.tree_start = 0;
+-                    const hm::attention_split side{
+-                        reinterpret_cast<const hm_bf16 *>(kv_hi), layout.split};
+-                    if (hm::hm_sparse_mla_split(ctx, pa, side) != HM_OK)
+-                        return HM_ENGINE_E_HIP;
+-                    off += batch.rows;
+-                }
++                // attention launch in SplitKvRun::run().
++                ops::SplitKvRun run{};
++                run.ctx = ctx;
++                run.layout = split.layout;
++                run.p0 = p0;
++                run.count = cnt;
++                run.cr = cr_u;
++                run.w_start = w_start;
++                run.layer = uint32_t(layer);
++                run.source = src_kind;
++                run.base = base;
++                run.r0 = r0;
++                run.local_heads = local_heads;
++                run.window_tmp = e.window_tmp;
++                run.pages = e.kv_pages;
++                run.table = e.page_table_dev + size_t(slot) * kPageTableStride;
++                run.page_count = e.kv_page_slot_count;
++                run.bank = bank;
++                run.map = map;
++                run.attn_idx_batch = e.attn_idx_batch;
++                run.tmp_bf16 = e.tmp_bf16;
++                run.row_pos_dev = e.row_pos_dev;
++                run.topk_pos = e.topk_pos;
++                run.q_buf = e.q_buf;
++                run.sink = reinterpret_cast<const float *>(L.sink.ptr);
++                run.attn_packed = e.attn_packed;
++                st = run.run();
++                if (st != HM_ENGINE_OK) return st;
+             } else for (uint32_t off = 0; off < cnt;) {
+                 const LongKvBatch batch(p0 + off, cnt - off, uint32_t(cr));
+                 if (selected && batch.slots() > kSoloKvWidth-used) return HM_ENGINE_E_CAPACITY;
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -2368,24 +2368,22 @@
+ }
+ struct SplitKvPlan {
+     SplitKv layout{};
+-    uint64_t batch_rows = 0, split_rows = 0;
+     bool use = false;
+ };
+ struct SplitKvRequest {
+     uint32_t p0 = 0, count = 0, cr = 0;
+-    bool prefill = false, selected = false;
+-    bool graph = false, multi = false, distributed = false;
++    bool prefill = false, selected = false, distributed = false;
+     bool scratch_aligned = false;
+ };
+-/* Pure host predicate, total for every input. graph and multi are already
+- * false at the call site; they stay in the request so the exclusion is
+- * complete and independently testable. window_tmp is built for every accepted
+- * shape because defer_window_shared requires total_width <= kSoloKvWidth,
+- * which is exactly the zero-overflow case this route rejects. */
++/* Pure host predicate, total for every input. distributed must reflect whether
++ * index_queries sends this run through distributed scoring (including the root
++ * engine); callers derive it with the same dist_idx::eligible predicate.
++ * window_tmp is built for every accepted shape because defer_window_shared
++ * requires total_width <= kSoloKvWidth, which is exactly the zero-overflow case
++ * this route rejects. */
+ inline SplitKvPlan split_kv_plan(const SplitKvRequest &q) {
+     SplitKvPlan plan{};
+-    if (q.graph || q.multi || q.distributed || q.selected || !q.prefill || !q.scratch_aligned)
+-        return plan;
++    if (q.distributed || q.selected || !q.prefill || !q.scratch_aligned) return plan;
+     if (q.cr != 2 || q.count < 2 || q.count > kAttnBatchRows || q.p0 > HM_CONTEXT_MAX - q.count)
+         return plan;
+     const uint32_t w_end = q.p0 + q.count - 1;
+@@ -2394,9 +2392,9 @@
+     const uint32_t n_run = (w_end + 1) / 2;
+     plan.layout = split_kv_layout(win_span, n_run);
+     if (!plan.layout.usable()) return plan;
+-    plan.batch_rows = split_kv_batch_rows(q.p0, q.count, q.cr);
+-    plan.split_rows = uint64_t(win_span) + n_run;
+-    plan.use = plan.split_rows * kSplitMinGain <= plan.batch_rows;
++    const uint64_t batch_rows = split_kv_batch_rows(q.p0, q.count, q.cr);
++    const uint64_t split_rows = uint64_t(win_span) + n_run;
++    plan.use = split_rows * kSplitMinGain <= batch_rows;
+     return plan;
+ }
+ #if defined(__HIP__)
+@@ -2418,13 +2416,80 @@
+     if (group >= available) return -1;
+     return group < dense ? unpacked[win_span + group] : overflow_map[group - dense];
+ }
+-void attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span, const uint8_t *pages,
+-                              const uint32_t *table, uint32_t page_count, uint32_t source,
+-                              uint32_t dense, uint32_t overflow, uint16_t *kv_out,
+-                              int32_t *idx_out, uint16_t *kv_hi, int32_t *idx_hi);
+-void split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions, uint32_t w_start,
+-                      uint32_t win_span, uint32_t cr, uint32_t dense, const uint32_t *picks,
+-                      const int32_t *unpacked, const int32_t *overflow_map);
++hm_engine_status_t attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span,
++                                            const uint8_t *pages, const uint32_t *table,
++                                            uint32_t page_count, uint32_t source, uint32_t dense,
++                                            uint32_t overflow, uint16_t *kv_out, int32_t *idx_out,
++                                            uint16_t *kv_hi, int32_t *idx_hi);
++hm_engine_status_t split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions,
++                                    uint32_t w_start, uint32_t win_span, uint32_t cr,
++                                    uint32_t dense, const uint32_t *picks, const int32_t *unpacked,
++                                    const int32_t *overflow_map);
++/* Host sequence for one accepted split run. Every chunk remap is staged in a
++ * disjoint slice of attn_idx_batch (capacity bounds count*stride) and checked
++ * before the first attention consumer launches, so a failed build or remap
++ * never exposes stale indices to a consumer. */
++struct SplitKvRun {
++    hm_context ctx{};
++    SplitKv layout{};
++    uint32_t p0 = 0, count = 0, cr = 0, w_start = 0, layer = 0, source = 0;
++    uint32_t base = 0, r0 = 0, local_heads = 0;
++    const uint8_t *window_tmp = nullptr, *pages = nullptr;
++    const uint32_t *table = nullptr;
++    uint32_t page_count = 0;
++    uint16_t *bank = nullptr;
++    int32_t *map = nullptr, *attn_idx_batch = nullptr;
++    uint16_t *tmp_bf16 = nullptr;
++    const uint32_t *row_pos_dev = nullptr, *topk_pos = nullptr;
++    const uint16_t *q_buf = nullptr;
++    const float *sink = nullptr;
++    uint8_t *attn_packed = nullptr;
++    hm_engine_status_t run() const {
++        if (!layout.usable() || !layout.slots || !count || count > kAttnBatchRows)
++            return HM_ENGINE_E_INVALID;
++        auto *kv_hi = tmp_bf16;
++        auto *idx_hi = reinterpret_cast<int32_t *>(tmp_bf16 + size_t(layout.overflow) * kHeadDim);
++        hm_engine_status_t st = attention_kv_build_split(
++            window_tmp, layout.win_span, pages, table, page_count, source, layout.dense,
++            layout.overflow, bank, map, kv_hi, idx_hi);
++        if (st != HM_ENGINE_OK) return st;
++        uint32_t staged = 0;
++        for (uint32_t off = 0; off < count;) {
++            const LongKvBatch batch(p0 + off, count - off, cr);
++            st = split_kv_indices(attn_idx_batch + staged, batch, row_pos_dev + base + r0 + off,
++                                  w_start, layout.win_span, cr, layout.dense,
++                                  topk_pos + size_t(base + r0 + off) * kIndexTopK, map, idx_hi);
++            if (st != HM_ENGINE_OK) return st;
++            off += batch.rows;
++            staged += batch.rows * batch.stride;
++        }
++        staged = 0;
++        for (uint32_t off = 0; off < count;) {
++            const LongKvBatch batch(p0 + off, count - off, cr);
++            hm_attention pa{};
++            pa.q = reinterpret_cast<const hm_bf16 *>(
++                q_buf + size_t(r0 + off) * local_heads * kHeadDim);
++            pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
++            pa.indices = attn_idx_batch + staged;
++            pa.positions = row_pos_dev + base + r0 + off;
++            pa.sink = sink;
++            pa.tree = nullptr;
++            pa.output = attn_packed + size_t(r0 + off) * local_heads * kWindowBytes;
++            pa.m = batch.rows;
++            pa.heads = local_heads;
++            pa.width = batch.stride;
++            pa.n = layout.slots;
++            pa.layer = layer;
++            pa.tree_start = 0;
++            const hm::attention_split side{reinterpret_cast<const hm_bf16 *>(kv_hi),
++                                           layout.split};
++            if (hm::hm_sparse_mla_split(ctx, pa, side) != HM_OK) return HM_ENGINE_E_HIP;
++            off += batch.rows;
++            staged += batch.rows * batch.stride;
++        }
++        return HM_ENGINE_OK;
++    }
++};
+ void store_u32(uint32_t *dst, uint32_t value);
+ void gather_rows_bf16(const uint16_t *src, uint32_t src_cols, const uint32_t *rows,
+                       uint32_t count, uint16_t *dst);
+--- a/runtime/src/runtime_ops.hip
++++ b/runtime/src/runtime_ops.hip
+@@ -1549,7 +1549,6 @@
+         return;
+     }
+     uint32_t o = j - dense;
+-    if (o >= overflow) return;
+     gather_latent(pages, table, page_count, source, dense + o, kv_hi + size_t(o) * kHeadDim,
+                   idx_hi + o, win_span + dense + o, err, true);
+ }
+@@ -5464,21 +5463,25 @@
+     k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+         window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
+ }
+-void attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span, const uint8_t *pages,
+-                              const uint32_t *table, uint32_t page_count, uint32_t source,
+-                              uint32_t dense, uint32_t overflow, uint16_t *kv_out,
+-                              int32_t *idx_out, uint16_t *kv_hi, int32_t *idx_hi) {
+-    uint32_t grid = win_span + dense + overflow;
+-    if (!grid) return;
++hm_engine_status_t attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span,
++                                            const uint8_t *pages, const uint32_t *table,
++                                            uint32_t page_count, uint32_t source, uint32_t dense,
++                                            uint32_t overflow, uint16_t *kv_out, int32_t *idx_out,
++                                            uint16_t *kv_hi, int32_t *idx_hi) {
++    const uint32_t grid = win_span + dense + overflow;
++    if (!grid) return HM_ENGINE_E_INVALID;
+     k_attn_kv_split_build<<<grid, 256, 0, g_stream>>>(window_packed, win_span, pages, table,
+         page_count, source, dense, overflow, kv_out, idx_out, kv_hi, idx_hi, g_err);
++    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+-void split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions, uint32_t w_start,
+-                      uint32_t win_span, uint32_t cr, uint32_t dense, const uint32_t *picks,
+-                      const int32_t *unpacked, const int32_t *overflow_map) {
+-    if (!batch.rows || !batch.stride) return;
++hm_engine_status_t split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions,
++                                    uint32_t w_start, uint32_t win_span, uint32_t cr,
++                                    uint32_t dense, const uint32_t *picks, const int32_t *unpacked,
++                                    const int32_t *overflow_map) {
++    if (!batch.rows || !batch.stride) return HM_ENGINE_E_INVALID;
+     k_split_kv_indices<<<dim3((batch.stride + 255) / 256, batch.rows), 256, 0, g_stream>>>(
+         out, batch, positions, w_start, win_span, cr, dense, picks, unpacked, overflow_map, g_err);
++    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+ void moe_route(const float *logits, const float *bias, const float *bias_vl,
+                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,

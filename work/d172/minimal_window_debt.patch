@@ -1,0 +1,254 @@
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -656,27 +656,41 @@
+ 
+ #[derive(Default)]
+ pub(crate) struct DecodeWindow {
+-    step: u64,
+     times: VecDeque<Instant>,
+ }
+ 
+ impl DecodeWindow {
+-    pub(crate) fn begin_step(&mut self, step: u64) {
+-        if self.step.checked_add(1) != Some(step) {
+-            self.times.clear();
+-        }
++    pub(crate) fn record(&mut self, at: Instant, count: u64) -> bool {
+         if self.times.capacity() == 0 {
+             self.times.reserve_exact(FLOOR);
+         }
+-        self.step = step;
+-    }
+-
+-    pub(crate) fn record(&mut self, at: Instant, count: u64) -> bool {
+-        let on_time = (self.times.len() < FLOOR || at.duration_since(self.times[0]) <= WINDOW)
+-            && self
+-                .times
+-                .back()
+-                .is_none_or(|&last| at.duration_since(last) <= MIXED_GAP);
++        let gap_ok = self
++            .times
++            .back()
++            .is_none_or(|&last| at.duration_since(last) <= MIXED_GAP);
++        let floor_ok = match self.times.front() {
++            None => true,
++            Some(&first) => {
++                let age = at.duration_since(first);
++                if self.times.len() < FLOOR {
++                    // A complete [first, first + WINDOW) window with fewer
++                    // than FLOOR tokens cannot be repaired by tokens at or
++                    // after the boundary.
++                    age < WINDOW
++                } else if age < WINDOW {
++                    true
++                } else if age == WINDOW {
++                    // Right-limit (first, first + WINDOW]: tokens still at
++                    // `first` are excluded; only newly delivered tokens at the
++                    // boundary can replace them.
++                    let oldest = self.times.iter().take_while(|&&t| t == first).count() as u64;
++                    count.min(FLOOR as u64) >= oldest
++                } else {
++                    false
++                }
++            }
++        };
++        let on_time = gap_ok && floor_ok;
+         let count = count.min(FLOOR as u64) as usize;
+         let expired = (self.times.len() + count).saturating_sub(FLOOR);
+         self.times.drain(..expired);
+@@ -694,14 +708,30 @@
+         // Pace cold work at 25 ms until the ring fills. An interruption
+         // still owes every observed replacement and the next cold grant.
+         let missing = FLOOR - self.times.len();
+-        let mut limit = if missing == 0 || (interrupt && !self.times.is_empty()) {
++        let base = if missing == 0 || (interrupt && !self.times.is_empty()) {
+             MIXED_GAP
+         } else {
+             WINDOW / FLOOR as u32
+         };
+-        if let Some(&last) = self.times.back() {
+-            limit = limit.saturating_sub(now.duration_since(last));
+-        }
++        let mut limit = if let Some(&last) = self.times.back() {
++            let since_last = now.duration_since(last);
++            if missing > 0 && !interrupt {
++                // Pace at 25 ms while on schedule, but retain and recover
++                // debt after a non-delivery step: the ideal next token is
++                // first + 25 ms * len, and at least one minimum-cost step must
++                // remain grantable while the deadline terms allow it.
++                let first = self.times.front().copied().unwrap_or(last);
++                let ideal_next = first + base * self.times.len() as u32;
++                let allow = ideal_next.saturating_duration_since(now);
++                let pace = allow.min(base);
++                let floor = minimum.min(base);
++                pace.max(floor)
++            } else {
++                base.saturating_sub(since_last)
++            }
++        } else {
++            base
++        };
+         // Bound the first 400 commits as well as every subsequent expiry.
+         // Charge the full startup slice before the first observed timestamp.
+         let deadline = |elapsed: Duration, j: u32| {
+@@ -1426,37 +1456,67 @@
+     }
+ 
+     #[test]
+-    fn adaptive_history_resets_after_a_pure_step_and_rejects_overflow() {
++    fn adaptive_history_retains_debt_across_non_delivery_steps_and_rejects_overflow() {
+         let now = Instant::now();
+         let ms = Duration::from_millis;
+         let mut history = DecodeWindow::default();
+         assert_eq!(history.times.capacity(), 0);
+-        history.begin_step(1);
++        assert!(history.record(now, 1));
+         assert!(history.times.capacity() >= 400);
+-        history.record(now, 400);
+-        history.begin_step(2);
+-        assert_eq!(history.slack(now, ms(16), Duration::ZERO, false), ms(250));
+-        history.begin_step(4);
+-        assert_eq!(history.slack(now, ms(16), Duration::ZERO, false), ms(25));
++        let mut at = now;
++        for _ in 0..40u32 {
++            at += ms(25);
++            assert!(history.record(at, 1));
++        }
++        // A 25 ms non-delivery control/cancel engine step advances the step id
++        // without clearing the decoder's history or its first-400 debt. The
++        // next mixed step is limited to a minimum-size catch-up grant.
++        let cancelled = at + ms(25);
++        assert_eq!(history.times.len(), 41);
++        assert_eq!(
++            history.slack(cancelled, ms(16), Duration::ZERO, false),
++            ms(16)
++        );
+         let budget = MixedBudget {
+             decode: ms(10),
+             row: Duration::from_micros(250),
+             step: ms(250),
+             cap: usize::MAX,
+         };
+-        let grant =
+-            |b: MixedBudget| b.grant([&history; 2].into_iter(), now, Duration::ZERO, true, false);
++        let grant = |b: MixedBudget, at: Instant| {
++            b.grant([&history; 2].into_iter(), at, Duration::ZERO, true, false)
++        };
+         for row in [Duration::ZERO, Duration::MAX] {
+-            assert_eq!(grant(MixedBudget { row, ..budget }), None);
++            assert_eq!(grant(MixedBudget { row, ..budget }, cancelled), None);
+         }
+         for decode in [ms(44), Duration::MAX] {
+-            assert_eq!(grant(MixedBudget { decode, ..budget }), None);
++            assert_eq!(grant(MixedBudget { decode, ..budget }, cancelled), None);
+         }
+-        assert_eq!(grant(MixedBudget { cap: 0, ..budget }), None);
+-        assert_eq!(grant(budget), Some(50));
++        assert_eq!(grant(MixedBudget { cap: 0, ..budget }, cancelled), None);
++        assert_eq!(grant(budget, cancelled), Some(16));
+     }
+ 
+     #[test]
++    fn adaptive_record_rejects_duplicate_right_limit_boundary() {
++        let start = Instant::now();
++        let ms = Duration::from_millis;
++        let mut history = DecodeWindow::default();
++        history.record(start, 2);
++        for i in 1..=49u32 {
++            history.record(start + ms(200 * u64::from(i)), 8);
++        }
++        history.record(start + ms(9_950), 6);
++        assert!(!history.record(start + ms(10_000), 1));
++        let mut replaced = DecodeWindow::default();
++        replaced.record(start, 2);
++        for i in 1..=49u32 {
++            replaced.record(start + ms(200 * u64::from(i)), 8);
++        }
++        replaced.record(start + ms(9_950), 6);
++        assert!(replaced.record(start + ms(10_000), 2));
++    }
++
++    #[test]
+     fn burst_guard_releases_even_when_fabric_state_was_poisoned() {
+         let gate = FabricGate::new();
+         let burst = gate.try_acquire_burst().expect("burst");
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -3945,6 +3945,15 @@
+                 true,
+             );
+             self.commit_slot_emitted(&mut active[seq_index], slot_index);
++            if self.mixed_batch_enabled
++                && self.ext.stage_prefill_tokens.is_some()
++                && active[seq_index].terminal.is_none()
++            {
++                let emitted = self.sink_ctx.seqs[slot_index].step_count;
++                if emitted > 0 {
++                    active[seq_index].window.record(Instant::now(), emitted);
++                }
++            }
+         }
+         self.decode_indices.clear();
+     }
+@@ -4065,9 +4074,6 @@
+         let n_decode = self.decode_indices.len();
+         let cold = cold.filter(|_| !active[chosen].prefill_yoco);
+         let (chosen, chunk) = if let Some(cold) = cold {
+-            for &i in &self.decode_indices {
+-                active[i].window.begin_step(self.next_step_id);
+-            }
+             let budget = MixedBudget {
+                 decode: Duration::from_micros(self.ema.decode_step_us),
+                 row: Duration::from_micros(self.ema.prefill_us_per_tok),
+@@ -4248,6 +4254,15 @@
+         }
+         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
+         self.commit_slot_emitted(&mut active[chosen], 0);
++        // The last-chunk token is the first committed decode-turn token;
++        // start the rolling window at delivery so prefill-to-mixed gaps keep
++        // their debt.
++        let chosen_emitted = self.sink_ctx.seqs[0].step_count;
++        if active[chosen].terminal.is_none() && chosen_emitted > 0 {
++            active[chosen]
++                .window
++                .record(Instant::now(), chosen_emitted);
++        }
+         for slot_index in 0..n_decode {
+             let seq_index = self.decode_indices[slot_index];
+             Self::apply_track(
+@@ -4256,11 +4271,15 @@
+                 true,
+             );
+             self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
+-            if cold.is_some() && active[seq_index].terminal.is_none() {
+-                on_time &= active[seq_index].window.record(
+-                    Instant::now(),
+-                    self.sink_ctx.seqs[1 + slot_index].step_count,
+-                );
++            // Record every committed decode token, including mixed steps
++            // without a cold prefill; non-delivery/cancel steps no longer
++            // clear this history via a global step-id gap.
++            if active[seq_index].terminal.is_none() {
++                let emitted = self.sink_ctx.seqs[1 + slot_index].step_count;
++                let recorded = active[seq_index].window.record(Instant::now(), emitted);
++                if cold.is_some() {
++                    on_time &= recorded;
++                }
+             }
+         }
+         if let Some(cold) = cold
+@@ -4444,6 +4463,14 @@
+         }
+         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
+         self.commit_slot_emitted(&mut active[chosen], 0);
++        let emitted = self.sink_ctx.seqs[0].step_count;
++        if self.mixed_batch_enabled
++            && self.ext.stage_prefill_tokens.is_some()
++            && active[chosen].terminal.is_none()
++            && emitted > 0
++        {
++            active[chosen].window.record(Instant::now(), emitted);
++        }
+     }
+ 
+     fn drain_queued_user(&mut self, user_id: u32, scopes: &mut HashSet<u64>) -> usize {

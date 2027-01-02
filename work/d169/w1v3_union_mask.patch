@@ -1,0 +1,122 @@
+--- a/w1_relu2_fused_v3_gfx1151.hip
++++ b/w1_relu2_fused_v3_gfx1151.hip
+@@ -296,8 +296,8 @@
+     uint32_t z, uint32_t ng, uint32_t lane, const uint8_t* nib_group,
+     const uint8_t* sc_group, const uint32_t* force_e, const float* x,
+     const uint32_t* tok, const uint32_t* rows, float* mid, uint32_t* active_mask,
+-    uint32_t* force_mask, uint32_t N, uint32_t K, uint32_t G, uint32_t NG,
+-    const float2* s_lut) {
++    uint32_t* force_mask, uint32_t* union_mask, uint32_t N, uint32_t K, uint32_t G,
++    uint32_t NG, const float2* s_lut) {
+     W1XP xp;
+     xp.p0 = x + size_t(tok[0]) * size_t(K);
+     xp.p1 = (CT >= 2u) ? (x + size_t(tok[1]) * size_t(K)) : xp.p0;
+@@ -379,6 +379,9 @@
+         if (lane == 0u) {
+             active_mask[size_t(z) * size_t(NG) + size_t(ng)] = act_word;
+             force_mask[size_t(z) * size_t(NG) + size_t(ng)] = force_word;
++            if (union_mask != nullptr)
++                union_mask[size_t(z) * size_t(NG) + size_t(ng)] =
++                    act_word | force_word;
+         }
+     }
+     return local_err;
+@@ -390,8 +393,9 @@
+     const uint8_t* __restrict__ scales, const uint32_t* __restrict__ force_static,
+     const CompactRouteTable* __restrict__ route, float* __restrict__ mid,
+     uint32_t* __restrict__ active_mask, uint32_t* __restrict__ force_mask,
+-    uint32_t* __restrict__ err_flag, uint32_t M, uint32_t N, uint32_t K,
+-    uint32_t top_k, uint32_t num_experts, uint32_t U, float2* s_lut) {
++    uint32_t* __restrict__ union_mask, uint32_t* __restrict__ err_flag, uint32_t M,
++    uint32_t N, uint32_t K, uint32_t top_k, uint32_t num_experts, uint32_t U,
++    float2* s_lut) {
+     const uint32_t tid = threadIdx.x;
+     const uint32_t wave = tid >> 5u;
+     const uint32_t lane = tid & 31u;
+@@ -470,22 +474,22 @@
+         case 1u:
+             local_err = w1_run_task<1u, kFused>(
+                 z, ng, lane, nib_group, sc_group, force_e, x, tok, rows, mid,
+-                active_mask, force_mask, N, K, G, NG, s_lut);
++                active_mask, force_mask, union_mask, N, K, G, NG, s_lut);
+             break;
+         case 2u:
+             local_err = w1_run_task<2u, kFused>(
+                 z, ng, lane, nib_group, sc_group, force_e, x, tok, rows, mid,
+-                active_mask, force_mask, N, K, G, NG, s_lut);
++                active_mask, force_mask, union_mask, N, K, G, NG, s_lut);
+             break;
+         case 3u:
+             local_err = w1_run_task<3u, kFused>(
+                 z, ng, lane, nib_group, sc_group, force_e, x, tok, rows, mid,
+-                active_mask, force_mask, N, K, G, NG, s_lut);
++                active_mask, force_mask, union_mask, N, K, G, NG, s_lut);
+             break;
+         case 4u:
+             local_err = w1_run_task<4u, kFused>(
+                 z, ng, lane, nib_group, sc_group, force_e, x, tok, rows, mid,
+-                active_mask, force_mask, N, K, G, NG, s_lut);
++                active_mask, force_mask, union_mask, N, K, G, NG, s_lut);
+             break;
+         default:
+             local_err |= kErrRouteTable;
+@@ -503,12 +507,12 @@
+     const uint8_t* __restrict__ scales, const uint32_t* __restrict__ force_static,
+     const CompactRouteTable* __restrict__ route, float* __restrict__ mid,
+     uint32_t* __restrict__ active_mask, uint32_t* __restrict__ force_mask,
+-    uint32_t* __restrict__ err_flag, uint32_t M, uint32_t N, uint32_t K,
+-    uint32_t top_k, uint32_t num_experts, uint32_t U) {
++    uint32_t* __restrict__ union_mask, uint32_t* __restrict__ err_flag, uint32_t M,
++    uint32_t N, uint32_t K, uint32_t top_k, uint32_t num_experts, uint32_t U) {
+     __shared__ __align__(8) float2 s_lut[kLutEntries];
+     w1_kernel_impl<true>(x, nibbles, scales, force_static, route, mid, active_mask,
+-                         force_mask, err_flag, M, N, K, top_k, num_experts, U,
+-                         s_lut);
++                         force_mask, union_mask, err_flag, M, N, K, top_k,
++                         num_experts, U, s_lut);
+ }
+ 
+ __launch_bounds__(kTileThreads)
+@@ -519,7 +523,8 @@
+     uint32_t K, uint32_t top_k, uint32_t num_experts, uint32_t U) {
+     __shared__ __align__(8) float2 s_lut[kLutEntries];
+     w1_kernel_impl<false>(x, nibbles, scales, nullptr, route, mid, nullptr, nullptr,
+-                          err_flag, M, N, K, top_k, num_experts, U, s_lut);
++                          nullptr, err_flag, M, N, K, top_k, num_experts, U,
++                          s_lut);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -652,8 +657,30 @@
+     const dim3 grid(gx == 0u ? 1u : gx, 1u, 1u);
+     hipLaunchKernelGGL(w1_relu2_fused_v3_kernel, grid, dim3(kTileThreads, 1u, 1u),
+                        0, stream, x, nibbles, scales, force_static, route, mid,
+-                       active_mask, force_mask, err_flag, M, N, K, top_k,
+-                       num_experts, U);
++                       active_mask, force_mask, nullptr, err_flag, M, N, K,
++                       top_k, num_experts, U);
++    return hipGetLastError();
++}
++
++// Bridge launch: additionally writes expert-union masks[z*G+ng]=active|force
++// (one extra lane0 store, no extra pass/launch). Host validates union size
++// U*NG uint32, 4 B alignment and non-overlap before calling.
++inline hipError_t w1_launch_fused_bridge(
++    const float* x, const uint8_t* nibbles, const uint8_t* scales,
++    const uint32_t* force_static, const CompactRouteTable* route, float* mid,
++    uint32_t* active_mask, uint32_t* force_mask, uint32_t* union_mask,
++    uint32_t* err_flag, uint32_t U, uint32_t M, uint32_t N, uint32_t K,
++    uint32_t top_k, uint32_t num_experts, hipStream_t stream = nullptr) {
++    if (U == 0u) return hipSuccess;
++    if (union_mask == nullptr || !is_ptr_aligned(union_mask, 4u))
++        return hipErrorInvalidValue;
++    const uint32_t ng = N / kMxfp4Block;
++    const uint32_t gx = ceil_div_u32(U * ng, kTileWaves);
++    const dim3 grid(gx == 0u ? 1u : gx, 1u, 1u);
++    hipLaunchKernelGGL(w1_relu2_fused_v3_kernel, grid, dim3(kTileThreads, 1u, 1u),
++                       0, stream, x, nibbles, scales, force_static, route, mid,
++                       active_mask, force_mask, union_mask, err_flag, M, N, K,
++                       top_k, num_experts, U);
+     return hipGetLastError();
+ }
+ 

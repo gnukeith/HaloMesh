@@ -1,0 +1,98 @@
+--- a/runtime/src/dspine2.cpp
++++ b/runtime/src/dspine2.cpp
+@@ -639,8 +639,16 @@
+         std::memcpy(&val, &raw, sizeof(val));
+     };
+ 
+-    thread_local std::vector<uint64_t> scratch(7u * cap);
+-    uint64_t *const K = scratch.data();
++    // K: 3*cap inputs, KEEP: cap winners, BND: up to 3*cap boundary keys.
++    // Bounded call-scoped selection scratch; wipe the full region on every exit
++    // including early exceptional returns and unwind. No persistent selection keys.
++    uint64_t scratch[7u * cap];
++    struct WipeGuard {
++        uint64_t *keys;
++        size_t bytes;
++        ~WipeGuard() { explicit_bzero(keys, bytes); }
++    } wipe{scratch, sizeof(scratch)};
++    uint64_t *const K = scratch;
+     uint64_t *const KEEP = K + 3u * cap;
+     uint64_t *const BND = KEEP + cap;
+ 
+@@ -660,7 +668,10 @@
+                 uint32_t raw = 0;
+                 std::memcpy(&raw, &vals[i], sizeof(raw));
+                 const uint32_t id = ids[i];
+-                exceptional |= (id >> 31) | uint32_t((raw & 0x7f800000u) == 0x7f800000u);
++                const uint32_t exp = raw & 0x7f800000u;
++                const uint32_t mant = raw & 0x007fffffu;
++                exceptional |= (id >> 31) | uint32_t(exp == 0x7f800000u) |
++                               uint32_t(exp == 0u && mant != 0u);
+                 const uint32_t nz = (raw == 0x80000000u) ? 1u : 0u;
+                 const uint32_t desc =
+                     (raw ^ (0x7fffffffu & (0u - ((raw >> 31) ^ 1u)))) ^ (0u - nz);
+@@ -668,6 +679,8 @@
+             }
+         }
+         // Preserve the compiler's isfinite exception behavior and sentinel short circuit.
++        // Finite subnormals also take the generic path so the actual isfinite slow path
++        // sets (or preserves) the host denormal-operand status identically on each toolchain.
+         if (exceptional) return r;
+ 
+         std::memset(hist, 0, sizeof(hist));
+@@ -788,6 +801,33 @@
+     thread_local std::vector<uint64_t> keep_buf;
+     thread_local std::vector<uint64_t> tmp_buf;
+     thread_local std::vector<uint64_t> bnd_buf;
++    // Keep V's thread-local scratch ownership/capacity reuse, but track and wipe
++    // every written key slot on normal return and unwind so none persist. Bytes
++    // beyond the high-water marks were never written by this or prior wiped calls.
++    struct TlsWipeGuard {
++        std::vector<uint64_t> &keys;
++        std::vector<uint64_t> &keep_buf;
++        std::vector<uint64_t> &tmp_buf;
++        std::vector<uint64_t> &bnd_buf;
++        size_t keys_used = 0, keep_used = 0, tmp_used = 0, bnd_used = 0;
++        void note() {
++            keys_used = std::max(keys_used, keys.size());
++            keep_used = std::max(keep_used, keep_buf.size());
++            tmp_used = std::max(tmp_used, tmp_buf.size());
++            bnd_used = std::max(bnd_used, bnd_buf.size());
++        }
++        ~TlsWipeGuard() {
++            note();
++            if (keys_used) explicit_bzero(keys.data(), keys_used * sizeof(uint64_t));
++            if (keep_used) explicit_bzero(keep_buf.data(), keep_used * sizeof(uint64_t));
++            if (tmp_used) explicit_bzero(tmp_buf.data(), tmp_used * sizeof(uint64_t));
++            if (bnd_used) explicit_bzero(bnd_buf.data(), bnd_used * sizeof(uint64_t));
++            keys.clear();
++            keep_buf.clear();
++            tmp_buf.clear();
++            bnd_buf.clear();
++        }
++    } tls_wipe{keys, keep_buf, tmp_buf, bnd_buf};
+     const size_t max_in = 3u * size_t(k_per_rank);
+     if (keys.capacity() < max_in) keys.reserve(std::max<size_t>(max_in, 3u * kDspine2Pass1TopK));
+     if (keep_buf.capacity() < k_out) keep_buf.reserve(std::max<size_t>(k_out, kDspine2Pass1TopK));
+@@ -796,6 +836,7 @@
+ 
+     size_t hist[2048]; // Generic callers can supply more than UINT32_MAX keys across ranks.
+     for (uint32_t r = first; r < rows; r = merge_run(r + 1)) {
++        tls_wipe.note();
+         keys.clear();
+         bool high_id = false;
+         uint32_t or_id = 0u;
+@@ -822,6 +863,13 @@
+                 uint32_t id;
+             };
+             std::vector<Entry> fb;
++            struct FbWipeGuard {
++                std::vector<Entry> &entries;
++                ~FbWipeGuard() {
++                    if (!entries.empty())
++                        explicit_bzero(entries.data(), entries.size() * sizeof(Entry));
++                }
++            } fb_wipe{fb};
+             fb.reserve(max_in);
+             for (unsigned rank = 0; rank < 3u; ++rank) {
+                 const uint32_t *ids = rank_ids + size_t(rank) * stride + size_t(r) * k_per_rank;

@@ -1,0 +1,243 @@
+{
+ "residue": [
+  "block_reasons",
+  "callback_time_unaccounted",
+  "captured",
+  "captured_bytes",
+  "code",
+  "detail_frames",
+  "frames",
+  "last_agg_id",
+  "last_engine_steps",
+  "last_step_seq",
+  "message",
+  "performance_eligible",
+  "reported_bytes",
+  "reported_drop",
+  "reported_missing",
+  "severity",
+  "steps_without_telemetry_record",
+  "terminal",
+  "totals",
+  "unknown_records",
+  "unverified_partial"
+ ],
+ "probe": "zzz_probe_field_absent_from_reader",
+ "modes": [
+  "normal",
+  "throw"
+ ],
+ "summary": [
+  {
+   "mode": "normal",
+   "field": "block_reasons",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "callback_time_unaccounted",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "captured",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "captured_bytes",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "code",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "detail_frames",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "frames",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "last_agg_id",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "last_engine_steps",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "last_step_seq",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "message",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "performance_eligible",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "reported_bytes",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "reported_drop",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "reported_missing",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "severity",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "steps_without_telemetry_record",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "terminal",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "totals",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "unknown_records",
+   "hits": []
+  },
+  {
+   "mode": "normal",
+   "field": "unverified_partial",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "block_reasons",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "callback_time_unaccounted",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "captured",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "captured_bytes",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "code",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "detail_frames",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "frames",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "last_agg_id",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "last_engine_steps",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "last_step_seq",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "message",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "performance_eligible",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "reported_bytes",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "reported_drop",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "reported_missing",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "severity",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "steps_without_telemetry_record",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "terminal",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "totals",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "unknown_records",
+   "hits": []
+  },
+  {
+   "mode": "throw",
+   "field": "unverified_partial",
+   "hits": []
+  }
+ ],
+ "failures": []
+}

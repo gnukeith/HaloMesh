@@ -1,0 +1,151 @@
+--- a/consumer/validate_frames_v3.py
++++ b/consumer/validate_frames_v4.py
+@@ -1,8 +1,8 @@
+ #!/usr/bin/env python3
+ """Validate telemetry JSONL frames and aggregate protocol invariants.
+ 
+-Repaired consumer (mf3). Every d90 validation is retained; the 4096-byte
+-split-frame gate is enforced unchanged. Added, fail-closed checks cover:
++Repaired consumer (mf3, mf7 v3, d194 v4). Every d90 validation is retained; the
++4096-byte split-frame gate is enforced unchanged. Added, fail-closed checks cover:
+ missing terminator, missing summary, committed-vs-delivered accounting,
+ missing or duplicate slot/generation identities, overflow disclosure, chunk
+ regrouping, and invalid or truncated histories.
+@@ -10,18 +10,22 @@
+ Severity model
+   ERROR   structural impossibility or undisclosed defect: the history must not be used
+   LOSS    frames or aggregates are missing/dropped: the history is incomplete
+-  UNKNOWN a quantity this history cannot supply; it is never reported as zero
++  UNKNOWN a quantity this history cannot supply; it is never reported as zero,
++          never downgrades the telemetry verdict, and blocks performance eligibility
+   GAP     cannot be proven from the frames alone (reported, never silently passed)
+ 
+-verdict is "errors" > "loss" > "unknown" > "clean". "clean" now means the history
+-is valid AND every count it reports is measured; a record whose commits no frame
+-supplies, or an engine step that emitted no record, makes the verdict "unknown".
+-Exit status is 1 unless the verdict is "clean"; --allow-loss relaxes only a
+-disclosed LOSS, never an ERROR or an UNKNOWN. `eligibility` is reported
+-separately: an accounted failure leaves the capture valid and blocks performance
+-qualification.
++verdict is "errors" > "loss" > "clean" and describes the telemetry history only.
++A failed or cancelled record whose commits no frame supplies, or an engine step
++that emitted no record, stays reported as UNKNOWN and its accounting stays null:
++clean telemetry is not task success and not performance eligibility. `task_success`
++is always unknown (null) because no frame carries task completion; `eligibility`
++is reported separately, where an accounted failure or unknown quantity leaves the
++capture valid and blocks qualification. Exit status is 1 on any ERROR and on any
++LOSS unless --allow-loss; 0 otherwise (the telemetry gate, not a qualification gate).
++This reader implements v1 only: a v2 frame is a schema error, and a v1 frame or
++snapshot carrying an MF8 v2 key is refused instead of silently ignored.
+ 
+-Usage: validate_frames_v3.py FRAMES.jsonl [--final-snapshot SNAPSHOT.json]
++Usage: validate_frames_v4.py FRAMES.jsonl [--final-snapshot SNAPSHOT.json]
+                                      [--allow-loss] [--json REPORT.json]
+ """
+ import argparse
+@@ -57,6 +61,9 @@
+     "a step that emitted no record and made no callback leaves no trace in v1: an "
+     "unrecorded step is detectable only when the engine step counter advances past "
+     "the last step record, or when callback time exists that no step record accounts for",
++    "clean telemetry is not task success: no frame carries task completion, client "
++    "receipt or output content, and truncated output or reasoning-only caps cannot "
++    "establish it",
+ )
+ 
+ TOTALS = ("steps", "decode_steps", "decode_streams", "spec_streams", "plain_streams",
+@@ -68,6 +75,10 @@
+ DELIVERY = ("accepted", "refused", "suppressed", "unattempted")
+ RECORD_DELIVERY = tuple("delivered_" + k for k in DELIVERY)
+ HEALTH_FRAMES = ("step", "periodic", "drain", "aggregate_end")
++# MF8 producer schema v2 adds these keys (mf6c INTERFACE_F §3). This reader
++# implements v1 only, so a v1 frame or snapshot carrying one is refused, never
++# silently ignored (INTERFACE_F §2 and §5).
++V2_FRAME_KEYS = frozenset(("interrupted", "prefill", "observed", "accepted_uncommitted"))
+ 
+ # --- mf7: typed counts, unknown accounting, eligibility ----------------------
+ # Every count the producer writes is an unsigned integer. v2 guarded each read
+@@ -154,6 +165,33 @@
+     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+ 
+ 
++def v2_frame_keys(obj):
++    """Every MF8 v2 key reachable in a v1 frame (recursive; nothing skipped)."""
++    found = set()
++    if isinstance(obj, dict):
++        for key, value in obj.items():
++            if key in V2_FRAME_KEYS:
++                found.add(key)
++            found.update(v2_frame_keys(value))
++    elif isinstance(obj, list):
++        for value in obj:
++            found.update(v2_frame_keys(value))
++    return found
++
++
++def v2_snapshot_keys(obj):
++    """MF8 v2 snapshot counters: interrupted_*, prefill_*, *accepted_uncommitted."""
++    found = set()
++    if isinstance(obj, dict):
++        for key in obj:
++            if isinstance(key, str) and (
++                    key.startswith(("interrupted_", "prefill_"))
++                    or key == "accepted_uncommitted"
++                    or key.endswith("_accepted_uncommitted")):
++                found.add(key)
++    return found
++
++
+ def check_counts(obj, where, rep, nullable=frozenset()):
+     """A present count must be a uint, a present time a finite non-negative
+     number, a present flag a bool. Nothing is skipped: an unusable value is a
+@@ -363,6 +401,12 @@
+ def check_common(lineno, obj, rep):
+     if obj.get("schema") != SCHEMA:
+         rep.error("bad_schema", f"line {lineno}: bad schema {obj.get('schema')!r}")
++    else:
++        v2 = v2_frame_keys(obj)
++        if v2:
++            rep.error("v2_key_on_v1",
++                      f"line {lineno}: v1 frame carries reader-unknown MF8 v2 key(s) "
++                      f"{sorted(v2)}; refusing instead of ignoring them")
+     if obj.get("rank") != 0:
+         rep.error("bad_rank", f"line {lineno}: rank != 0")
+     run = obj.get("run")
+@@ -1197,6 +1241,12 @@
+ 
+ def check_snapshot(run, snap, frames, terminal, state, rep):
+     """Out-of-band evidence: the producer's own final diagnostic snapshot."""
++    if isinstance(snap, dict):
++        v2 = v2_snapshot_keys(snap)
++        if v2:
++            rep.error("v2_key_on_v1_snapshot",
++                      f"snapshot carries reader-unknown MF8 v2 key(s) {sorted(v2)}; "
++                      f"refusing instead of ignoring them")
+     if snap.get("schema") != FINAL_SCHEMA:
+         rep.error("snapshot_schema", f"snapshot schema {snap.get('schema')!r} is not {FINAL_SCHEMA}")
+         return
+@@ -1484,8 +1534,6 @@
+         verdict = "errors"
+     elif losses:
+         verdict = "loss"
+-    elif unknowns:
+-        verdict = "unknown"
+     else:
+         verdict = "clean"
+     exit_code = 0 if verdict == "clean" else 1
+@@ -1512,6 +1560,7 @@
+           f"unknown_findings={unknowns} gaps={gaps}")
+     print("verdict=" + verdict)
+     print("capture_validity=" + capture_validity)
++    print("task_success=unknown")
+     print("performance_eligible=" + ("true" if elig["performance_eligible"] else "false"))
+     for reason in elig["block_reasons"]:
+         print(f"  BLOCK [{reason['code']}] {reason['message']}")
+@@ -1523,6 +1572,7 @@
+                        "validation_errors": errors, "loss_findings": losses,
+                        "unknown_findings": unknowns, "gaps": gaps,
+                        "verdict": verdict, "capture_validity": capture_validity,
++                       "task_success": None,
+                        "eligibility": elig,
+                        "cannot_be_proven_from_frames": list(UNPROVEN)}, fh, indent=1)
+     return exit_code

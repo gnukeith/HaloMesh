@@ -1,0 +1,352 @@
+--- a/src/md1_controller.py
++++ b/src/md1_controller.py
+@@ -245,6 +245,29 @@
+     if not gates["identity"]:
+         problems.append("arm tree sha256 does not match the pinned tree for this arm")
+ 
++    declared_hist_tokens = declared.get("history_tokens")
++    history_declared_ok = (
++        isinstance(declared_hist_tokens, list)
++        and len(declared_hist_tokens) == n_streams
++        and all(type(h) is int and h > 0 for h in declared_hist_tokens))
++    hist_iter = declared_hist_tokens if history_declared_ok else []
++    if not history_declared_ok:
++        problems.append("declared history_tokens must be one positive integer per stream")
++
++    raw_history_ids = run.get("history_ids")
++    raw_seeds = run.get("seeds")
++    raw_cache_keys = run.get("cache_keys")
++    history_ids = list(raw_history_ids) if isinstance(raw_history_ids, list) else []
++    seeds = list(raw_seeds) if isinstance(raw_seeds, list) else []
++    declared_cache_keys = list(raw_cache_keys) if isinstance(raw_cache_keys, list) else []
++    identities_ok = (
++        len(history_ids) == n_streams and len(set(history_ids)) == n_streams
++        and all(isinstance(x, str) and x for x in history_ids)
++        and len(seeds) == n_streams and len(set(seeds)) == n_streams
++        and all(type(x) is int for x in seeds))
++    if not identities_ok:
++        problems.append("arm must hold one unique history id and seed per stream")
++
+     domains = sorted({e["domain"] for e in events})
+     gates["single_domain"] = len(domains) == 1
+     if not gates["single_domain"]:
+@@ -258,12 +281,12 @@
+ 
+     # headroom
+     headroom_ok = True
+-    for h in declared["history_tokens"]:
++    for h in hist_iter:
+         if h + declared["reserve_tokens"] + declared["speculative_tokens"] > LIMIT_POSITIONS:
+             headroom_ok = False
+             problems.append("history %d + reserve + speculative exceeds %d positions"
+                             % (h, LIMIT_POSITIONS))
+-    primary_history = all(h >= PRIMARY_HISTORY_TOKENS for h in declared["history_tokens"])
++    primary_history = bool(hist_iter) and all(h >= PRIMARY_HISTORY_TOKENS for h in hist_iter)
+ 
+     # token accounting
+     commits = {}
+@@ -302,6 +325,40 @@
+         problems.append("target token counted more than once: %d duplicates" % len(dup_tokens))
+     gates["token_accounting"] = accounting
+ 
++    prefill_rows = []
++    prefill_evidence_ok = True
++    prefill_consistent_ok = True
++    for i in range(n_streams):
++        begins = [e for e in events
++                  if e.get("stream") == i and e.get("kind") == "prefill_begin"]
++        ends = [e for e in events
++                if e.get("stream") == i and e.get("kind") == "prefill_end"]
++        if len(begins) != 1 or len(ends) != 1:
++            prefill_evidence_ok = False
++            prefill_consistent_ok = False
++            problems.append("stream %d requires exactly one prefill_begin and one prefill_end" % i)
++            prefill_rows.append(None)
++            continue
++        b_in = begins[0].get("input_count")
++        e_in = ends[0].get("input_count")
++        reused = ends[0].get("reused")
++        executed = ends[0].get("executed")
++        if not all(type(v) is int and v >= 0 for v in (b_in, e_in, reused, executed)):
++            prefill_evidence_ok = False
++            prefill_consistent_ok = False
++            problems.append("stream %d prefill counts are absent or not nonnegative integers" % i)
++            prefill_rows.append(None)
++            continue
++        declared_h = hist_iter[i] if history_declared_ok else None
++        row_ok = (declared_h is not None and b_in == declared_h and e_in == declared_h
++                  and reused + executed == e_in)
++        if not row_ok:
++            prefill_consistent_ok = False
++            problems.append("stream %d prefill input/reused/executed do not match its declared history" % i)
++        prefill_rows.append({"stream": i, "declared": declared_h,
++                             "input_count": b_in, "reused": reused,
++                             "executed": executed})
++
+     # steps
+     step_bounds = {}
+     for e in events:
+@@ -410,8 +467,13 @@
+ 
+     gates["headroom"] = headroom_ok
+     gates["floor"] = floor_ok
+-    gates["evidence_complete"] = evidence_complete and gates["required_fields"] \
+-        and gates["single_domain"]
++    gates["history_declared"] = history_declared_ok
++    gates["history_identities"] = identities_ok
++    gates["prefill_evidence"] = prefill_evidence_ok
++    gates["prefill_counts"] = prefill_consistent_ok and prefill_evidence_ok
++    gates["primary_history"] = (not bool(declared.get("primary"))) or primary_history
++    gates["evidence_complete"] = (evidence_complete and gates["required_fields"]
++                                  and gates["single_domain"] and prefill_evidence_ok)
+ 
+     restores = [e for e in events if e["kind"] == "restore"]
+     failed = [e for e in restores if e.get("status") != "ok"]
+@@ -424,6 +486,14 @@
+                      if e["kind"] in ("prefix_lookup", "restore")})
+     cache_keys = sorted({e["key"] for e in events
+                          if e["kind"] in ("prefix_lookup", "restore")})
++    declared_cache_ok = (
++        len(declared_cache_keys) == n_streams
++        and len(set(declared_cache_keys)) == n_streams
++        and all(isinstance(k, str) and k for k in declared_cache_keys))
++    cache_identities_ok = declared_cache_ok and sorted(declared_cache_keys) == cache_keys
++    if not cache_identities_ok:
++        problems.append("arm must declare one unique cache key per stream matching its events")
++    gates["cache_identities"] = cache_identities_ok
+     gates["single_epoch"] = len(epochs) == 1 and epochs == [run["cache_epoch"]]
+     if not gates["single_epoch"]:
+         problems.append("arm cache epochs %s do not match the declared epoch %s"
+@@ -440,7 +510,10 @@
+         status = "failed"
+     elif not (gates["identity"] and gates["headroom"] and gates["token_accounting"]
+               and gates["within_declared_duration"] and gates["single_epoch"]
+-              and gates["every_step_commits"] and gates["has_steps"]):
++              and gates["every_step_commits"] and gates["has_steps"]
++              and gates["history_declared"] and gates["history_identities"]
++              and gates["cache_identities"] and gates["primary_history"]
++              and (not gates["prefill_evidence"] or gates["prefill_counts"])):
+         status = "invalid"
+     elif not gates["evidence_complete"]:
+         status = "incomplete"
+@@ -462,8 +535,12 @@
+         "commits_per_step": commits_per_step,
+         "total_step_time_ns": total_step_time,
+         "streams": streams_out,
+-        "history_ids": list(run["history_ids"]),
+-        "seeds": list(run["seeds"]),
++        "history_ids": history_ids,
++        "seeds": seeds,
++        "declared_history_tokens": list(declared_hist_tokens)
++        if history_declared_ok else None,
++        "declared_streams": n_streams,
++        "prefill_counts": prefill_rows,
+         "cache_keys": cache_keys,
+         "cache_epoch": run["cache_epoch"],
+         "declared_duration_ns": declared["duration_ns"],
+@@ -478,6 +555,20 @@
+ # comparison
+ # --------------------------------------------------------------------------
+ 
++def _arm_upper_bound(profile):
++    """Conservative upper bound of one fixture arm's declared duration in ns."""
++    p = dict(fx.DEFAULT_PROFILE)
++    p.update(profile or {})
++    max_period = (p["base_period_ns"] * (10_000 + p["period_jitter_bp"])) // 10_000
++    steps = p["steps"]
++    if p.get("violation") == "stall":
++        steps += 40 * 24
++    bound = 3_000_000 + p["prefill_ns"] + 1_000 + steps * max_period + 1_000
++    if p.get("violation") == "overrun":
++        bound += 5_000_000_000
++    return bound
++
++
+ def build_pair(manifest, rules, candidate_arm, pair, candidate_profile,
+                interruption_ns, negative=False):
+     orig = manifest["original"]
+@@ -501,7 +592,9 @@
+     else:
+         first, second = cand_run, base_run
+ 
+-    offset = 0
++    max_arm_ns = max(_arm_upper_bound({}), _arm_upper_bound(candidate_profile))
++    layout_gap = interruption_ns if type(interruption_ns) is int and interruption_ns > 0 else 0
++    offset = pair * (2 * max_arm_ns + 2 * layout_gap)
+     placed = []
+     for run in (first, second):
+         for e in run["events"]:
+@@ -517,51 +610,111 @@
+ 
+ def pair_result(pair, order, base, cand, interruption_ns):
+     """Pair-level gates and the c/(b*r) metric over two already analysed arms."""
+-    gates, problems = {}, []
++    gates, pair_problems = {}, []
++    expected_order = "AB" if pair % 2 == 0 else "BA"
++    gates["order_schedule"] = order == expected_order
++    if not gates["order_schedule"]:
++        pair_problems.append("pair %d order %r does not match the frozen order schedule %r"
++                             % (pair, order, expected_order))
++
++    base_hids = list(base.get("history_ids", []))
++    cand_hids = list(cand.get("history_ids", []))
++    base_seeds = list(base.get("seeds", []))
++    cand_seeds = list(cand.get("seeds", []))
++    base_streams = base.get("declared_streams", len(base_hids))
++    cand_streams = cand.get("declared_streams", len(cand_hids))
+     gates["independent_histories"] = (
+-        not (set(base["history_ids"]) & set(cand["history_ids"]))
+-        and not (set(base["seeds"]) & set(cand["seeds"])))
++        base_streams == cand_streams
++        and len(base_hids) == base_streams == len(set(base_hids))
++        and len(cand_hids) == cand_streams == len(set(cand_hids))
++        and len(base_seeds) == base_streams == len(set(base_seeds))
++        and len(cand_seeds) == cand_streams == len(set(cand_seeds))
++        and not (set(base_hids) & set(cand_hids))
++        and not (set(base_seeds) & set(cand_seeds)))
+     if not gates["independent_histories"]:
+-        problems.append("arms share history ids or seeds")
++        pair_problems.append("arms share history ids or seeds, or history counts do not match streams")
+ 
++    base_cache = list(base.get("cache_keys", []))
++    cand_cache = list(cand.get("cache_keys", []))
+     gates["cache_separation"] = (
+-        not (set(base["cache_keys"]) & set(cand["cache_keys"]))
+-        and base["cache_epoch"] != cand["cache_epoch"])
++        base_streams == cand_streams
++        and len(base_cache) == base_streams and len(cand_cache) == cand_streams
++        and not (set(base_cache) & set(cand_cache))
++        and base.get("cache_epoch") != cand.get("cache_epoch"))
+     if not gates["cache_separation"]:
+-        problems.append("arms share cache keys or cache epoch")
++        pair_problems.append("arms share cache keys or cache epoch")
+ 
++    def history_signature(rows):
++        if not isinstance(rows, list):
++            return None
++        out = []
++        for r in rows:
++            if not isinstance(r, dict):
++                return None
++            out.append((r.get("stream"), r.get("declared"), r.get("input_count"),
++                        r.get("reused"), r.get("executed")))
++        return out
++
++    base_hist = base.get("declared_history_tokens")
++    cand_hist = cand.get("declared_history_tokens")
++    base_sig = history_signature(base.get("prefill_counts"))
++    cand_sig = history_signature(cand.get("prefill_counts"))
++    gates["history_counts"] = (
++        base_streams == cand_streams
++        and base_hist is not None and base_hist == cand_hist
++        and base_sig is not None and base_sig == cand_sig)
++    if not gates["history_counts"]:
++        pair_problems.append("arms do not match on declared history or prefill input/reused/executed counts")
++
+     a_lo, a_hi = base["min_event_ns"], base["max_event_ns"]
+     b_lo, b_hi = cand["min_event_ns"], cand["max_event_ns"]
+-    if a_lo <= b_lo:
++    if order == "AB":
+         observed_gap = b_lo - a_hi
+-    else:
++    elif order == "BA":
+         observed_gap = a_lo - b_hi
+-    gates["no_overlap"] = observed_gap >= 0
++    else:
++        observed_gap = (b_lo - a_hi) if a_lo <= b_lo else (a_lo - b_hi)
++    gates["no_overlap"] = order in ("AB", "BA") and observed_gap >= 0
+     if not gates["no_overlap"]:
+-        problems.append("observed arm event extents overlap")
+-    gates["interruption"] = interruption_ns > 0 and observed_gap >= interruption_ns
++        pair_problems.append("observed arm event extents overlap or are out of order")
++    gates["interruption"] = (type(interruption_ns) is int and interruption_ns > 0
++                             and gates["no_overlap"]
++                             and observed_gap >= interruption_ns)
+     if not gates["interruption"]:
+-        problems.append("observed gap %d ns is below the declared interruption %d ns"
+-                        % (observed_gap, interruption_ns))
++        pair_problems.append("observed gap %d ns is below the declared interruption %d ns"
++                             % (observed_gap, interruption_ns))
+ 
+-    problems = list(base["problems"]) + list(cand["problems"]) + problems
++    problems = list(base["problems"]) + list(cand["problems"]) + pair_problems
+ 
+-    if base["status"] == "ok" and cand["status"] == "ok":
+-        b = base["commits_per_step"]
+-        c = cand["commits_per_step"]
+-        r = cand["total_step_time_ns"] / base["total_step_time_ns"]
+-        ratio = c / (b * r)
+-        log_ratio = math.log(ratio)
+-        pair_status = "ok"
+-    elif "failed" in (base["status"], cand["status"]):
++    base_ok = base["status"] == "ok"
++    cand_ok = cand["status"] == "ok"
++    if "failed" in (base["status"], cand["status"]) or \
++            "invalid" in (base["status"], cand["status"]):
+         ratio = log_ratio = None
+         pair_status = "invalid"
+-    elif "invalid" in (base["status"], cand["status"]):
++    elif not (base_ok and cand_ok):
+         ratio = log_ratio = None
++        pair_status = "incomplete"
++    elif not all(gates.values()):
++        ratio = log_ratio = None
+         pair_status = "invalid"
+     else:
+-        ratio = log_ratio = None
+-        pair_status = "incomplete"
++        b = base["commits_per_step"]
++        c = cand["commits_per_step"]
++        base_time = base["total_step_time_ns"]
++        cand_time = cand["total_step_time_ns"]
++        if not base_time or not cand_time or not b or not c:
++            ratio = log_ratio = None
++            pair_status = "invalid"
++        else:
++            r = cand_time / base_time
++            ratio = c / (b * r)
++            if not math.isfinite(ratio) or ratio <= 0:
++                ratio = log_ratio = None
++                pair_status = "invalid"
++            else:
++                log_ratio = math.log(ratio)
++                pair_status = "ok"
+ 
+     return {
+         "pair": pair,
+@@ -645,6 +798,20 @@
+     th = rules["thresholds"]
+     balance_ok = balance == rules["plan"]["required_order_balance"]
+ 
++    inter_pair_problems = []
++    prev_hi = None
++    for idx, res in enumerate(results):
++        lo = min(res["baseline"]["min_event_ns"], res["candidate"]["min_event_ns"])
++        hi = max(res["baseline"]["max_event_ns"], res["candidate"]["max_event_ns"])
++        if prev_hi is not None:
++            gap = lo - prev_hi
++            if not (type(interruption_ns) is int and interruption_ns > 0
++                    and gap >= interruption_ns):
++                inter_pair_problems.append(
++                    "pairs %d and %d are separated by %d ns, below the declared interruption %d ns"
++                    % (idx - 1, idx, gap, interruption_ns))
++        prev_hi = hi
++
+     usable = [r for r in results if r["status"] == "ok"]
+     incomplete = [r for r in results if r["status"] == "incomplete"]
+     invalid = [r for r in results if r["status"] == "invalid"]
+@@ -661,9 +828,14 @@
+     direction = None
+     if not balance_ok:
+         outcome, reason = "void", "pair order balance does not match the frozen plan"
++    elif inter_pair_problems:
++        outcome, reason = "inconclusive", inter_pair_problems[0]
+     elif len(incomplete) > th["max_incomplete_pairs"]:
+         outcome = "inconclusive"
+         reason = "%d incomplete pairs exceed the frozen limit" % len(incomplete)
++    elif len(invalid) > th["max_incomplete_pairs"]:
++        outcome = "inconclusive"
++        reason = "%d invalid pairs exceed the frozen limit" % len(invalid)
+     elif len(usable) < th["required_agreement_of"]:
+         outcome = "inconclusive"
+         reason = ("only %d of %d pairs are usable; %d incomplete, %d invalid"

@@ -1,0 +1,323 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -1798,6 +1798,10 @@
+         return yoco_cone_begin(layer, end);
+     }
+     Spans spans(unsigned layer, unsigned base, unsigned count) const;
++    // Layer 20 source/query split: kv_only rows only produce its window and
++    // global KV/index pages; full rows also produce query, attention, FFN and
++    // residual state for layer 21+ endpoints. All batch rows are covered.
++    Spans layer20(unsigned base, unsigned count) const;
+     // True when no compact index source will index step rows [row, row+count),
+     // so the candidate blocks layer 20 writes for them have no reader this step.
+     bool late_dead(unsigned row, unsigned count) const;
+@@ -1998,7 +2002,8 @@
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+                                       OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false,
+-                                      bool long_attn = false, const YocoPlan *yoco = nullptr);
++                                      bool long_attn = false, const YocoPlan *yoco = nullptr,
++                                      bool query_only = false, const uint8_t *packed_rows = nullptr);
+ 
+ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
+ bool engine_release_fabric(Engine &e);
+--- a/runtime/src/schedule.cpp
++++ b/runtime/src/schedule.cpp
+@@ -98,6 +98,31 @@
+     return out;
+ }
+ 
++// Layer 20 is a KV/index source for every later layer. Its global pages and
++// window KV cover all rows, while its hidden output is only read by layer 21's
++// processed rows [max(0, begin(21,E)-(kWindow-1)), E) for each endpoint.
++YocoPlan::Spans YocoPlan::layer20(unsigned base, unsigned count) const {
++    Spans out;
++    if (!active()) {
++        out.add(base,base+count,false);
++        return out;
++    }
++    unsigned cursor = p0+base, last = cursor+count;
++    for (unsigned i = 0; i < size && cursor < last; ++i) {
++        const unsigned end = std::min(last,endpoints[i]);
++        if (end <= cursor) continue;
++        const unsigned full = begin(kCandidateLayer+1,endpoints[i]);
++        const unsigned live = full ? full-(kWindow-1) : 0;
++        const unsigned first = std::max(cursor,live);
++        if (first >= end) continue;
++        if (cursor < first) out.add(cursor-p0,first-p0,true);
++        out.add(first-p0,end-p0,false);
++        cursor = end;
++    }
++    if (cursor < last) out.add(cursor-p0,last-p0,true);
++    return out;
++}
++
+ YocoPlan::Spans YocoPlan::seeds(unsigned rows) const {
+     constexpr unsigned block = 64;
+     Spans out;
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -1047,6 +1047,68 @@
+     return HM_ENGINE_OK;
+ }
+ 
++// Layer 20 is a KV/index source for every later layer. Every old row still
++// needs its window KV, compressor/global KV pages and index keys; only its
++// query/attention/FFN/residual output is restricted to rows later layers
++// consume. Run the source over the full batch to keep original shapes.
++static hm_engine_status_t do_layer20_source(Engine &e, ModelWeights::LayerW &L, int layer,
++        uint32_t rows, const uint16_t *x_norm, std::span<const Run> runs, uint32_t base,
++        ProjectionSlice slice) {
++    if (layer != kCandidateLayer || compress_ratio(layer) != 1 || !is_kv_source(layer) ||
++        !is_index_source(layer) || runs.size() != 1 || runs.front().row0 != 0 ||
++        runs.front().count != rows) return HM_ENGINE_E_PROTOCOL;
++    const Run &run = runs.front();
++    const uint32_t p0 = run.p0;
++    const int slot = run.seqslot;
++    if (slot < 0 || slot >= kMaxSeqSlots || !e.slot_seq[slot]) return HM_ENGINE_E_PROTOCOL;
++    SeqState *seq = e.slot_seq[slot];
++    if (!slice.original) slice.original = rows;
++    hm_context ctx = ctx_of(e);
++    hm_engine_status_t st = gather_topk(e,L.wkv,L.wkv_fp8 ? &L.wkv_scale : nullptr,x_norm,
++                                        rows,e.kv_full,kKVDim,ShardSplit::Kv,slice.original);
++    if (st != HM_ENGINE_OK) return st;
++    st = pack_window(e,L,layer,base,rows);
++    if (st != HM_ENGINE_OK) return st;
++    st = project_compressor(e,L,x_norm,runs,1);
++    if (st != HM_ENGINE_OK) return st;
++    if (e.owner) {
++        st = cache_boundary(e,layer);
++        if (st != HM_ENGINE_OK) return st;
++    }
++    if (hm_compress(ctx,e.comp_in,nullptr,bf_ptr(L.comp_norm),
++                    reinterpret_cast<hm_bf16 *>(e.comp_latent),rows,1,1e-20f) != HM_OK)
++        return HM_ENGINE_E_HIP;
++    const uint32_t gcount = rows;
++    ops::fill_group_bounds(p0,1,gcount,e.group_last_dev,e.group_start_dev);
++    const auto prompt = prompt_projection(e,base);
++    st = linear_bf16_to_bf16(e,e.comp_latent,L.idx_wk,nullptr,gcount,e.comp_key,
++                             prompt.original);
++    if (st != HM_ENGINE_OK) return st;
++    if (hm_rmsnorm_bf16(ctx,reinterpret_cast<hm_bf16 *>(e.comp_key),bf_ptr(L.idx_k_norm),
++                        reinterpret_cast<hm_bf16 *>(e.comp_key),gcount,kIndexDim,1e-20f) != HM_OK)
++        return HM_ENGINE_E_HIP;
++    ops::rope_apply(e.comp_key,e.group_start_dev,gcount,kIndexDim,kRopeDim,layer,0);
++    ops::rope_apply(e.comp_latent,e.group_start_dev,gcount,kKVDim,kRopeDim,layer,0);
++    st = ensure_pages(e,*seq,p0,rows);
++    if (st != HM_ENGINE_OK) return st;
++    if (e.dfly_global_kv) ops::dfly_global_kv_store(e,uint32_t(slot),gcount,false);
++    const uint32_t src = uint32_t(source_enum(layer));
++    for (uint32_t g0 = 0; g0 < gcount; g0 += kSeqPageTableTmpRows) {
++        const uint32_t chunk = std::min<uint32_t>(kSeqPageTableTmpRows,gcount-g0);
++        ops::table_fill_rows(e.seq_page_table_tmp,
++                             e.page_table_dev + size_t(slot)*kPageTableStride,
++                             chunk,kPageTableStride,ops::used_pages(p0+rows));
++        hm_kv_pages pages{e.kv_pages,e.seq_page_table_tmp,uint32_t(kPageTableStride),
++                          e.kv_page_slot_count,src};
++        if (hm_kv_pack_pages(ctx,pages,e.group_last_dev+g0,
++                             reinterpret_cast<const hm_bf16 *>(e.comp_latent)+size_t(g0)*kKVDim,
++                             reinterpret_cast<const hm_bf16 *>(e.comp_key)+size_t(g0)*kIndexDim,
++                             chunk) != HM_OK)
++            return HM_ENGINE_E_HIP;
++    }
++    return HM_ENGINE_OK;
++}
++
+ static inline int ext_draft_pick_stage(const ModelWeights &w, int layer) {
+     if (w.dfly && (layer == 28 || layer == 32 || layer == 36)) return (layer - 28) / 4;
+     if (w.dspine2 && (layer == 36 || layer == 32)) return layer == 36 ? 0 : 1;
+@@ -1058,7 +1120,8 @@
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+                                       OutputReduction *reserved, ProjectionSlice slice, bool second,
+-                                      bool long_attn, const YocoPlan *yoco) {
++                                      bool long_attn, const YocoPlan *yoco, bool query_only,
++                                      const uint8_t *packed_rows) {
+     if (!slice.original) slice.original = rows;
+     bool graph = reserved != nullptr;
+     hm_context ctx = ctx_of(e);
+@@ -1072,6 +1135,7 @@
+     const bool paired = e.pair_qkv && slice.original <= 16 && L.wq_a.replicated && L.wkv.replicated &&
+                         L.wq_a.dtype == DType::BF16 && L.wkv.dtype == DType::BF16 &&
+                         L.wq_a.is_zip3 == L.wkv.is_zip3;
++    if (query_only && (paired || layer != kCandidateLayer)) return HM_ENGINE_E_PROTOCOL;
+     hm_engine_status_t st = HM_ENGINE_OK;
+     if (paired && e.tier1_fusions) {
+         if (L.wq_a.rows != kQLora || L.wkv.rows != kKVDim ||
+@@ -1113,13 +1177,15 @@
+                                  e.q_buf,slice.original);
+         if (st != HM_ENGINE_OK) return st;
+         /* shared 512-d latent KV + window packed copy */
+-        if (!paired) {
+-            st = gather_topk(e,L.wkv,L.wkv_fp8 ? &L.wkv_scale : nullptr,x_norm,rows,
+-                             e.kv_full,kKVDim,ShardSplit::Kv,slice.original);
++        if (!query_only) {
++            if (!paired) {
++                st = gather_topk(e,L.wkv,L.wkv_fp8 ? &L.wkv_scale : nullptr,x_norm,rows,
++                                 e.kv_full,kKVDim,ShardSplit::Kv,slice.original);
++                if (st != HM_ENGINE_OK) return st;
++            }
++            st = pack_window(e,L,layer,base,rows);
+             if (st != HM_ENGINE_OK) return st;
+         }
+-        st = pack_window(e,L,layer,base,rows);
+-        if (st != HM_ENGINE_OK) return st;
+     }
+     /* indexer q/weights for source layers (only needed when any run exceeds kIndexTopK) */
+     bool need_idx_q = false;
+@@ -1144,11 +1210,11 @@
+         ops::scale_round_bf16_to_f32(tmp, 1.f / 64.f, e.index_weights, size_t(rows) * kIndexHeads);
+         ops::fill_index_lengths((e.row_pos_dev + base), uint32_t(cr), rows, e.index_lengths);
+     }
+-    if (kv_src) {
++    if (kv_src && !query_only) {
+         st = project_compressor(e,L,x_norm,runs,cr);
+         if (st != HM_ENGINE_OK) return st;
+     }
+-    if (e.owner) {
++    if (e.owner && !query_only) {
+         st = cache_boundary(e,layer);
+         if (st != HM_ENGINE_OK) return st;
+     }
+@@ -1167,6 +1233,7 @@
+             }
+         }
+     }
++    if (query_only && (graph || multi || runs.size() != 1)) return HM_ENGINE_E_PROTOCOL;
+     // A single descriptor layout is stable until the next index refresh.
+     // Other runs, partial batches and changing YOCO spans invalidate it.
+     const bool stable = e.kv_unpack_reuse && !graph &&
+@@ -1220,6 +1287,7 @@
+         uint32_t p0 = run.p0;
+         uint32_t cnt = run.count;
+         uint32_t r0 = run.row0;
++        const uint8_t *packed = packed_rows ? packed_rows : e.packed_qkv;
+         SeqState *seq = e.slot_seq[slot];
+         auto copy_prefix = [&](unsigned id, size_t offset, const void *source, size_t bytes) {
+             return hipMemcpyAsync(e.prefix_data(id)+offset, source, bytes, hipMemcpyDeviceToDevice,
+@@ -1243,7 +1311,7 @@
+             cnt > 1u && cnt <= kAttnBatchRows && total_width_est <= kSoloKvWidth &&
+             (total_width_est <= 2 * kAttnBatchRows || (stable && n_run_est <= cnt * kIndexTopK));
+         if (!graph && !defer_window_m1 && !defer_window_shared) {
+-            ops::window_build_temp(e.window_tmp, ring, e.packed_qkv + size_t(r0) * kWindowBytes,
++            ops::window_build_temp(e.window_tmp, ring, packed + size_t(r0) * kWindowBytes,
+                                    w_start, p0, cnt, save);
+             // At a page boundary the last 128 consecutive rows are in ring order.
+             for (auto [end,id] : seq->captures) {
+@@ -1252,14 +1320,14 @@
+                         e.window_tmp + size_t(end-kWindow-w_start)*kWindowBytes,
+                         kWindow*kWindowBytes)) return HM_ENGINE_E_HIP;
+             }
+-            ops::window_ring_update(ring, e.packed_qkv + size_t(r0) * kWindowBytes, p0, cnt);
++            ops::window_ring_update(ring, packed + size_t(r0) * kWindowBytes, p0, cnt);
+         }
+         uint32_t src_kind = src;
+         // Capture ceil(M/2) pairs. On even starts an odd last row has no
+         // partner yet, so decode_groups directs that pair to the scratch page.
+         unsigned gcount = !cr ? 0 : cr == 1 ? cnt :
+             graph ? (cnt+1)/2 : (p0+cnt)/2-p0/2;
+-        if (cr > 0 && kv_src) {
++        if (!query_only && cr > 0 && kv_src) {
+             if (cr == 1) {
+                 if (hm_compress(ctx, e.comp_in + r0*kKVDim, nullptr, bf_ptr(L.comp_norm),
+                                 reinterpret_cast<hm_bf16 *>(e.comp_latent), cnt, 1, 1e-20f) !=
+@@ -1295,7 +1363,7 @@
+             }
+         }
+         /* Completed-group bookkeeping: positions and index keys / pages. */
+-        if (gcount && kv_src) {
++        if (!query_only && gcount && kv_src) {
+             if (graph) ops::decode_groups(e,cr,gcount);
+             else ops::fill_group_bounds(p0,cr,gcount,e.group_last_dev,e.group_start_dev);
+             if (idx_src) {
+@@ -1396,12 +1464,12 @@
+             const auto *picks = n_run > kIndexTopK ? e.topk_pos + size_t(base+r0)*kIndexTopK : nullptr;
+             if (defer_window_shared) {
+                 st = ops::attention_kv_build_direct(
+-                    ring, e.packed_qkv + size_t(r0) * kWindowBytes, w_start, p0, cnt, save,
++                    ring, packed + size_t(r0) * kWindowBytes, w_start, p0, cnt, save,
+                     e.kv_pages, e.page_table_dev + size_t(slot) * kPageTableStride,
+                     e.kv_page_slot_count, src_kind, n_run, bank, map, reuse);
+                 if (st != HM_ENGINE_OK) return st;
+                 st = ops::ring_update_and_shared_indices(
+-                    ring, e.packed_qkv + size_t(r0) * kWindowBytes, p0, cnt, e.attn_idx_batch,
++                    ring, packed + size_t(r0) * kWindowBytes, p0, cnt, e.attn_idx_batch,
+                     e.row_pos_dev + base + r0, stride, w_start, win_span, uint32_t(cr), picks,
+                     map);
+                 if (st != HM_ENGINE_OK) return st;
+@@ -1492,7 +1560,7 @@
+                     : nullptr;
+                 if (defer_window_m1) {
+                     st = ops::decode_kv_prep_m1(
+-                        ring, e.packed_qkv + size_t(r) * kWindowBytes, win_start, pos, e.kv_pages,
++                        ring, packed + size_t(r) * kWindowBytes, win_start, pos, e.kv_pages,
+                         e.page_table_dev + size_t(slot) * kPageTableStride, e.kv_page_slot_count,
+                         src_kind, topk, topk_n, bank, map, reuse);
+                     if (st != HM_ENGINE_OK) return st;
+@@ -1916,8 +1984,35 @@
+         std::swap(batch.cur,batch.next);
+         batch.normalized = false;
+     }
++    const bool l20_source = layer == kCandidateLayer && yoco.active() && !e.pipe &&
++        !e.owner && shape < 0 && !e.cp_capture() && batch.used == 1 && batch.count &&
++        batch.storage[0].row0 == 0 &&
++        batch.storage[0].slot_index < e.plan.slots.size() &&
++        e.plan.slots[batch.storage[0].slot_index].kind == 1;
++    ProjectionSlice l20_slice{};
++    bool l20_split = false;
++    if (l20_source) {
++        l20_slice = prompt_shape(e,batch.start,batch.count,{batch.count,0});
++        // Paired QKV is a fused small-block path; leave it on the original path.
++        l20_split = l20_slice.original > 16u;
++    }
++    if (l20_split && !ffn) {
++        auto *cur = batch.cur + size_t(batch.start)*kHcDim;
++        auto *x = e.x_norm + size_t(batch.start)*kHidden;
++        if (!batch.normalized) {
++            auto *pre = e.hc_ffn24 + size_t(batch.start)*24;
++            auto st = ops::hc_pre_rmsnorm(cur,pre,24,bf_ptr(L.attn_norm),
++                                          batch.count,x);
++            if (st != HM_ENGINE_OK) return st;
++            batch.normalized = true;
++        }
++        std::span<const Run> all_runs(batch.storage.data(),batch.used);
++        auto st = do_layer20_source(e,L,layer,batch.count,x,all_runs,batch.start,l20_slice);
++        if (st != HM_ENGINE_OK) return st;
++    }
+     bool all_fused = true, any = false;
+-    const auto spans = yoco.spans(layer,batch.start,batch.count);
++    const auto spans = l20_split ? yoco.layer20(batch.start,batch.count)
++                                 : yoco.spans(layer,batch.start,batch.count);
+     for (const auto &part : spans) {
+         e.last_span = &part+1 == spans.end();
+         if (part.kv_only && ffn) continue;
+@@ -1931,6 +2026,18 @@
+             slice.count = n;
+             runs = {&slice,1};
+         }
++        if (l20_split && part.kv_only) {
++            // Source-only span: layer-20 global/window KV was written for the
++            // full batch. Advance the window ring in row order after any live
++            // spans before it; no query, FFN or residual is live here.
++            const Run &only = batch.storage.front();
++            auto *ring = e.window_ring +
++                ((size_t(only.seqslot)*kLayers + layer)*kWindow)*kWindowBytes;
++            const uint8_t *packed = e.packed_qkv +
++                size_t(base - batch.start)*kWindowBytes;
++            ops::window_ring_update(ring,packed,only.p0 + base - batch.start,n);
++            continue;
++        }
+         const auto source = prompt_shape(e,base,n,{batch.count,base-batch.start});
+         auto *cur = batch.cur+size_t(base)*kHcDim;
+         auto *next = batch.next+size_t(base)*kHcDim;
+@@ -1988,7 +2095,9 @@
+             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
+                                             !e.pipe && batch.start && e.plan.slots.size() == 1,
+-                                            long_attn,&yoco);
++                                            long_attn,&yoco,l20_split,
++                                            l20_split ? e.packed_qkv +
++                                                size_t(base - batch.start)*kWindowBytes : nullptr);
+         };
+         hm_engine_status_t st;
+         const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);

@@ -1,0 +1,264 @@
+{
+ "rows": [
+  {
+   "tag": "mf3suite_cancelled_failed",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 10,
+   "accounting_complete": false,
+   "codes": [
+    "unknown_record_counts"
+   ]
+  },
+  {
+   "tag": "mf3suite_combined",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 10,
+   "accounting_complete": false,
+   "codes": [
+    "unknown_record_counts"
+   ]
+  },
+  {
+   "tag": "mf3suite_patched_cancelled_failed",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 10,
+   "accounting_complete": false,
+   "codes": [
+    "unknown_record_counts"
+   ]
+  },
+  {
+   "tag": "mf3suite_patched_combined",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 10,
+   "accounting_complete": false,
+   "codes": [
+    "unknown_record_counts"
+   ]
+  },
+  {
+   "tag": "mf3_healthy_inline",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": []
+  },
+  {
+   "tag": "mf3_delivery_refused",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": []
+  },
+  {
+   "tag": "d140_normal",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": true,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": []
+  },
+  {
+   "tag": "d140_throw",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 1,
+   "accounting_complete": false,
+   "codes": [
+    "unknown_record_counts"
+   ]
+  },
+  {
+   "tag": "d140_prefill",
+   "exit": 0,
+   "verdict": "clean",
+   "capture_validity": "valid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 2,
+   "unknown_records": 0,
+   "accounting_complete": false,
+   "codes": [
+    "callback_time_without_step_record",
+    "steps_without_telemetry_record"
+   ]
+  },
+  {
+   "tag": "cancelled_failed_committed_zero",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 10,
+   "accounting_complete": false,
+   "codes": [
+    "unknown_as_value",
+    "unknown_record_counts"
+   ]
+  },
+  {
+   "tag": "v1_frame_with_v2_key",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "v2_key_on_v1"
+   ]
+  },
+  {
+   "tag": "v1_snapshot_with_v2_key",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "v2_key_on_v1_snapshot"
+   ]
+  },
+  {
+   "tag": "v2_schema_without_key",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "bad_schema"
+   ]
+  },
+  {
+   "tag": "mf6c_v2_throw6",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 1,
+   "unknown_records": 1,
+   "accounting_complete": false,
+   "codes": [
+    "bad_schema",
+    "snapshot_schema",
+    "unknown_record_counts",
+    "v2_key_on_v1_snapshot"
+   ]
+  },
+  {
+   "tag": "loss_no_allow",
+   "exit": 1,
+   "verdict": "loss",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "generation_identity",
+    "generation_overflow"
+   ]
+  },
+  {
+   "tag": "loss_allow",
+   "exit": 0,
+   "verdict": "loss",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "generation_identity",
+    "generation_overflow"
+   ]
+  },
+  {
+   "tag": "incomplete_no_allow",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "completeness_unproven",
+    "missing_terminal",
+    "snapshot_drain",
+    "snapshot_incomplete"
+   ]
+  },
+  {
+   "tag": "incomplete_allow",
+   "exit": 1,
+   "verdict": "errors",
+   "capture_validity": "invalid",
+   "task_success": null,
+   "eligible": false,
+   "unknown_findings": 0,
+   "unknown_records": 0,
+   "accounting_complete": true,
+   "codes": [
+    "completeness_unproven",
+    "missing_terminal",
+    "snapshot_drain",
+    "snapshot_incomplete"
+   ]
+  }
+ ],
+ "failures": []
+}

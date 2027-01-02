@@ -1,0 +1,620 @@
+{
+  "self_tests": {
+    "late_record": {
+      "False": true,
+      "True": false
+    },
+    "mixed_budget_grants": [
+      50,
+      50,
+      null,
+      null
+    ],
+    "cold_v2_warm_age": "match",
+    "duplicate_boundary_record_all_true": true,
+    "duplicate_boundary_right_window_count": 399
+  },
+  "S0_zero_work_refusal": {
+    "steps": [
+      {
+        "start": 0,
+        "end": 260000000,
+        "kind": "prefill",
+        "slots": [
+          [
+            "prefill",
+            {
+              "seq_id": 2,
+              "chunk": 4096,
+              "last": true,
+              "pos": 0
+            }
+          ]
+        ]
+      },
+      {
+        "start": 260000000,
+        "end": 270000000,
+        "kind": "decode",
+        "slots": [
+          [
+            "decode",
+            {
+              "seq_id": 2
+            }
+          ]
+        ]
+      },
+      {
+        "start": 270000000,
+        "end": 280000000,
+        "kind": "cancel",
+        "slots": [
+          [
+            "cancel",
+            {
+              "seq_id": 2,
+              "pos": 4097
+            }
+          ]
+        ]
+      }
+    ],
+    "events": [
+      {
+        "t": 0,
+        "kind": "admit",
+        "rid": 1,
+        "seq_id": 1,
+        "total": 409600,
+        "resumed": false,
+        "progress_at": 0,
+        "lease_admitted_at": 0
+      },
+      {
+        "t": 0,
+        "kind": "admit",
+        "rid": 2,
+        "seq_id": 2,
+        "total": 4096,
+        "resumed": false,
+        "progress_at": 0,
+        "lease_admitted_at": 0
+      },
+      {
+        "t": 260000000,
+        "kind": "reject_pre_step",
+        "seq_id": 1,
+        "rid": 1,
+        "chosen": 1,
+        "cold": 1,
+        "age": 260000000,
+        "offset": 0,
+        "total": 409600
+      },
+      {
+        "t": 260000000,
+        "kind": "complete",
+        "rid": 1,
+        "result": [
+          "err",
+          "mixed prefill cannot meet decode or progress deadline",
+          "rejected"
+        ],
+        "parked": false
+      },
+      {
+        "t": 280000000,
+        "kind": "complete",
+        "rid": 2,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      }
+    ],
+    "completed": [
+      {
+        "t": 260000000,
+        "rid": 1,
+        "result": [
+          "err",
+          "mixed prefill cannot meet decode or progress deadline",
+          "rejected"
+        ],
+        "parked": false
+      },
+      {
+        "t": 280000000,
+        "rid": 2,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      }
+    ]
+  },
+  "S1_interleave_refusal": {
+    "patch_on_rejections": [
+      {
+        "t": 280000000,
+        "kind": "reject_pre_step",
+        "seq_id": 2,
+        "rid": 2,
+        "chosen": 2,
+        "cold": 2,
+        "age": 260000000,
+        "offset": 4096,
+        "total": 409600
+      }
+    ],
+    "patch_on_steps": [
+      {
+        "start": 0,
+        "end": 10000000,
+        "kind": "prefill",
+        "slots": [
+          [
+            "prefill",
+            {
+              "seq_id": 1,
+              "chunk": 32,
+              "last": true,
+              "pos": 0
+            }
+          ]
+        ]
+      },
+      {
+        "start": 10000000,
+        "end": 20000000,
+        "kind": "prefill",
+        "slots": [
+          [
+            "prefill",
+            {
+              "seq_id": 2,
+              "chunk": 4096,
+              "last": false,
+              "pos": 0
+            }
+          ],
+          [
+            "cancel",
+            {
+              "seq_id": 1,
+              "pos": 32
+            }
+          ]
+        ]
+      },
+      {
+        "start": 20000000,
+        "end": 280000000,
+        "kind": "prefill",
+        "slots": [
+          [
+            "prefill",
+            {
+              "seq_id": 3,
+              "chunk": 4096,
+              "last": true,
+              "pos": 0
+            }
+          ]
+        ]
+      },
+      {
+        "start": 280000000,
+        "end": 290000000,
+        "kind": "decode",
+        "slots": [
+          [
+            "decode",
+            {
+              "seq_id": 3
+            }
+          ],
+          [
+            "cancel",
+            {
+              "seq_id": 2,
+              "pos": 409599
+            }
+          ]
+        ]
+      },
+      {
+        "start": 290000000,
+        "end": 300000000,
+        "kind": "cancel",
+        "slots": [
+          [
+            "cancel",
+            {
+              "seq_id": 3,
+              "pos": 4097
+            }
+          ]
+        ]
+      }
+    ],
+    "patch_off_rejections": [],
+    "patch_off_completed": [
+      {
+        "t": 20000000,
+        "rid": 1,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      },
+      {
+        "t": 1287130000,
+        "rid": 2,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      },
+      {
+        "t": 3127130000,
+        "rid": 3,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      }
+    ],
+    "patch_off_steps_to_finish": 112
+  },
+  "S2_reset_400": {
+    "engine_violations": 20,
+    "client_violations": 20,
+    "sample_engine": {
+      "rid": 2,
+      "mode": "engine",
+      "start": 20000000,
+      "end": 10020000000,
+      "count": 399,
+      "first_token": 20000000,
+      "completion": 16315000000
+    },
+    "sample_client": {
+      "rid": 2,
+      "mode": "client",
+      "start": 20000000,
+      "end": 10020000000,
+      "count": 399,
+      "first_token": 20000000,
+      "completion": 16315000000
+    },
+    "purge_event": [
+      {
+        "t": 1020000000,
+        "kind": "purge",
+        "user_id": 2
+      }
+    ],
+    "reject_events": [
+      {
+        "t": 10480000000,
+        "kind": "reject_pre_step",
+        "seq_id": 3,
+        "rid": 3,
+        "chosen": 3,
+        "cold": 3,
+        "age": 0,
+        "offset": 21258,
+        "total": 409600
+      }
+    ],
+    "D_completion": [
+      {
+        "t": 16315000000,
+        "rid": 2,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      }
+    ],
+    "windows_eps_counts": {
+      "1": 399,
+      "1000000": 399,
+      "10000000": 399,
+      "20000000": 399,
+      "24999999": 399
+    }
+  },
+  "S2_idle_expiry_ttl_1000ms": {
+    "engine_violations": 21,
+    "client_violations": 21,
+    "sample_engine": {
+      "rid": 2,
+      "mode": "engine",
+      "start": 20000000,
+      "end": 10020000000,
+      "count": 399,
+      "first_token": 20000000,
+      "completion": 16330000000
+    },
+    "park_expire": [
+      {
+        "t": 1020000000,
+        "kind": "park_expire",
+        "seq_id": 1
+      }
+    ]
+  },
+  "S0_patch_off": {
+    "rejections": [
+      {
+        "t": 260000000,
+        "kind": "reject_pre_step",
+        "seq_id": 1,
+        "rid": 1,
+        "chosen": 1,
+        "cold": 1,
+        "age": 260000000,
+        "offset": 0,
+        "total": 409600
+      }
+    ],
+    "completed": [
+      {
+        "t": 260000000,
+        "rid": 1,
+        "result": [
+          "err",
+          "mixed prefill cannot meet decode or progress deadline",
+          "rejected"
+        ],
+        "parked": false
+      },
+      {
+        "t": 280000000,
+        "rid": 2,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": false
+      }
+    ]
+  },
+  "idle_return_probe": {
+    "admit": {
+      "t": 1000000000,
+      "kind": "admit",
+      "rid": 2,
+      "seq_id": 1,
+      "total": 15,
+      "resumed": true,
+      "progress_at": 1000000000,
+      "lease_admitted_at": 1000000000
+    },
+    "completed": [
+      {
+        "t": 10000000,
+        "rid": 1,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": true
+      },
+      {
+        "t": 1010000000,
+        "rid": 2,
+        "result": [
+          "ok",
+          "Length"
+        ],
+        "parked": true
+      }
+    ],
+    "progress_at_uses_turn2_lease": true,
+    "stale_turn1_not_used": true
+  },
+  "overwrite_fixture": {
+    "a_terminal_after": [
+      "err",
+      "mixed prefill exceeded decode or progress deadline",
+      "rejected"
+    ],
+    "b_terminal_after": null,
+    "reject_post_step": [
+      {
+        "t": 1060000000,
+        "kind": "reject_post_step",
+        "seq_id": 1,
+        "rid": 1,
+        "overwritten": [
+          "ok",
+          "Length"
+        ],
+        "offset": 409600,
+        "total": 409600,
+        "cold_progress_age": 260000000,
+        "on_time": false
+      }
+    ],
+    "steps": 1,
+    "step": {
+      "t_start": 1000000000,
+      "t_end": 1060000000,
+      "kind": "mixed",
+      "step_id": 1,
+      "slots": [
+        [
+          "prefill",
+          {
+            "seq_id": 1,
+            "chunk": 16,
+            "last": true,
+            "pos": 409584
+          }
+        ],
+        [
+          "decode",
+          {
+            "seq_id": 2
+          }
+        ]
+      ],
+      "token_start_idx": 0,
+      "status": 0,
+      "adaptive": true
+    },
+    "overwrite_ok": true
+  },
+  "self_test_scheduler": "all exact H scheduler expectations matched",
+  "bounded_search_shortest_semantic": {
+    "tested": 432,
+    "reject_runs": 24,
+    "best": {
+      "steps_to_reject": 1,
+      "requests": 2,
+      "reject_time_ns": 235000000,
+      "age_ns": 235000000,
+      "types": [
+        "cold_m1",
+        "short4096_m2"
+      ],
+      "arrivals": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "lease_offsets": [
+        0,
+        0
+      ],
+      "durations": [
+        10000000,
+        235000000
+      ],
+      "pattern": "both0",
+      "rejected_rid": 1,
+      "rejected_offset": 0
+    }
+  },
+  "bounded_search_400_reset": {
+    "tested": 9,
+    "first_hit_per_cancel_ms": [
+      {
+        "purge_ms": 600,
+        "cancel_ms": 5,
+        "engine_violations": 1,
+        "client_violations": 1,
+        "sample": {
+          "rid": 2,
+          "mode": "engine",
+          "start": 20000001,
+          "end": 10020000001,
+          "count": 399,
+          "first_token": 20000000,
+          "completion": 16035000000
+        }
+      },
+      {
+        "purge_ms": 600,
+        "cancel_ms": 10,
+        "engine_violations": 2,
+        "client_violations": 2,
+        "sample": {
+          "rid": 2,
+          "mode": "engine",
+          "start": 20000001,
+          "end": 10020000001,
+          "count": 399,
+          "first_token": 20000000,
+          "completion": 16045000000
+        }
+      },
+      {
+        "purge_ms": 600,
+        "cancel_ms": 25,
+        "engine_violations": 4,
+        "client_violations": 4,
+        "sample": {
+          "rid": 2,
+          "mode": "engine",
+          "start": 20000000,
+          "end": 10020000000,
+          "count": 399,
+          "first_token": 20000000,
+          "completion": 16075000000
+        }
+      }
+    ],
+    "chosen": {
+      "purge_ms": 1000,
+      "cancel_ms": 25,
+      "d_max": 1000
+    },
+    "negative_controls": {
+      "no_purge_engine_violations": 0,
+      "no_purge_client_violations": 0,
+      "late_purge_engine_violations": 0,
+      "late_purge_client_violations": 0,
+      "s0_230ms_early_rejections_lt1s": [],
+      "s0_230ms_latest_rejection_ns": null,
+      "s0_230ms_mixed_steps": 1,
+      "s1_patch_off_rejections": [],
+      "s1_patch_off_completed": [
+        {
+          "t": 20000000,
+          "rid": 1,
+          "result": [
+            "ok",
+            "Length"
+          ],
+          "parked": false
+        },
+        {
+          "t": 1287130000,
+          "rid": 2,
+          "result": [
+            "ok",
+            "Length"
+          ],
+          "parked": false
+        },
+        {
+          "t": 3127130000,
+          "rid": 3,
+          "result": [
+            "ok",
+            "Length"
+          ],
+          "parked": false
+        }
+      ]
+    }
+  },
+  "client_timing_separation": {
+    "engine_min_window": 500,
+    "client_min_window": 350,
+    "ring_capacity": 1024,
+    "stalled_tokens": 150,
+    "window": {
+      "start_ns": 0,
+      "end_ns": 10000000000
+    },
+    "client_count_0_10s": 375,
+    "engine_count_0_10s": 500
+  }
+}
