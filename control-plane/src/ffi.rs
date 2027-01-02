@@ -27,6 +27,7 @@ use crate::session::{
 };
 use crate::speculation::{SpecScope, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
+use crate::trace_sink::RequestTimeline;
 
 /// Proof that a batch passed `Scheduler` admission (`halomesh_core::dispatch_gate`,
 /// `seq_try_admit`, `choose_prefill_chunk`, and `MemoryBudget::try_reserve`).
@@ -1197,6 +1198,7 @@ pub struct BatchRequest {
     pub template: Option<Arc<DsmlTemplatePlan>>,
     pub prefix_boundaries: Vec<u32>,
     pub system_tools_page: Option<u32>,
+    pub timeline: Option<Arc<RequestTimeline>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3243,6 +3245,9 @@ impl EngineWorker {
             {
                 let mut matched = 0u32;
                 if let Ok(token_count) = u32::try_from(input_len) {
+                    if let Some(timeline) = &request.timeline {
+                        timeline.mark_phase("prefix_attach_start_ns");
+                    }
                     let status = if let Some(attach_ex) = self.attach_prefix_ex {
                         let mut first_diff_page = 0u32;
                         let mut system_tools_page = request.system_tools_page.unwrap_or(0);
@@ -3298,6 +3303,9 @@ impl EngineWorker {
                         {
                             matched = 0;
                         }
+                    }
+                    if let Some(timeline) = &request.timeline {
+                        timeline.mark_phase("prefix_attach_end_ns");
                     }
                 }
                 prefix_tokens = matched as usize;
@@ -5881,6 +5889,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let mut req_b = req_a.clone();
         req_b.user_id = 22;
@@ -5949,6 +5958,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let err = backend
             .submit_batch(&ticket, &req, &NoopSink)
@@ -6127,6 +6137,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let ticket = DispatchTicket {
             _private: (),
@@ -6318,6 +6329,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let ticket = DispatchTicket {
             _private: (),
@@ -6490,6 +6502,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let gate = Arc::new(Gate {
             entered: Mutex::new(false),
@@ -6659,6 +6672,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let mut state = Box::new(ScopesState { purged: Vec::new() });
         let ctx = (&mut *state as *mut ScopesState).cast::<c_void>();
@@ -6767,6 +6781,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             }),
             sink: Arc::new(NoopSink),
             lease: None,
@@ -6923,6 +6938,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             }),
             sink: Arc::new(NoopSink),
             lease: None,
@@ -7041,6 +7057,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let gate = Arc::new(Gate {
             entered: Mutex::new(false),
@@ -7191,6 +7208,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             };
             let err = backend
                 .submit_batch(&ticket, &req, &NoopSink)
@@ -7290,6 +7308,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         backend
             .clone()
@@ -7469,6 +7488,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             };
             let err = backend
                 .submit_batch(&ticket, &req, &PanicSink)
@@ -7592,6 +7612,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = backend.clone().submit_async(
@@ -7670,6 +7691,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             })
         };
         let ticket = DispatchTicket {
@@ -7807,6 +7829,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            None,
             Arc::new(NoopSink),
             on_complete,
         );
@@ -7840,6 +7863,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                None,
                 None,
                 Arc::new(NoopSink),
                 on_complete2,
@@ -7918,6 +7942,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         assert!(backend.submit_batch(&ticket, &bad, &NoopSink).is_err());
         assert!(
@@ -8036,6 +8061,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             }),
             sink: Arc::new(NoopSink),
             lease: None,
@@ -8147,6 +8173,7 @@ mod tests {
             template: None,
             prefix_boundaries: Vec::new(),
             system_tools_page: None,
+            timeline: None,
         };
         let (tx1, rx1) = std::sync::mpsc::channel();
         backend
@@ -8393,6 +8420,7 @@ mod tests {
                 template: None,
                 prefix_boundaries: Vec::new(),
                 system_tools_page: None,
+                timeline: None,
             };
             let Err(BackendError::Rejected(msg)) = backend.submit_batch(&ticket, &req, &NoopSink)
             else {
@@ -8400,5 +8428,113 @@ mod tests {
             };
             assert_eq!(classify_rejection(&msg), expected);
         }
+    }
+
+    #[test]
+    fn live_prefix_attach_marks_timeline_phases() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct AttachState {
+            calls: AtomicUsize,
+        }
+
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        unsafe extern "C" fn mock_attach_ex(
+            ctx: *mut c_void,
+            _seq_id: u32,
+            _scope_hash: u64,
+            _tokens: *const u32,
+            _token_count: u32,
+            _boundaries: *const u32,
+            _boundary_count: u32,
+            out_matched_tokens: *mut u32,
+            out_first_diff_page: *mut u32,
+            out_system_tools_page: *mut u32,
+        ) -> c_int {
+            let state = unsafe { &*(ctx as *const AttachState) };
+            state.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                *out_matched_tokens = 0;
+                *out_first_diff_page = 0;
+                *out_system_tools_page = 0;
+            }
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let state = Box::new(AttachState {
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = &*state as *const AttachState as *mut c_void;
+        let backend =
+            unsafe { FfiBackend::new(ctx, mock_step) }.with_attach_prefix_ex(mock_attach_ex);
+        let timeline = RequestTimeline::new(None, "attach-hook", 1, None);
+        let req = BatchRequest {
+            user_id: 11,
+            scope_hash: 0xAAAA_1111_2222_3333,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![7u32; HM_LIVE_PREFIX_MIN_TOKENS + 4],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 512,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+            timeline: Some(timeline.clone()),
+        };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let result = backend.submit_batch(&ticket, &req, &NoopSink);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.calls.load(Ordering::Relaxed), 1);
+        let start = timeline
+            .phase_ns("prefix_attach_start_ns")
+            .expect("prefix_attach_start_ns");
+        let end = timeline
+            .phase_ns("prefix_attach_end_ns")
+            .expect("prefix_attach_end_ns");
+        assert!(start <= end);
+        drop(backend);
     }
 }

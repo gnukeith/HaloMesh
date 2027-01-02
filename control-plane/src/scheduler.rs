@@ -26,6 +26,7 @@ use crate::prefix::{
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
+use crate::trace_sink::RequestTimeline;
 
 /// Per-active-sequence resident state (sliding-window ring + compressor state).
 pub const ACTIVE_SEQ_STATE_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
@@ -1068,6 +1069,7 @@ impl Scheduler {
             template,
             Vec::new(),
             None,
+            None,
             sink,
             on_complete,
         )
@@ -1093,6 +1095,7 @@ impl Scheduler {
         template: Option<Arc<DsmlTemplatePlan>>,
         prefix_boundaries: Vec<u32>,
         system_tools_page: Option<u32>,
+        timeline: Option<Arc<RequestTimeline>>,
         sink: Arc<dyn TokenSink>,
         on_complete: SchedulerCompletion,
     ) -> Result<(), SchedulerError> {
@@ -1169,6 +1172,7 @@ impl Scheduler {
             template,
             prefix_boundaries,
             system_tools_page,
+            timeline,
         };
         let ticket = {
             let _gate = self

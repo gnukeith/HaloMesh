@@ -408,6 +408,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         budget.clone(),
         quota,
     )));
+    let publisher = halomesh_control_plane::checkpoint_publish::CheckpointPublisher::new(
+        cache.clone(),
+        keys.clone(),
+        halomesh_control_plane::checkpoint_publish::DEFAULT_PUBLISH_QUEUE_CAPACITY,
+    )?;
     let coalescer = Arc::new(PrefixCoalescer::new());
     // A configured live component must attach cleanly; never fall back to a
     // placeholder when its library, shards, fabric, model, or NPU is missing.
@@ -484,6 +489,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer,
             scheduler,
             armor,
