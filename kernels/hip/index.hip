@@ -1,7 +1,9 @@
 #include "common.hpp"
 #include "pages.hpp"
 #include "selection.hpp"
+#include "variants.hpp"
 #include <algorithm>
+#include <hip/hip_cooperative_groups.h>
 namespace {
 using namespace hm;
 using Bytes = int __attribute__((ext_vector_type(4)));
@@ -13,7 +15,7 @@ __device__ Bytes fragment(const uint8_t *p) {
     for (int i = 0; i < 4; i++) result[i] = index_bytes(load<uint16_t>(p + 2 * i));
     return result;
 }
-__global__ void index_iu8(hm_index p, unsigned *err) {
+__global__ __attribute__((amdgpu_waves_per_eu(10))) void index_iu8(hm_index p, unsigned *err) {
     unsigned t = threadIdx.x, l = t % 16, half = t / 16 % 2, wave = t / 32, r = blockIdx.y;
     unsigned col = blockIdx.x * 16 + l, head = wave * 16 + l;
     const auto *q = p.q + (size_t(r) * 32 + head) * 68;
@@ -61,7 +63,7 @@ __global__ void index_iu8(hm_index p, unsigned *err) {
         float qs = scale(q[64 + b]), ks = key ? scale(key[64 + b]) : 0.f;
 #pragma unroll
         for (unsigned i = 0; i < 8; i++)
-            sum[i] += float(d[i]) * .25f * __shfl(qs, 2 * i + half, 32) * ks;
+            sum[i] += float(d[i]) * .25f * wmma_scale(qs, half, i) * ks;
     }
     float total = 0;
 #pragma unroll
@@ -69,7 +71,7 @@ __global__ void index_iu8(hm_index p, unsigned *err) {
         if (key && !isfinite(sum[i])) reject(err);
         total += fmaxf(sum[i], 0.f) * p.weights[r * 32 + wave * 16 + 2 * i + half];
     }
-    total += __shfl_xor(total, 16, 32);
+    total += exchange<16>(total);
     __shared__ float first[16];
     if (!wave && !half) first[l] = total;
     __syncthreads();
@@ -82,17 +84,19 @@ __global__ void index_iu8(hm_index p, unsigned *err) {
 // A 64-key slice never crosses a physical page (64 or 128 source rows).
 // Keep the expanded signed IU8 fragments in LDS, shared by all query rows.
 // Each pair of waves owns 16 columns and the original two groups of heads.
-template <bool Compact>
-__device__ __forceinline__ void index_tile(hm_index p, unsigned *err) {
+template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
+void index_tile(hm_index p, unsigned *maxima, unsigned *err) {
+    static_assert(!Compact || !Emit);
     constexpr unsigned chunks = Compact ? 8 : 1, span = 64 / chunks;
     unsigned width = score_width(p.n, Compact);
     unsigned t = threadIdx.x, lane = t % 16, half = t / 16 % 2, group = t / 32 % 2;
-    unsigned first = blockIdx.y * 16, start = blockIdx.x * 64, rows = min(16u, p.m - first);
+    unsigned first = blockIdx.y * Rows, start = blockIdx.x * 64, rows = min(Rows, p.m - first);
     unsigned col = t / 64 * 16 + lane;
-    __shared__ const uint8_t *base[16 * chunks];
-    __shared__ unsigned lengths[16 * chunks];
+    __shared__ const uint8_t *base[Rows * chunks];
+    __shared__ unsigned lengths[Rows * chunks];
     __shared__ Bytes key[8][64], query[2][8][32];
-    __shared__ float ks[4][64], qs[2][4][32], weights[2][32], partial[2][16][64];
+    __shared__ float ks[4][64], qs[2][4][32], weights[2][32], partial[2][Rows][64];
     if (t < rows * chunks) {
         unsigned row = first + t / chunks, len = p.lengths[row];
         if (len > p.n && !start) reject(err, HM_INVALID_ARGUMENT);
@@ -181,27 +185,32 @@ __device__ __forceinline__ void index_tile(hm_index p, unsigned *err) {
             total += fmaxf(sum[i], 0.f) * weights[slot][head + 2 * i + half];
         }
         if (invalid && col % span < lengths[r * chunks + col / span]) reject(err);
-        total += __shfl_xor(total, 16, 32);
+        total += exchange<16>(total);
         if (!half) partial[group][r][col] = total;
         slot ^= 1;
     }
     sync_lds();
     for (unsigned r = t / 64; r < rows; r += 4) {
         unsigned pos = start + t % 64;
-        if (pos >= width) continue;
         float total = -INFINITY;
-        if (base[r * chunks] && t % span < lengths[r * chunks + t % 64 / span]) {
+        if (pos < width && base[r * chunks] && t % span < lengths[r * chunks + t % 64 / span]) {
             total = partial[1][r][t % 64] + partial[0][r][t % 64];
             if (!isfinite(total)) reject(err);
         }
-        p.logits[size_t(first + r) * width + pos] = total;
+        if (pos < width) p.logits[size_t(first + r) * width + pos] = total;
+        if constexpr (Emit) {
+            // All eight lanes participate even on the last short block.
+            unsigned high = score_key(total);
+            high = max(high, exchange<4>(high));
+            high = max(high, exchange<2>(high));
+            high = max(high, exchange<1>(high));
+            if (!(pos % 8) && pos < width) {
+                unsigned len = min(p.lengths[first + r], p.n);
+                maxima[size_t(first + r) * ((width + 7) / 8) + pos / 8] =
+                    emitted_key(high, pos / 8, len);
+            }
+        }
     }
-}
-__global__ __launch_bounds__(256) void index_iu8_tiled(hm_index p, unsigned *err) {
-    index_tile<false>(p, err);
-}
-__global__ __launch_bounds__(256) void index_iu8_tiled_compact(hm_index p, unsigned *err) {
-    index_tile<true>(p, err);
 }
 
 // Per row: cutoff prefix, remaining rank, 256 bins per tile. Reuse bins
@@ -210,8 +219,12 @@ __global__ __launch_bounds__(256) void index_iu8_tiled_compact(hm_index p, unsig
 struct Selection {
     hm_selection p;
     unsigned width, tiles, stride, limit;
+    const unsigned *precomputed;
     __device__ unsigned *state() const { return p.scratch + size_t(blockIdx.y) * stride; }
     __device__ unsigned *maxima() const { return state() + 2 + tiles * 256; }
+    __device__ unsigned peak(unsigned i) const {
+        return i < width ? precomputed[size_t(blockIdx.y) * width + i] : 0;
+    }
     __device__ unsigned absolute(unsigned i) const {
         return position(
             p.candidate_ids ? p.candidate_ids + size_t(blockIdx.y) * HM_TOP_BLOCKS : nullptr, i);
@@ -226,7 +239,8 @@ struct Selection {
     }
     __device__ unsigned key(unsigned i, unsigned *err) const {
         if (i >= width) return 0;
-        return limit == HM_TOP_BLOCKS ? maxima()[i] : token(i, err);
+        if (limit == HM_TOP_BLOCKS) return precomputed ? peak(i) : maxima()[i];
+        return token(i, err);
     }
 };
 
@@ -238,45 +252,92 @@ __global__ void block_maxima(Selection s) {
     s.maxima()[i] = block_key(s.p.logits + size_t(r) * s.p.n, i, len);
 }
 
-// Each wave owns consecutive groups of 32 positions. Keep keys in VGPRs
-// across the four digits, and only exchange histograms and counts via LDS.
-template <unsigned Threads, unsigned Items, bool Blocks>
+// Each wave owns consecutive groups of 32 positions. Short rows keep
+// keys in VGPRs across all four digits. Items=0 streams a longer range.
+template <unsigned Threads, unsigned Items, bool Blocks, bool Combined = false, bool Striped = false>
 __global__ __launch_bounds__(Threads) void select_local(Selection s, unsigned *err) {
     constexpr unsigned waves = Threads / 32;
     static_assert(Threads * Items <= 16384 && Threads >= 256);
+    static_assert(Items || (Combined && waves * HM_TOP_BLOCKS < 65536));
+    static_assert(!Striped || (Combined && Threads == 256));
     unsigned t = threadIdx.x, wave = t / 32, lane = t % 32, r = blockIdx.y;
-    unsigned start = wave * Items * 32 + lane, len = s.p.lengths[r];
-    if (!t && len > s.p.n) reject(err, HM_INVALID_ARGUMENT);
-    unsigned keys[Items];
-#pragma unroll
-    for (unsigned j = 0; j < Items; ++j) {
-        unsigned i = start + j * 32;
-        if constexpr (Blocks)
-            keys[j] = block_key(s.p.logits + size_t(r) * s.p.n, i, min(len, s.p.n));
-        else
-            keys[j] = s.token(i, err);
+    bool blocks = Blocks || (Combined && blockIdx.x >= (Striped ? s.tiles : 1));
+    unsigned stripe = 0, stripes = 1, first = 0;
+    if constexpr (Striped) {
+        first = blocks ? s.tiles : 0;
+        stripe = blockIdx.x - first;
+        stripes = blocks ? gridDim.x - first : s.tiles;
     }
+    if constexpr (Combined) {
+        if (blocks) {
+            s.width = (s.p.n + 7) / 8;
+            s.limit = HM_TOP_BLOCKS;
+        }
+    }
+    unsigned threads = Threads * stripes;
+    unsigned items = Items ? Items : (s.width + threads - 1) / threads;
+    unsigned start = (stripe * waves + wave) * items * 32 + lane, len = s.p.lengths[r];
+    if (!t && len > s.p.n) reject(err, HM_INVALID_ARGUMENT);
+    constexpr unsigned cached_items = Items ? Items : 1;
+    unsigned keys[cached_items];
+    auto read = [&](unsigned i) {
+        if constexpr (Combined) {
+            if (blocks) return s.peak(i);
+            if (i >= (s.width < len ? s.width : len)) return 0u;
+            unsigned k = score_key(s.p.logits[size_t(r) * s.width + i]);
+            if (k != UINT32_MAX) return k;
+            reject(err);
+            return 0u;
+        }
+        if constexpr (Blocks)
+            return s.precomputed ? s.peak(i)
+                                 : block_key(s.p.logits + size_t(r) * s.p.n, i, min(len, s.p.n));
+        return s.token(i, err);
+    };
+    if constexpr (Items) {
+#pragma unroll
+        for (unsigned j = 0; j < Items; ++j) keys[j] = read(start + j * 32);
+    }
+    auto key = [&](unsigned j) {
+        if constexpr (Items) {
+            unsigned k = keys[j];
+            // Keep predicate lifetimes local to a single histogram
+            // update or ballot on the longest fully unrolled strip.
+            if constexpr (Items == 64) asm volatile("" : "+v"(k) : : "memory");
+            return k;
+        }
+        return read(start + j * 32);
+    };
     __shared__ unsigned bins[waves][256], totals[waves], cutoff_key, remaining;
     unsigned prefix = 0, rank = s.width > s.limit ? s.limit : 0;
-    for (int shift = 24; shift >= 0 && rank; shift -= 8) {
+    for (int shift = 24; shift >= 0 && (Striped || rank); shift -= 8) {
         for (unsigned b = lane; b < 256; b += 32) bins[wave][b] = 0;
         sync_lds();
-#pragma unroll
-        for (unsigned j = 0; j < Items; ++j) {
-            unsigned k = keys[j];
-            if (matches(k, prefix, shift)) atomicAdd(&bins[wave][(k >> shift) & 255], 1u);
+        if (rank) {
+#pragma unroll cached_items
+            for (unsigned j = 0; j < items; ++j) {
+                unsigned k = key(j);
+                if (matches(k, prefix, shift)) atomicAdd(&bins[wave][(k >> shift) & 255], 1u);
+            }
         }
         sync_lds();
         unsigned suffix = 0, own = 0;
         if (t < 256) {
 #pragma unroll
             for (unsigned w = 0; w < waves; ++w) own += bins[w][t];
-            suffix = own;
-#pragma unroll
-            for (unsigned d = 1; d < 32; d *= 2) {
-                unsigned v = __shfl_down(suffix, d, 32);
-                if (lane + d < 32) suffix += v;
+            if constexpr (Striped) {
+                // Alternate histogram slots so the next digit can start
+                // while another workgroup still reads the previous one.
+                unsigned slot = (shift / 8) % 2;
+                auto *hist = s.state() + (slot * gridDim.x + first) * 256;
+                hist[stripe * 256 + t] = own;
+                cooperative_groups::this_grid().sync();
+                // Completed rankings must still join every grid barrier.
+                if (!rank) continue;
+                own = 0;
+                for (unsigned i = 0; i < stripes; ++i) own += hist[i * 256 + t];
             }
+            suffix = scan_wave<true>(own, lane);
             if (!lane) totals[wave] = suffix;
         }
         sync_lds();
@@ -284,8 +345,9 @@ __global__ __launch_bounds__(Threads) void select_local(Selection s, unsigned *e
             for (unsigned w = wave + 1; w < 8; ++w) suffix += totals[w];
             unsigned above = suffix - own;
             if (above < rank && suffix >= rank) {
-                cutoff_key = prefix | (t << shift);
-                remaining = rank - above;
+                auto next = select_bin(prefix | (t << shift), rank - above, own);
+                cutoff_key = next.key;
+                remaining = next.rank;
             } else if (!t && suffix < rank) {
                 cutoff_key = remaining = 0;
             }
@@ -295,35 +357,62 @@ __global__ __launch_bounds__(Threads) void select_local(Selection s, unsigned *e
         rank = remaining;
     }
     unsigned count = 0;
+    if constexpr (Items) {
 #pragma unroll
-    for (unsigned j = 0; j < Items; ++j) count += winner_count(keys[j], prefix);
-#pragma unroll
-    for (unsigned d = 16; d; d >>= 1) count += __shfl_xor(count, d, 32);
+        for (unsigned j = 0; j < Items; ++j) count += winner_count(keys[j], prefix);
+        count += exchange<16>(count);
+        count += exchange<8>(count);
+        count += exchange<4>(count);
+        count += exchange<2>(count);
+        count += exchange<1>(count);
+    } else {
+        unsigned above = 0, ties = 0;
+        for (unsigned j = 0; j < items; ++j) {
+            unsigned k = key(j);
+            above += __popc(__ballot(k > prefix));
+            ties += __popc(__ballot(k && k == prefix));
+        }
+        count = wave_winners(above, ties, rank);
+    }
     if (!lane) totals[wave] = count;
     sync_lds();
     unsigned prior = 0;
     for (unsigned w = 0; w < wave; ++w) prior += totals[w];
+    if constexpr (Striped) {
+        // The last digit reads slot zero. Reuse slot one for the number
+        // of winners and ties in each contiguous strip, in position order.
+        auto *counts = s.state() + gridDim.x * 256 + first;
+        if (t == Threads - 32) counts[stripe] = prior + count;
+        cooperative_groups::this_grid().sync();
+        unsigned above = 0, ties = 0;
+        for (unsigned i = 0; i < stripe; ++i) {
+            unsigned total = counts[i];
+            above += total & 65535;
+            ties += total >> 16;
+        }
+        prior += wave_winners(above, ties, rank);
+    }
     unsigned dst = kept_before(prior, rank), seen = prior >> 16, lower = (1u << lane) - 1;
-    if (wave == waves - 1) {
+    if (wave == waves - 1 && stripe + 1 == stripes) {
         for (unsigned i = kept_before(prior + count, rank) + lane; i < s.limit; i += 32) {
-            if constexpr (Blocks) {
+            if (blocks) {
                 if (s.p.block_ids) s.p.block_ids[size_t(r) * HM_TOP_BLOCKS + i] = UINT32_MAX;
             } else
                 s.p.positions[size_t(r) * HM_TOP_TOKENS + i] = -1;
         }
     }
-#pragma unroll
-    for (unsigned j = 0; j < Items; ++j) {
-        unsigned i = start + j * 32, k = keys[j];
+#pragma unroll cached_items
+    for (unsigned j = 0; j < items; ++j) {
+        unsigned i = start + j * 32, k = key(j);
         bool tied = k && k == prefix;
         unsigned ties = __ballot(tied);
         bool keep = k > prefix || (tied && seen + __popc(ties & lower) < rank);
         unsigned picks = __ballot(keep), slot = dst + __popc(picks & lower);
-        if constexpr (Blocks) {
+        if (blocks) {
             if (i < s.width && s.p.blocks) s.p.blocks[size_t(r) * s.width + i] = keep;
             if (keep && s.p.block_ids) s.p.block_ids[size_t(r) * HM_TOP_BLOCKS + slot] = i;
         } else if (keep)
-            s.p.positions[size_t(r) * HM_TOP_TOKENS + slot] = s.absolute(i);
+            s.p.positions[size_t(r) * HM_TOP_TOKENS + slot] = Combined ? i : s.absolute(i);
         seen += __popc(ties);
         dst += __popc(picks);
     }
@@ -333,6 +422,7 @@ __global__ void histogram(Selection s, unsigned shift, unsigned *err) {
     __shared__ unsigned bins[256];
     unsigned t = threadIdx.x, start = blockIdx.x * tile;
     unsigned *state = s.state();
+    if (shift != 24 && !state[1]) return;
     unsigned prefix = shift == 24 ? 0 : state[0];
     if (!t && !blockIdx.x && s.p.lengths[blockIdx.y] > s.p.n) reject(err, HM_INVALID_ARGUMENT);
     bins[t] = 0;
@@ -347,10 +437,11 @@ __global__ void histogram(Selection s, unsigned shift, unsigned *err) {
 
 __global__ void cutoff(Selection s, unsigned shift) {
     unsigned *state = s.state();
+    unsigned rank = shift == 24 ? s.limit : state[1];
+    if (!rank) return;
     unsigned t = threadIdx.x, count = 0;
     for (unsigned i = 0; i < s.tiles; ++i) count += state[2 + 256 * i + t];
     __shared__ unsigned suffix[256];
-    unsigned rank = shift == 24 ? s.limit : state[1];
     unsigned prefix = shift == 24 ? 0 : state[0];
     for (unsigned step = 1; step < 256; step *= 2) {
         suffix[t] = count;
@@ -362,8 +453,9 @@ __global__ void cutoff(Selection s, unsigned shift) {
     __syncthreads();
     unsigned above = t == 255 ? 0 : suffix[t + 1];
     if (above < rank && count >= rank) {
-        state[0] = prefix | (t << shift);
-        state[1] = rank - above;
+        auto next = select_bin(prefix | (t << shift), rank - above, count - above);
+        state[0] = next.key;
+        state[1] = next.rank;
     } else if (!t && count < rank) {
         // Fewer than k valid entries. Zero excludes padding and keeps all finite keys.
         state[0] = state[1] = 0;
@@ -442,10 +534,10 @@ unsigned row_words(unsigned n, bool compact) {
     return 2 + (compact ? bins : std::max(bins, blocks + tile_count(blocks) * 256));
 }
 
-hm_status_t select_pass(hm_context c, hm_selection p, bool blocks) {
+hm_status_t select_pass(hm_context c, hm_selection p, bool blocks, const unsigned *maxima = nullptr) {
     unsigned width = blocks ? (p.n + 7) / 8 : score_width(p.n, p.candidate_ids != nullptr);
     Selection s{p, width, tile_count(width), row_words(p.n, p.candidate_ids != nullptr),
-                blocks ? unsigned(HM_TOP_BLOCKS) : unsigned(HM_TOP_TOKENS)};
+                blocks ? unsigned(HM_TOP_BLOCKS) : unsigned(HM_TOP_TOKENS), maxima};
     dim3 grid(s.tiles, p.m), rows(1, p.m);
     if (width <= 16384) {
         auto local = [&]<bool Blocks>() {
@@ -457,7 +549,7 @@ hm_status_t select_pass(hm_context c, hm_selection p, bool blocks) {
         };
         return blocks ? local.template operator()<true>() : local.template operator()<false>();
     }
-    if (blocks) {
+    if (blocks && !maxima) {
         block_maxima<<<dim3((width + 255) / 256, p.m), 256, 0, stream(c)>>>(s);
         if (launched() != HM_OK) return HM_HIP_ERROR;
     }
@@ -474,9 +566,7 @@ hm_status_t select_pass(hm_context c, hm_selection p, bool blocks) {
     scatter_tiles<<<grid, 32, 0, stream(c)>>>(s, c.device_error);
     return launched();
 }
-} // namespace
-
-hm_status_t hm_index_iu8(hm_context c, hm_index p) {
+hm_status_t launch_index(hm_context c, hm_index p, unsigned *maxima, unsigned rows, bool waves10) {
     if (!valid(c) || !aligned(p.q, 2) || !aligned(p.weights, 4) || !aligned(p.lengths, 4) ||
         !aligned(p.logits, 4) || !p.m || p.m > 65535 || !p.n || p.n > HM_CONTEXT_MAX ||
         (p.keys ? (!aligned(p.keys, 2) || p.pages.data)
@@ -484,29 +574,115 @@ hm_status_t hm_index_iu8(hm_context c, hm_index p) {
         (p.candidate_ids && (p.candidates || !aligned(p.candidate_ids, 4))))
         return HM_INVALID_ARGUMENT;
     unsigned width = score_width(p.n, p.candidate_ids != nullptr);
-    if (p.m >= 16 && !p.candidates && (!p.candidate_ids || width >= 512)) {
-        dim3 grid((width + 63) / 64, (p.m + 15) / 16);
-        if (p.candidate_ids)
-            index_iu8_tiled_compact<<<grid, 256, 0, stream(c)>>>(p, c.device_error);
-        else
-            index_iu8_tiled<<<grid, 256, 0, stream(c)>>>(p, c.device_error);
+    if (maxima) {
+        size_t bytes = size_t(p.m) * ((p.n + 7) / 8) * sizeof(unsigned);
+        if (p.candidates || p.candidate_ids ||
+            overlaps(maxima, bytes, p.logits, size_t(p.m) * p.n * sizeof(float)) ||
+            overlaps(maxima, bytes, p.lengths, p.m * sizeof(unsigned)) ||
+            overlaps(maxima, bytes, p.q, size_t(p.m) * 32 * HM_KEY_BYTES) ||
+            overlaps(maxima, bytes, p.weights, size_t(p.m) * 32 * sizeof(float)) ||
+            overlaps(maxima, bytes, p.keys, size_t(p.n) * HM_KEY_BYTES) ||
+            overlaps(maxima, bytes, p.pages.data, size_t(p.pages.page_count) * HM_KV_PAGE_BYTES) ||
+            overlaps(maxima, bytes, p.pages.table, size_t(p.pages.table_stride) * p.m * 4))
+            return HM_INVALID_ARGUMENT;
+    }
+    if (rows == 1 || p.candidates || (p.candidate_ids && width < 512)) {
+        index_iu8<<<dim3((width + 15) / 16, p.m), 64, 0, stream(c)>>>(p, c.device_error);
         return launched();
     }
-    index_iu8<<<dim3((width + 15) / 16, p.m), 64, 0, stream(c)>>>(p, c.device_error);
-    return launched();
+    auto launch = [&]<unsigned Rows, unsigned MinWaves>() {
+        dim3 grid((width + 63) / 64, (p.m + Rows - 1) / Rows);
+        if (p.candidate_ids)
+            index_tile<Rows, true, false, MinWaves><<<grid, 256, 0, stream(c)>>>(p, nullptr, c.device_error);
+        else if (maxima)
+            index_tile<Rows, false, true, MinWaves><<<grid, 256, 0, stream(c)>>>(p, maxima, c.device_error);
+        else
+            index_tile<Rows, false, false, MinWaves><<<grid, 256, 0, stream(c)>>>(p, nullptr, c.device_error);
+        return launched();
+    };
+    if (rows == 16) return launch.template operator()<16, 1>();
+    if (rows == 4)
+        return waves10 ? launch.template operator()<4, 10>() : launch.template operator()<4, 1>();
+    return waves10 ? launch.template operator()<8, 10>() : launch.template operator()<8, 1>();
+}
+
+unsigned query_tile(unsigned m) {
+    return m <= 4 ? 4 : m < 16 ? 8 : 16;
+}
+} // namespace
+
+hm_status_t hm_index_iu8(hm_context c, hm_index p) {
+    return launch_index(c, p, nullptr, p.m == 1 ? 1 : query_tile(p.m), true);
+}
+hm_status_t hm_index_iu8_with_maxima(hm_context c, hm_index p, unsigned *maxima) {
+    if (!aligned(maxima, 4)) return HM_INVALID_ARGUMENT;
+    return launch_index(c, p, maxima, query_tile(p.m), true);
+}
+hm_status_t hm::bench::index_rows(hm_context c, hm_index p, unsigned rows, bool waves10) {
+    if (rows != 1 && rows != 4 && rows != 8) return HM_INVALID_ARGUMENT;
+    return launch_index(c, p, nullptr, rows, waves10);
 }
 size_t hm_select_scratch_bytes(unsigned m, unsigned n, int compact) {
     if (!m || m > 65535 || !n || n > HM_CONTEXT_MAX) return 0;
     return size_t(m) * row_words(n, compact) * sizeof(unsigned);
 }
-hm_status_t hm_select_tiled(hm_context c, hm_selection p) {
+static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *maxima,
+                                 bool combined = true) {
     size_t bytes = hm_select_scratch_bytes(p.m, p.n, p.candidate_ids != nullptr);
     if (!bytes || !valid(c) || !aligned(p.logits, 4) || !aligned(p.lengths, 4) ||
         !aligned(p.positions, 4) || !aligned(p.scratch, 4) || p.scratch_bytes < bytes ||
         (p.block_ids && !aligned(p.block_ids, 4)) ||
         (p.candidate_ids && (!aligned(p.candidate_ids, 4) || p.blocks || p.block_ids)))
         return HM_INVALID_ARGUMENT;
+    if (maxima) {
+        size_t blocks = size_t(p.m) * ((p.n + 7) / 8), size = blocks * sizeof(unsigned);
+        if (p.candidate_ids || (!p.blocks && !p.block_ids) ||
+            overlaps(maxima, size, p.scratch, p.scratch_bytes) ||
+            overlaps(maxima, size, p.logits, size_t(p.m) * p.n * sizeof(float)) ||
+            overlaps(maxima, size, p.lengths, size_t(p.m) * sizeof(unsigned)) ||
+            overlaps(maxima, size, p.positions, size_t(p.m) * HM_TOP_TOKENS * sizeof(int)) ||
+            overlaps(maxima, size, p.blocks, blocks) ||
+            overlaps(maxima, size, p.block_ids, size_t(p.m) * HM_TOP_BLOCKS * sizeof(unsigned)))
+            return HM_INVALID_ARGUMENT;
+        // With emitted peaks the two rankings are independent. Long
+        // rows share the resident grid when the batch is small.
+        if (combined) {
+            Selection s{p, p.n, 0, 0, HM_TOP_TOKENS, maxima};
+            dim3 rows(2, p.m);
+            if (p.n <= 4096)
+                select_local<256, 16, false, true><<<rows, 256, 0, stream(c)>>>(s, c.device_error);
+            else if (p.n <= 16384)
+                select_local<512, 32, false, true><<<rows, 512, 0, stream(c)>>>(s, c.device_error);
+            else {
+                auto grid = selection_grid(p.m, p.n, HM_TARGET_WGPS);
+                if (grid.tokens > 1) {
+                    s.tiles = grid.tokens;
+                    s.stride = row_words(p.n, false);
+                    void *args[] = {&s, &c.device_error};
+                    auto kernel = grid.items == 16 ? select_local<256, 16, false, true, true>
+                                : grid.items == 64 ? select_local<256, 64, false, true, true>
+                                                   : select_local<256, 0, false, true, true>;
+                    dim3 groups(grid.tokens + grid.blocks, p.m);
+                    return hipLaunchCooperativeKernel(kernel, groups, dim3(256), args, 0, stream(c))
+                                   == hipSuccess ? HM_OK : HM_HIP_ERROR;
+                }
+                select_local<512, 0, false, true><<<rows, 512, 0, stream(c)>>>(s, c.device_error);
+            }
+            return launched();
+        }
+    }
     auto status = select_pass(c, p, false);
     if (status != HM_OK || (!p.blocks && !p.block_ids)) return status;
-    return select_pass(c, p, true);
+    return select_pass(c, p, true, maxima);
+}
+hm_status_t hm_select_tiled(hm_context c, hm_selection p) {
+    return select_scores(c, p, nullptr);
+}
+hm_status_t hm_select_tiled_with_maxima(hm_context c, hm_selection p, const unsigned *maxima) {
+    if (!aligned(maxima, 4)) return HM_INVALID_ARGUMENT;
+    return select_scores(c, p, maxima);
+}
+hm_status_t hm::bench::separate_selection(hm_context c, hm_selection p, const unsigned *maxima) {
+    if (!aligned(maxima, 4)) return HM_INVALID_ARGUMENT;
+    return select_scores(c, p, maxima, false);
 }

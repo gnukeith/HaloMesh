@@ -38,10 +38,11 @@ struct Scales {
     vector<hm_exceptions> index;
     vector<uint8_t> values;
     static constexpr unsigned lut = 0x7e7d7c7b;
-    explicit Scales(const vector<uint8_t> &x)
+    explicit Scales(const vector<uint8_t> &x, unsigned table = lut)
         : codes((x.size() + 15) / 16), pages((x.size() + 1023) / 1024), index(32) {
         for (size_t i = 0; i < x.size(); i++) {
-            unsigned code = unsigned(x[i]) - 123;
+            unsigned code = 0;
+            while (code < 4 && uint8_t(table >> (8 * code)) != x[i]) ++code;
             if (code > 3) {
                 auto &page = pages[i / 1024];
                 if (!page) {

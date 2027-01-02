@@ -123,12 +123,24 @@ HM_INLINE Pairs decode8(unsigned w) {
 struct BfPairs {
     unsigned lo, hi;
 };
-HM_INLINE BfPairs fp4_bf16(unsigned code) {
-    unsigned u = perm(code >> 4, code, 0x05010400);
+// Select either four-nibble sub-block directly from the packed word.
+// Both halves share the same shift and use the sign bit even for zero.
+template <bool Upper = false, bool IntegerDot = false> HM_INLINE BfPairs fp4_bf16(unsigned code) {
+    unsigned u = perm(code >> 4, code, Upper ? 0x07030602 : 0x05010400);
     unsigned mag = u & 0x07070707;
     unsigned lo = perm(0xc0804000, 0xc0800000, mag);
-    unsigned hi = perm(0x40404040, 0x3f3f3f00, mag) | ((u & 0x08080808) << 4);
+    // An exponent offset of ten makes E4M3 * E2M1 an integer. Leave
+    // both zeros untouched. The native FP4 bytes never change.
+    unsigned hi = perm(IntegerDot ? 0x45454545 : 0x40404040,
+                       IntegerDot ? 0x44444400 : 0x3f3f3f00, mag) | ((u & 0x08080808) << 4);
     return {perm(hi, lo, 0x05010400), perm(hi, lo, 0x07030602)};
+}
+
+// The smallest nonzero product is 2^-9 * 2^-1. WMMA can leave low
+// fractional bits even when every product is integral. Remove them at
+// the K32 boundary before applying the two original powers of two.
+HM_INLINE float mx_group_sum(float integer_dot, float sx = 1.f) {
+    return __builtin_rintf(integer_dot) * (sx * 0x1p-10f);
 }
 
 // The low three bits index E4M3 subnormals. Normals only need a bias shift.

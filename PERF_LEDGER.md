@@ -118,3 +118,39 @@ Measured hardware ceilings on `node-0` (AMD Radeon 8060S `gfx1151`, Fedora 45 ke
   3. **General-chat decode (`28-37 tok/s` vs 120+ target):** At `M=6`, 40-layer heaviest-rank weight reads alone have a `40-44 ms` physical DRAM floor (`243.6 GB/s`), so reaching 100+ tok/s on general chat losslessly requires a checkpoint-matched drafter with `tau >= 5` or `M=11/16` tree speculation once a fine-tune-matched drafter is available.
   4. **Power profile (`balanced` 100 W vs `performance` 120 W):** Kept at `balanced` because `node-1` reached 99C during sustained 1M prefill; improving `node-1` cooling/fan curve would unlock ~15% higher sustained GPU clocks.
 - **Verdict:** **KEPT (V15.1 LIVE).**
+
+## 2026-12-24 · V16 phase 0 and 1 · Archived evidence at `86b83ac`
+
+**Hold.** We left the running service untouched. No new inference requests, deployment, training or performance claim. The evidence below comes from separate runs. None identifies a matched V16b comparison.
+
+### Historical workloads
+
+`v151_live_bench.jsonl` has five runs each of chat (median 27.73 tok/s), short code generation (35.88) and a repeated edit (78.53, median 384 cached prompt tokens). These workloads leave multi-file edits and tool-call loops unmeasured. The mixed test reports a 685.7 ms p99 gap between stream chunks. Token timestamps are needed for p99 inter-token latency.
+
+| Cold workload | Actual tokens | Runs | Median TTFT [min, max] in ms | Tokens/s | TTFT budget at 3,000 tokens/s | Speedup needed |
+|---|---:|---:|---:|---:|---:|---:|
+| pp4096 | 3,975 | 5 | 4,652 [4,641, 4,664] | 854.4 | 1,325 ms | 3.51× |
+| pp8192 | 7,925 | 3 | 9,314 [9,302, 9,326] | 850.8 | 2,642 ms | 3.53× |
+| 64K | 69,650 | 1 | 93,977 | 741.1 | 23,217 ms | 4.05× |
+
+Rates divide actual prompt tokens by time to first output. The short prefill harness set `correct=true` without comparing tokens. Even a 3× improvement on the single long prompt would still take 31.33 s.
+
+### What the timings support
+
+- The Dec 23 gateway journal has 2,033 timing records across several formats. Six consecutive single-slot, six-row steps took 83.50 ms median [81.86, 85.05]. Median MoE was 30.60 ms and drafting 7.50 ms. Those six records lack model IDs and emitted token counts. A 3,972-row split step reported 5,163.55 ms in `gpu` against 4,851.35 ms in `TOT`. These timers cannot be added to determine exposed RDMA time.
+- Offline `perf_gate.py` screening of `v15_ctrl.jsonl` vs `v16_cand.jsonl` failed 49 of 553 metrics at 1% tolerance. All six grouped MoE shapes slowed 14–30%. At 4,096 rows the median rose from 42.19 to 48.20 ms (16.03 to 14.03 useful TF/s). Synthetic six-row dedup with 18 distinct experts improved 1.67% (188.3 to 191.5 logical weight GB/s). Physical DRAM counters and build hashes are absent. Ten event samples per side cannot establish independent runs. Separate `v16_ab` and `v16_ba` files contain only `correct=false`.
+- DFly2-Spellbreak-V1 offline greedy replay with the full vocabulary on 20 validation trajectories raised mean emitted tokens per step from 2.584 to 3.150. Tool use rose 92.2%, chat 1.0% (two trajectories) and coding 0.9% (three). The single agentic edit was unchanged. The run reports `test_scored=false`. Only 5 of 98 chat starts with at least six tokens left accepted all five drafts. Keeping those starts and first five proposals fixed, even 11 perfect extra proposals give at most `(247 + 11 × 5) / 98 = 3.082`. A fresh rollout changes the starting prefixes.
+
+### Conditional decode budget
+
+For `M = K + 1` linear verification rows, let `U` be the mean number of distinct target experts per layer across all 40 layers. Independent uniform routing already has collisions, with `U_ind = 384 × (1 − (63/64)^M)`. Define `α = 1 − U/U_ind`. The logs contain no target expert IDs. A fixed 10.9 GB at 243.6 GB/s gives 134.1 tok/s for six emitted tokens with zero other cost. That byte count remains unverified.
+
+At 4K context, a model using the largest payload per layer, one read per weight, HMZ3, direct HMU2, mean packed expert sizes and assumed 15.5% HMF8 savings on `wo_a` and shared projections gives `W ≈ 4.10059 + 0.239634 U + 0.00000768 M` decimal GB. At 85% of 243.6 GB/s and a fixed 1.5 ms for all drafting per step, a rate `r` needs at least `r × (W/207.06 + 0.0015)` emitted tokens per step. This omits KV traffic and exposed communication and launch costs.
+
+| Verification rows | 6 | 8 | 10 | 12 | 16 | 24 |
+|---|---:|---:|---:|---:|---:|---:|
+| Independent mean experts | 34.62 | 45.46 | 55.95 | 66.12 | 85.53 | 120.86 |
+| Largest U at 150 tok/s with full acceptance | 16.15 | 27.68 | 39.20 | 50.72 | 73.76 | 119.84 |
+| Largest U at 240 tok/s with full acceptance | <6, impossible | 10.39 | 17.59 | 24.80 | 39.20 | 68.00 |
+
+**Open checks.** The dev-host gfx1151 Release runtime build fails at `runtime_internal.hpp:186,992`. The V3 descriptor limit expands snapshot storage to 10,579,968 bytes against 6,291,456 and the HIP argument budget to 12,560 against 4,096. Preserve both guards. Before timing changes, trace target routing separately for committed windows and verifier rows including rejected drafts. Measure actual emissions, rank-aligned waits and cold TTFT. Require exact greedy and sampled verification plus at least five independent matched runs per side in ABBA order.

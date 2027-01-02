@@ -2,11 +2,15 @@
 #include "../tests/bench_check.hpp"
 #include "../tests/oracle.hpp"
 #include "../tests/v9_routes.hpp"
+#include "../tests/index_slots.hpp"
 #include "halomesh_graph.hpp"
+#include "variants.hpp"
+#include "common.hpp"
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -38,6 +42,9 @@ template <class T> struct Buffer {
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
     ~Buffer() { check(hipFree(p)); }
+    void poison(int byte = 0xff) {
+        check(hipMemsetAsync(p, byte, size * sizeof(T)));
+    }
     vector<T> read() const {
         vector<T> h(size);
         check(hipMemcpy(h.data(), p, size * sizeof(T), hipMemcpyDeviceToHost));
@@ -75,6 +82,7 @@ struct Measurement {
 
 struct Bench {
     vector<Measurement> *gate;
+    bool reverse = false;
     std::optional<ColdBuffers> cold;
     Buffer<uint32_t> error{vector<uint32_t>{0}};
     hm_context ctx{nullptr, error.p};
@@ -423,19 +431,35 @@ void invalid_inputs(Bench &b) {
 #include "../tests/bench_v10.hpp"
 #include "../tests/bench_v14.hpp"
 #include "../tests/bench_v15.hpp"
+#include "../tests/bench_hc.hpp"
+#include "../tests/bench_v16.hpp"
 } // namespace
 
 int main(int argc, char **argv) {
-    bool cold = false, gate = false;
-    for (int i = 1; i < argc; i++) {
+    bool cold = false, gate = false, v16_only = false, v15_only = false, reverse = false;
+    bool grouped_only = argc == 2 && std::string_view(argv[1]) == "--grouped-check";
+    bool smoke = argc == 2 && std::string_view(argv[1]) == "--v16b-check";
+    std::optional<v9::RouteTrace> trace;
+    for (int i = 1; !grouped_only && !smoke && i < argc; i++) {
         std::string_view arg(argv[i]);
         if (arg == "--cold")
             cold = true;
         else if (arg == "--gate")
             gate = true;
-        else
-            fail("usage: halomesh_kernel_bench [--cold] [--gate]");
+        else if (arg == "--v16")
+            v16_only = true;
+        else if (arg == "--v15")
+            v15_only = true;
+        else if (arg == "--reverse")
+            reverse = true;
+        else if (arg == "--routes" && i + 1 < argc && !trace) {
+            std::ifstream file(argv[++i], std::ios::binary);
+            if (!trace.emplace().read(file)) fail("invalid route trace");
+        } else
+            fail("usage: halomesh_kernel_bench --grouped-check | --v16b-check | "
+                 "[--cold] [--gate] [--v15|--v16] [--reverse] [--routes FILE]");
     }
+    if (v15_only && (v16_only || trace || reverse)) fail("incompatible benchmark options");
     vector<Measurement> samples;
     hipDeviceProp_t device{};
     check(hipGetDeviceProperties(&device, 0));
@@ -443,13 +467,22 @@ int main(int argc, char **argv) {
     if (arch.substr(0, arch.find(':')) != HM_TARGET_ARCH)
         fail("device does not match build target");
     check(hipSetDevice(0));
+    if (grouped_only || smoke) {
+        {
+            Bench b(false, &samples);
+            grouped_checks(b);
+            if (smoke) v16b_checks(b);
+        }
+        std::puts("{\"correct\": true}");
+        return 0;
+    }
     if (!gate)
         std::printf("{\"target\":\"%s\",\"seed\":1151,\"warmup\":4,\"runs\":10,"
                     "\"GB_s_ceiling\":%.2f,\"TFLOPS_ceiling\":%.2f,"
                     "\"cache\":\"%s\",\"sweep_bytes\":%u}\n",
                     HM_TARGET_ARCH, bandwidth, compute, cold ? "cold" : "warm",
                     cold ? sweep_bytes : 0);
-    {
+    if (!v16_only) {
         Bench b(cold, gate ? &samples : nullptr);
         scale_edges(b);
         invalid_inputs(b);
@@ -521,6 +554,12 @@ int main(int argc, char **argv) {
         packed_fp8_bench(b, 3, 2, 35, 512);
         packed_fp8_bench(b, 65, 2, 35, 1536);
         bench_v15(b);
+    }
+    if (!v15_only) {
+        rng.seed(1151);
+        Bench b(cold, gate ? &samples : nullptr);
+        b.reverse = reverse;
+        bench_v16(b, trace ? &*trace : nullptr);
     }
     if (gate)
         for (unsigned i = 0; i < 10; i++) {

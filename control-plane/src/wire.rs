@@ -26,9 +26,7 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const MAX_DSML_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-// Strictly below armor/src/armor.cpp's 8,192-byte trusted_user_request cap so
-// coding-agent skill catalogs never fail closed on oversized contexts.
-const MAX_ARMOR_CONTEXT_BYTES: usize = 7 * 1024;
+const MAX_ARMOR_CONTEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
@@ -698,6 +696,7 @@ fn build_armor_context(messages: &[ChatMessage]) -> String {
     }
     let start = last_real_user.unwrap_or(0);
     let mut parts: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
     for message in &messages[start..] {
         let mut texts: Vec<String> = Vec::new();
         if let Some(Value::String(text)) = &message.content {
@@ -736,17 +735,20 @@ fn build_armor_context(messages: &[ChatMessage]) -> String {
                 }
             }
         }
-        parts.extend(texts);
+        for text in texts {
+            bytes = bytes.saturating_add(text.len() + 1);
+            if bytes <= MAX_ARMOR_CONTEXT_BYTES {
+                parts.push(text);
+            }
+        }
     }
     let joined = parts.join("\n");
     if joined.len() > MAX_ARMOR_CONTEXT_BYTES {
-        // Keep the trailing window so injected skill/runtime prefixes never
-        // truncate the user's actual request or the latest tool result.
-        let mut begin = joined.len() - MAX_ARMOR_CONTEXT_BYTES;
-        while begin < joined.len() && !joined.is_char_boundary(begin) {
-            begin += 1;
+        let mut end = MAX_ARMOR_CONTEXT_BYTES;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
         }
-        joined[begin..].to_owned()
+        joined[..end].to_owned()
     } else {
         joined
     }

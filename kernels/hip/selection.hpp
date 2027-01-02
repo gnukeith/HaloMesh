@@ -9,6 +9,24 @@ namespace hm {
 #define HM_SELECT inline
 #endif
 constexpr unsigned tile = 1024;
+// Split a long row between token and block rankings. Four 256-thread
+// workgroups per WGP require eight waves/SIMD. When the scores no longer
+// fit in registers, stream them through the same resident grid.
+struct SelectionGrid {
+    unsigned tokens, blocks, items;
+};
+inline SelectionGrid selection_grid(unsigned m, unsigned n, unsigned wgps) {
+    unsigned budget = 4 * wgps / m;
+    if (budget < 3) return {1, 1, 0};
+    for (unsigned items = 16; items <= 64; items *= 4) {
+        unsigned capacity = 256 * items;
+        unsigned tokens = (n + capacity - 1) / capacity;
+        unsigned blocks = (tokens + 7) / 8;
+        if (tokens + blocks <= budget) return {tokens, blocks, items};
+    }
+    unsigned blocks = (budget + 8) / 9;
+    return {budget - blocks, blocks, 0};
+}
 HM_SELECT unsigned score_width(unsigned n, bool compact) {
     return compact && n > HM_CANDIDATE_KEYS ? unsigned(HM_CANDIDATE_KEYS) : n;
 }
@@ -29,9 +47,26 @@ HM_SELECT unsigned score_key(float x) {
 HM_SELECT bool matches(unsigned key, unsigned prefix, unsigned shift) {
     return key && (key & (0xffffff00u << shift)) == prefix;
 }
+struct Cutoff {
+    unsigned key, rank;
+};
+// A complete bin accepts every key at or above its lower bound. Encode
+// that with a strict comparison and no ties. Zero always excludes padding.
+HM_SELECT Cutoff select_bin(unsigned low, unsigned need, unsigned count) {
+    if (need == count) return {low ? low - 1 : 0, 0};
+    return {low, need};
+}
+HM_SELECT unsigned emitted_key(unsigned high, unsigned block, unsigned len) {
+    return len && block == (len - 1) / 8 ? UINT32_MAX : high;
+}
 // A local pass has at most 16384 scores, so both counts fit in one word.
 HM_SELECT unsigned winner_count(unsigned key, unsigned cutoff) {
     return key > cutoff ? 1u : (key && key == cutoff ? 1u << 16 : 0u);
+}
+// A streaming wave can see 65536 ties, but later waves only need to
+// know how many are still eligible. Sixteen ranks of 2048 fit in 16 bits.
+HM_SELECT unsigned wave_winners(unsigned above, unsigned tied, unsigned rank) {
+    return above | ((tied < rank ? tied : rank) << 16);
 }
 HM_SELECT unsigned kept_before(unsigned count, unsigned rank) {
     unsigned ties = count >> 16;

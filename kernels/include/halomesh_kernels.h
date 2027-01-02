@@ -150,7 +150,7 @@ hm_status_t hm_moe_persistent(hm_context, hm_moe, uint32_t cooperative_blocks);
 // Reassociates FP32 projection sums. Keeps BF16 boundaries and ascending ID order, shared last.
 hm_status_t hm_moe_persistent_fast(hm_context, hm_moe, uint32_t cooperative_blocks);
 
-// Decode up to 16 rows with 1..8 distinct routes per row, topk..512 experts.
+// Decode up to 64 rows with 1..8 distinct routes per row, topk..512 experts.
 // k and hidden are multiples of 32 through 65536. Input, scratch and weight
 // data require 16-byte alignment. Invalid device IDs set HM_INVALID_ARGUMENT.
 // The shared expert is either expert[experts] (FP8) or all three BF16 matrices.
@@ -188,6 +188,38 @@ typedef struct {
 } hm_moe_grouped;
 size_t hm_moe_grouped_scratch_bytes(uint32_t m, uint32_t k, uint32_t hidden, uint32_t experts);
 hm_status_t hm_moe_grouped_prefill(hm_context, hm_moe_grouped);
+
+// HMU2 keeps the original MXFP4 bytes and losslessly packs their UE8M0
+// scales. Each device matrix has one code per 32 weights. With no exceptions
+// set pages, exceptions and values to NULL together. Otherwise supply all
+// three as described for hm_scales2, including the empty page at offset 0.
+typedef struct {
+    const uint8_t *data;
+    hm_scales2 scales;
+} hm_weights_u2;
+typedef struct {
+    hm_weights_u2 w1, w3, w2;
+} hm_expert_u2;
+
+// routed[base.experts] is a device array in expert ID order. The routed
+// entries of base.expert are ignored. Its last entry, base.expert[base.experts],
+// remains raw FP8 unless dedup uses the three native BF16 shared matrices.
+// Use the same scratch sizes and alignment as the corresponding raw calls.
+typedef struct {
+    hm_moe base;
+    const hm_expert_u2 *routed;
+} hm_moe_u2;
+typedef struct {
+    hm_moe_dedup base;
+    const hm_expert_u2 *routed;
+} hm_moe_dedup_u2;
+typedef struct {
+    hm_moe_grouped base;
+    const hm_expert_u2 *routed;
+} hm_moe_grouped_u2;
+hm_status_t hm_moe_persistent_fast_u2(hm_context, hm_moe_u2, uint32_t cooperative_blocks);
+hm_status_t hm_moe_decode_dedup_u2(hm_context, hm_moe_dedup_u2);
+hm_status_t hm_moe_grouped_prefill_u2(hm_context, hm_moe_grouped_u2);
 
 // x and y [rows,width], weight[width]. eps must be positive and finite.
 hm_status_t hm_rmsnorm_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *weight, hm_bf16 *y,
@@ -244,7 +276,7 @@ typedef struct {
     const uint32_t *candidate_ids;
 } hm_index;
 hm_status_t hm_index_iu8(hm_context, hm_index);
-// Token IDs [M,512] in ascending order, padded with -1. For dense L20
+// Token IDs [M,512] in ascending order, padded with -1. For dense scores
 // optionally request a block mask [M,ceil(N/8)] and/or sorted block IDs
 // [M,2048] padded with UINT32_MAX. The newest reachable block is pinned.
 // Compact mode takes the same candidate_ids as scoring, returns absolute IDs
@@ -299,6 +331,42 @@ hm_status_t hm_moe_route_topk6_fp32(hm_context, const float *logits, const float
                                     uint32_t experts);
 hm_status_t hm_fp32_reduce3_bf16(hm_context, const float *r0, const float *r1, const float *r2,
                                  void *y, hm_dtype_t, uint32_t count);
+
+// Two decode projections of x[M,K] in one launch. A[Na,K] and B[Nb,K]
+// produce separate BF16 outputs [M,Na] and [M,Nb]. M=1..16, K%32=0.
+// x and raw matrices are 16-byte aligned. HMZ3 uses the original views.
+hm_status_t hm_bf16_gemm_pair_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *a,
+                                   const hm_bf16 *b, hm_bf16 *ya, hm_bf16 *yb,
+                                   uint32_t m, uint32_t na, uint32_t nb, uint32_t k);
+hm_status_t hm_zip3_gemm_pair_bf16(hm_context, const hm_bf16 *x, hm_zip3 a, hm_zip3 b,
+                                   hm_bf16 *ya, hm_bf16 *yb, uint32_t m, uint32_t na,
+                                   uint32_t nb, uint32_t k);
+
+// Decode M=2..8, topk=6. Select routes and build the validated schedule
+// in one block, then enqueue the same projections as hm_moe_decode_dedup.
+// The writable outputs ids and routes replace p.ids and p.routes. With
+// round_bf16=1 route weights are rounded to BF16 and expanded to FP32.
+hm_status_t hm_topk6_dedup_schedule(hm_context, const float *logits, const float *bias,
+                                   uint32_t *ids, float *routes, hm_moe_dedup p, int round_bf16);
+
+// Dense scores only, from flat keys or any paged source. Each row has
+// its own length and page table. Supply a separate, 4-byte aligned
+// maxima[M,ceil(N/8)] buffer. Pass the unmodified output to the selector
+// with the same logits and lengths. Scratch size is unchanged. Each call
+// launches one grid for all rows. Long rows in small batches use a HIP
+// cooperative grid sized for the configured workgroup processor count.
+hm_status_t hm_index_iu8_with_maxima(hm_context, hm_index, uint32_t *maxima);
+hm_status_t hm_select_tiled_with_maxima(hm_context, hm_selection, const uint32_t *maxima);
+
+// x and normalized [rows,width], residual and next [rows,4,width],
+// weight[width], mix[rows,24] from the preceding site's Sinkhorn.
+// The BF16 buffers are 16-byte aligned. Width is a multiple of 8 up to
+// 6144. Store all four BF16 streams before collapsing their rounded values.
+hm_status_t hm_hc_post_collapse_rmsnorm_bf16(hm_context, const hm_bf16 *x,
+                                            const hm_bf16 *residual, const float *mix,
+                                            const hm_bf16 *weight, hm_bf16 *next,
+                                            hm_bf16 *normalized, uint32_t rows, uint32_t width,
+                                            float eps);
 
 #ifdef __cplusplus
 }

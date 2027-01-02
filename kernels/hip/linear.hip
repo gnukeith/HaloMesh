@@ -2,6 +2,8 @@
 #include "packed.hpp"
 #include "grouped.hpp"
 #include "selection.hpp"
+#include "variants.hpp"
+#include "router.hpp"
 #include <hip/hip_cooperative_groups.h>
 #include <algorithm>
 #include <type_traits>
@@ -14,10 +16,34 @@ using Acc = float __attribute__((ext_vector_type(8)));
 using Words4 = unsigned __attribute__((ext_vector_type(4)));
 using Pair = _Float16 __attribute__((ext_vector_type(2)));
 
+// Internal launch arguments keep all base fields accessible. Shared-only
+// launches take the original base and never touch the routed table.
+template <class Base> struct U2 : Base {
+    const hm_expert_u2 *routed;
+};
+
+template <bool Shared = false>
+__device__ __forceinline__ const auto &expert(const auto &p, unsigned id) {
+    if constexpr (!Shared && requires { p.routed; })
+        return p.routed[id];
+    else
+        return p.expert[id];
+}
+
+__device__ inline bool valid_matrix(hm_weights w) {
+    return w.data && !(reinterpret_cast<uintptr_t>(w.data) & 15) && w.scales;
+}
+__device__ inline bool valid_matrix(hm_weights_u2 w) { return valid_u2(w); }
+__device__ inline bool valid_expert(const auto &w) {
+    return valid_matrix(w.w1) && valid_matrix(w.w3) && valid_matrix(w.w2);
+}
+__device__ inline uint8_t weight_code(hm_weights w, size_t i) { return w.scales[i]; }
+__device__ inline uint8_t weight_code(hm_weights_u2 w, size_t i) { return scale2(w.scales, i); }
+
 template <bool EightBit>
-__device__ inline float factor(hm_weights w, uint32_t row, uint32_t blocks, uint32_t b,
+__device__ inline float factor(const auto &w, uint32_t row, uint32_t blocks, uint32_t b,
                                uint32_t *err) {
-    uint8_t s = w.scales[size_t(EightBit ? row / 32 : row) * blocks + b];
+    uint8_t s = weight_code(w, size_t(EightBit ? row / 32 : row) * blocks + b);
     if (s == 255) reject(err);
     return scale(s);
 }
@@ -47,17 +73,18 @@ __device__ inline float strict_fma(float x, float w, float acc) {
     return result;
 }
 
-template <bool EightBit, bool Strict = false, bool Moe = false>
-__device__ inline float dot(const Group &a, hm_weights w, unsigned col, unsigned blocks, unsigned b,
+template <bool EightBit, bool Strict = false, bool Moe = false,
+          bench::Load Policy = bench::Load::nt>
+__device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigned blocks, unsigned b,
                             uint32_t *err) {
-    const auto *p = w.data + (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
+    size_t offset = (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
     float s = factor<EightBit>(w, col, blocks, b, err);
     float part[4]{};
     bool invalid = false;
     unsigned flags = 0;
 #pragma unroll
     for (int h = 0; h < (EightBit ? 2 : 1); h++) {
-        auto words = __builtin_nontemporal_load(reinterpret_cast<const Words4 *>(p + 16 * h));
+        auto words = weight_load<Policy, Words4>(w.data, offset + 16 * h);
         if constexpr (!EightBit) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -131,7 +158,7 @@ __device__ void quant_strip(Group &g, unsigned strip, Eight v, unsigned *err) {
 template <bool Fused, unsigned Lanes>
 constexpr unsigned gemv_threads = Lanes == 32 && !Fused ? 256 : 128;
 
-template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped>
+template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy>
 __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
                      unsigned n, unsigned blocks, uint32_t *err) {
     extern __shared__ Group a[];
@@ -164,14 +191,13 @@ __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_
                 }
             } else {
                 for (unsigned b = lane; b < count; b += Lanes)
-                    gate += dot<EightBit>(a[b], w, col, blocks, start + b, err);
+                    gate += dot<EightBit, false, false, Policy>(a[b], w, col, blocks, start + b, err);
             }
         }
         if (start + count < blocks) sync_lds();
     }
     if constexpr (!Fused) {
-#pragma unroll
-        for (int mask = Lanes / 2; mask; mask >>= 1) gate += __shfl_xor(gate, mask, Lanes);
+        gate = sum_wave<Lanes>(gate);
     }
     if (!lane && col < n) {
         if constexpr (Fused) {
@@ -233,31 +259,29 @@ struct Decoded {
     float sx, sw;
 };
 
-template <bool EightBit>
+template <bool EightBit, bool IntegerDot = false>
 __device__ inline Fragment decode_weight(typename Inputs<EightBit>::Packed packed, unsigned *err) {
-    bool invalid = false;
-    using Codes = unsigned short __attribute__((ext_vector_type(EightBit ? 8 : 4)));
-    using Words = unsigned __attribute__((ext_vector_type(8)));
-    Codes codes = __builtin_bit_cast(Codes, packed);
-    Words weights;
+    if constexpr (!EightBit) {
+        BfPairs pairs[]{fp4_bf16<false, IntegerDot>(packed.x), fp4_bf16<true, IntegerDot>(packed.x),
+                        fp4_bf16<false, IntegerDot>(packed.y), fp4_bf16<true, IntegerDot>(packed.y)};
+        return __builtin_bit_cast(Fragment, pairs);
+    } else {
+        auto words = __builtin_bit_cast(Words4, packed);
+        BfPairs pairs[4];
+        unsigned flags = 0;
 #pragma unroll
-    for (int i = 0; i < (EightBit ? 8 : 4); i++) {
-        if constexpr (EightBit) {
-            invalid |= (codes[i] & 127) == 127 || (codes[i] & 0x7f00) == 0x7f00;
-            weights[i] = fp8_bf16_pair(codes[i]);
-        } else {
-            auto pairs = fp4_bf16(codes[i]);
-            weights[2 * i] = pairs.lo;
-            weights[2 * i + 1] = pairs.hi;
+        for (unsigned i = 0; i < 4; ++i) {
+            flags |= fp8_nan_flags(words[i]);
+            pairs[i] = fp8_bf16x4(words[i]);
         }
+        if (flags & 0x80808080) reject(err);
+        return __builtin_bit_cast(Fragment, pairs);
     }
-    if (invalid) reject(err);
-    return __builtin_bit_cast(Fragment, weights);
 }
 
 template <bool EightBit> __device__ inline Decoded decode(Inputs<EightBit> in, uint32_t *err) {
     float high = peak<16>(in.x, err);
-    float sx = activation_scale(fmaxf(high, __shfl_xor(high, 16, 32)));
+    float sx = activation_scale(fmaxf(high, exchange<16>(high)));
     float inv = inverse_activation_scale(sx);
     Decoded out{{}, {}, sx, scale(in.scale)};
     if (in.scale == 255) reject(err);
@@ -292,7 +316,7 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
         part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(half ? d.x : ax, half ? d.w : bw, part);
 #pragma unroll
         for (int i = 0; i < 8; i++)
-            total[i] += part[i] * __shfl(d.sx, 2 * i + half, 32) * d.sw;
+            total[i] += part[i] * wmma_scale(d.sx, half, i) * d.sw;
     }
     __shared__ float partial[8][Waves][32];
 #pragma unroll
@@ -313,12 +337,26 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
 }
 
 template <unsigned Rows, unsigned Lanes = 4> struct Tile {
+    static constexpr unsigned lanes = Lanes;
+    __device__ static unsigned scale_row(unsigned c, unsigned) { return c; }
     BfTile<Rows> data;
     float scale[Rows];
     // Stagger scale blocks across the 32 banks when several lanes
     // stage the same weight row at once.
     unsigned padding[32 / Lanes];
 };
+
+// Grouped projections can drop every pad. Stagger the weight scale
+// banks by K slot instead. Activation scales retain their row indices.
+template <unsigned Rows, unsigned Lanes = 4> struct CompactTile {
+    static constexpr unsigned lanes = Lanes;
+    __device__ static unsigned scale_row(unsigned c, unsigned slot) {
+        return weight_scale_row<Lanes>(c, slot);
+    }
+    BfTile<Rows> data;
+    float scale[Rows];
+};
+static_assert(sizeof(CompactTile<64>) == 64 * 68);
 
 // Keep the next 16 bytes per lane packed in VGPRs while WMMA consumes
 // the current decoded panel in LDS.
@@ -328,46 +366,38 @@ struct WeightLoad {
 };
 
 template <bool EightBit, unsigned Lanes = 4>
-__device__ WeightLoad fetch_weight(hm_weights w, unsigned c, unsigned n, unsigned blocks,
+__device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsigned blocks,
                                     unsigned z) {
     WeightPanel<EightBit, Lanes> pos(threadIdx.x);
     unsigned b = z + pos.block;
     if (c >= n || b >= blocks) return {};
     size_t i = (size_t(c) * blocks + b) * (EightBit ? 2 : 1) + pos.half;
-    return {load<uint4>(w.data + 16 * i), w.scales[size_t(EightBit ? c / 32 : c) * blocks + b]};
+    return {load<uint4>(w.data + 16 * i), weight_code(w, size_t(EightBit ? c / 32 : c) * blocks + b)};
 }
 
-template <bool EightBit, unsigned Cols, unsigned Lanes>
-__device__ void stage_weight(Tile<Cols, Lanes> *panel, unsigned c, WeightLoad v, unsigned *err,
-                             unsigned phase_base = 0, unsigned stages = WeightPanel<EightBit, Lanes>::depth) {
-    WeightPanel<EightBit, Lanes> pos(threadIdx.x);
+template <bool EightBit, bool IntegerDot = false, class Panel>
+__device__ void stage_weight(Panel *panel, unsigned c, WeightLoad v, unsigned *err,
+                             unsigned phase_base = 0,
+                             unsigned stages = WeightPanel<EightBit, Panel::lanes>::depth) {
+    WeightPanel<EightBit, Panel::lanes> pos(threadIdx.x);
     unsigned slot = pos.block - phase_base;
     if (pos.block < phase_base || slot >= stages) return;
     auto &tile = panel[slot];
     if (v.code == 255) reject(err);
-    if (!pos.half) tile.scale[c] = scale(v.code);
+    if (!pos.half) tile.scale[Panel::scale_row(c, slot)] = scale(v.code);
     if constexpr (EightBit) {
-        auto words = __builtin_bit_cast(Words4, v.data);
-        BfPairs pairs[4];
-        unsigned flags = 0;
-#pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            flags |= fp8_nan_flags(words[i]);
-            pairs[i] = fp8_bf16x4(words[i]);
-        }
-        if (flags & 0x80808080) reject(err);
-        tile.data.put(c, pos.half, __builtin_bit_cast(Fragment, pairs));
+        tile.data.put(c, pos.half, decode_weight<true>(v.data, err));
     } else {
-        tile.data.put(c, 0, decode_weight<false>({v.data.x, v.data.y}, err));
-        tile.data.put(c, 1, decode_weight<false>({v.data.z, v.data.w}, err));
+        tile.data.put(c, 0, decode_weight<false, IntegerDot>({v.data.x, v.data.y}, err));
+        tile.data.put(c, 1, decode_weight<false, IntegerDot>({v.data.z, v.data.w}, err));
     }
 }
 
 // The two WMMA halves share one activation scale and one weight scale.
 // Add each block in K order, including the last short panel.
-template <unsigned Jobs = 0, bool Packed = false, unsigned Rows, unsigned Cols, unsigned Lanes>
-__device__ void accumulate(Acc &total, const Tile<Rows> &x, const Tile<Cols, Lanes> &w,
-                           unsigned r, unsigned c) {
+template <unsigned Jobs = 0, bool Packed = false, class A, class W>
+__device__ void accumulate(Acc &total, const A &x, const W &w, unsigned r, unsigned c,
+                           unsigned slot = 0) {
     unsigned lane = threadIdx.x % 16, half = threadIdx.x / 16 % 2;
     constexpr unsigned width = Jobs ? Jobs : 16;
     Acc part{};
@@ -381,7 +411,7 @@ __device__ void accumulate(Acc &total, const Tile<Rows> &x, const Tile<Cols, Lan
     }
 #pragma unroll
     for (unsigned i = 0; i < width / 2; ++i)
-        total[i] += part[i] * x.scale[r + 2 * i + half] * w.scale[c];
+        total[i] += part[i] * x.scale[r + 2 * i + half] * w.scale[W::scale_row(c, slot)];
 }
 
 template <bool EightBit, unsigned Cols, class X>
@@ -497,14 +527,14 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
         run.template operator()<128>();
 }
 
-template <bool EightBit, bool Fused, bool Grouped = false>
+template <bool EightBit, bool Fused, bool Grouped = false, bench::Load Policy = bench::Load::nt>
 void launch_gemv(hm_context c, const hm_bf16 *x, hm_weights w, hm_weights up, void *y,
                  hm_dtype_t type, unsigned n, unsigned blocks, unsigned groups = 1) {
     size_t lds = std::min(blocks, gemv_capacity) * sizeof(Group);
     auto run = [&]<unsigned Lanes>() {
         constexpr unsigned threads = gemv_threads<Fused, Lanes>, cols = threads / Lanes;
         dim3 grid((n + cols - 1) / cols, groups);
-        gemv<EightBit, Fused, Lanes, Grouped>
+        gemv<EightBit, Fused, Lanes, Grouped, Policy>
             <<<grid, threads, lds, stream(c)>>>(x, w, up, y, type, n, blocks, c.device_error);
     };
     if (blocks < 32)
@@ -563,7 +593,7 @@ __device__ Pair quant_pair(float v, float &s, unsigned *err) {
     if (!isfinite(v)) reject(err);
     s = activation_scale(fmaxf(maximum<32>(fabsf(v)), 1.e-4f));
     float a = expand(round_e4m3(v * inverse_activation_scale(s)));
-    float b = __shfl_xor(a, 1, 32);
+    float b = exchange<1>(a);
     return Pair{_Float16(a), _Float16(b)};
 }
 
@@ -629,7 +659,7 @@ __global__ void rows(const unsigned *a, hm_weights w, hm_scales2 scales, float *
 }
 
 template <bool Shared, bool Fast = false>
-__device__ float projection(const Group *a, hm_weights w, unsigned col, unsigned blocks,
+__device__ float projection(const Group *a, const auto &w, unsigned col, unsigned blocks,
                             unsigned *err) {
     float total = 0;
     if constexpr (Fast) {
@@ -638,9 +668,7 @@ __device__ float projection(const Group *a, hm_weights w, unsigned col, unsigned
             const Group input = a[b];
             total += dot<Shared, false, true>(input, w, col, blocks, b, err);
         }
-#pragma unroll
-        for (unsigned mask = 4; mask; mask >>= 1) total += __shfl_xor(total, mask, 8);
-        return total;
+        return sum_wave<8>(total);
     }
     // Strict projections preserve FP32 group order at BF16 boundaries.
     for (unsigned first = 0; first < blocks; first += 32) {
@@ -656,7 +684,7 @@ __device__ float finish_hidden(float gate, float up, float route, unsigned *err)
 }
 
 template <bool Shared, bool Fast>
-__device__ float hidden_value(const Group *a, hm_expert w, unsigned col, unsigned blocks,
+__device__ float hidden_value(const Group *a, const auto &w, unsigned col, unsigned blocks,
                               float route, unsigned *err) {
     float gate = 0, up = 0;
     if constexpr (Fast) {
@@ -775,7 +803,7 @@ __device__ const Group *cache_groups(const Group *src, unsigned count) {
 }
 
 template <bool Shared, bool Cache>
-__global__ void moe_fast_w13(hm_moe p, unsigned *err) {
+__global__ void moe_fast_w13(auto p, unsigned *err) {
     unsigned k = p.k / 32, h = p.hidden / 32, r = blockIdx.z;
     unsigned slot = Shared ? 6 : blockIdx.y;
     unsigned id = Shared ? p.experts : p.ids[r * 6 + slot];
@@ -784,12 +812,21 @@ __global__ void moe_fast_w13(hm_moe p, unsigned *err) {
         return;
     }
     auto *a = static_cast<Group *>(p.groups);
+    auto &w = expert<Shared>(p, id);
+    if constexpr (requires { p.routed; }) {
+        if (!valid_expert(w)) {
+            if (!threadIdx.x) {
+                reject(err, HM_INVALID_ARGUMENT);
+                a[p.m * k + (r * 7 + slot) * h + blockIdx.x] = {};
+            }
+            return;
+        }
+    }
     auto *input = cache_groups<Cache>(a + r * k, k);
     float route = Shared ? 1.f : p.routes[r * 6 + slot];
     __shared__ float tile[32];
     unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
-    float value = hidden_value<Shared, true>(input, p.expert[id], blockIdx.x * 32 + wave,
-                                             k, route, err);
+    float value = hidden_value<Shared, true>(input, w, blockIdx.x * 32 + wave, k, route, err);
     if (!lane) tile[wave] = value;
     sync_lds();
     if (!wave) quant_group(tile[lane], a[p.m * k + (r * 7 + slot) * h + blockIdx.x], err);
@@ -797,18 +834,17 @@ __global__ void moe_fast_w13(hm_moe p, unsigned *err) {
 
 // Decode a group once, then finish each row's four partial sums before
 // loading another activation. This is the same dot2 tree as dot<...,false>.
-template <bool EightBit>
-__device__ __forceinline__ Group decode_group(hm_weights w, unsigned col, unsigned blocks,
+template <bool EightBit, bench::Load Policy = bench::Load::nt>
+__device__ __forceinline__ Group decode_group(const auto &w, unsigned col, unsigned blocks,
                                                unsigned b, unsigned *err) {
-    auto *data = reinterpret_cast<const Words4 *>(w.data) +
-                 (size_t(col) * blocks + b) * (EightBit ? 2 : 1);
+    size_t offset = (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
     Group result;
     result.scale = factor<EightBit>(w, col, blocks, b, err);
     auto &weights = result.pairs;
     unsigned flags = 0;
 #pragma unroll
     for (unsigned h = 0; h < (EightBit ? 2 : 1); h++) {
-        auto words = __builtin_nontemporal_load(data + h);
+        auto words = weight_load<Policy, Words4>(w.data, offset + 16 * h);
 #pragma unroll
         for (unsigned i = 0; i < 4; i++) {
             unsigned word = words[i];
@@ -836,11 +872,11 @@ __device__ __forceinline__ float group_product(const Group &x, const Group &w) {
     return ((part[0] + part[1]) + (part[2] + part[3])) * x.scale * w.scale;
 }
 
-template <unsigned M, bool EightBit = true>
-__device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, hm_weights w,
+template <unsigned M, bool EightBit = true, bench::Load Policy = bench::Load::nt>
+__device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, const auto &w,
                            unsigned col, unsigned blocks, unsigned b, unsigned *err,
                            unsigned rows = M) {
-    auto weight = decode_group<EightBit>(w, col, blocks, b, err);
+    auto weight = decode_group<EightBit, Policy>(w, col, blocks, b, err);
 #pragma unroll
     for (unsigned r = 0; r < M; r++) {
         __builtin_amdgcn_sched_barrier(0);
@@ -865,12 +901,102 @@ __device__ const Group *cache_rows(const Group *src, unsigned stride, unsigned s
     return cached;
 }
 
+struct SharedProjection {
+    const hm_expert *weight;
+    const Group *input;
+    Group *mid;
+    float *partial;
+    const unsigned *count;
+    unsigned m, k, h, stride;
+
+    // Dedup validates the shared entry while producing the schedule.
+    // Persistent has no schedule, so guard both stages before any load.
+    __device__ bool ready(unsigned *err) const {
+        if (count) return *count != 0;
+        if (valid_expert(*weight)) return true;
+        reject(err, HM_INVALID_ARGUMENT);
+        return false;
+    }
+};
+
+// Residue zero owns even lanes and residue one owns odd lanes of the
+// original wave. Each lane visits the same groups in the same order.
+template <unsigned M, bench::Load Policy>
+__global__ __launch_bounds__(256) void shared_partial(SharedProjection p, unsigned *err) {
+    if (!p.ready(err)) return;
+    unsigned t = threadIdx.x, part = blockIdx.z, base = blockIdx.y * M;
+    unsigned rows = min(M, p.m - base), blocks = p.k / 32;
+    unsigned col = blockIdx.x * 16 + t / 16, lane = t % 16;
+    constexpr unsigned pitch = M | 1, words = sizeof(Group) / 4;
+    __shared__ Group cache[16 * pitch];
+    float gate[M]{}, up[M]{};
+    for (unsigned z = 0; z < blocks; z += 32) {
+        if (z) sync_lds();
+        for (unsigned i = t; i < rows * 16 * words; i += 256) {
+            unsigned r = i / (16 * words), j = i / words % 16;
+            unsigned b = z + shared_k_block(j, part);
+            if (b >= blocks) continue;
+            const Group *src = p.input + (base + r) * blocks + b;
+            Group *dst = cache + j * pitch + r;
+            unsigned offset = i % words * 4;
+            __builtin_memcpy(reinterpret_cast<char *>(dst) + offset,
+                             reinterpret_cast<const char *>(src) + offset, 4);
+        }
+        sync_lds();
+        unsigned b = z + shared_k_block(lane, part);
+        if (b < blocks) {
+            shared_dot<M, true, Policy>(gate, cache + lane * pitch, 1, p.weight->w1,
+                                         col, blocks, b, err, rows);
+            shared_dot<M, true, Policy>(up, cache + lane * pitch, 1, p.weight->w3,
+                                         col, blocks, b, err, rows);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < M; ++r) {
+        if (r >= rows) continue;
+        float g = sum_wave<16>(gate[r]), u = sum_wave<16>(up[r]);
+        if (!lane) {
+            unsigned i = ((2 * part) * p.m + base + r) * p.h + col;
+            p.partial[i] = g;
+            p.partial[i + p.m * p.h] = u;
+        }
+    }
+}
+
+__global__ void shared_finish(SharedProjection p, unsigned *err) {
+    if (!p.ready(err)) return;
+    unsigned i = 256 * blockIdx.x + threadIdx.x, size = p.m * p.h;
+    if (i >= size) return;
+    float g = p.partial[i] + p.partial[2 * size + i];
+    float u = p.partial[size + i] + p.partial[3 * size + i];
+    unsigned slot = (i / p.h) * p.stride * (p.h / 32) + (i % p.h) / 32;
+    quant_group(finish_hidden(g, u, 1.f, err), p.mid[slot], err);
+}
+
+template <bench::Load Policy>
+hm_status_t shared_split(hm_context c, SharedProjection p) {
+    auto run = [&]<unsigned M>() {
+        dim3 grid(p.h / 16, (p.m + M - 1) / M, 2);
+        shared_partial<M, Policy><<<grid, 256, 0, stream(c)>>>(p, c.device_error);
+    };
+    if (p.m == 1)
+        run.template operator()<1>();
+    else if (p.m <= 4)
+        run.template operator()<4>();
+    else
+        run.template operator()<8>();
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    shared_finish<<<(p.m * p.h + 255) / 256, 256, 0, stream(c)>>>(p, c.device_error);
+    return launched();
+}
+
 template <unsigned M>
 __global__ void moe_fast_w13_shared(hm_moe p, unsigned *err) {
     unsigned k = p.k / 32, h = p.hidden / 32;
     unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32, col = blockIdx.x * 32 + wave;
     auto *a = static_cast<Group *>(p.groups);
     auto w = p.expert[p.experts];
+    if (!valid_expert(w)) return reject(err, HM_INVALID_ARGUMENT);
     float gate[M]{}, up[M]{};
     // Tile widths are multiples of the reduction width to preserve lane order.
     constexpr unsigned capacity = 2 * 32;
@@ -894,7 +1020,9 @@ __global__ void moe_fast_w13_shared(hm_moe p, unsigned *err) {
 }
 
 template <bool Cache, bool IncludeShared>
-__global__ void moe_fast_w2_routed(hm_moe p, unsigned *err) {
+__global__ void moe_fast_w2_routed(auto p, unsigned *err) {
+    if constexpr (IncludeShared)
+        if (!valid_expert(p.expert[p.experts])) return reject(err, HM_INVALID_ARGUMENT);
     unsigned r = blockIdx.y, h = p.hidden / 32;
     auto *ids = p.ids + r * 6;
     unsigned order = expert_order(ids, p.experts);
@@ -916,7 +1044,15 @@ __global__ void moe_fast_w2_routed(hm_moe p, unsigned *err) {
 #pragma unroll 1
     for (unsigned i = 0; i < 6; i++, order >>= 3) {
         unsigned slot = order & 7;
-        auto w = p.expert[ids[slot]].w2;
+        auto w = expert(p, ids[slot]).w2;
+        if constexpr (requires { p.routed; }) {
+            if (!valid_u2(w)) {
+                reject(err, HM_INVALID_ARGUMENT);
+                if constexpr (!IncludeShared)
+                    if (!(threadIdx.x % 8)) p.y[r * p.k + col] = 0;
+                return;
+            }
+        }
         out += expand(bf16(projection<false, true>(mid + slot * h, w, col, h, err)));
     }
     if constexpr (IncludeShared) {
@@ -928,6 +1064,7 @@ __global__ void moe_fast_w2_routed(hm_moe p, unsigned *err) {
 
 template <unsigned M>
 __global__ void moe_fast_w2_shared(hm_moe p, unsigned *err) {
+    if (!valid_expert(p.expert[p.experts])) return reject(err, HM_INVALID_ARGUMENT);
     unsigned h = p.hidden / 32;
     auto *mid = static_cast<const Group *>(p.groups) + M * (p.k / 32) + 6 * h;
     unsigned col = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
@@ -944,8 +1081,7 @@ __global__ void moe_fast_w2_shared(hm_moe p, unsigned *err) {
     if (col >= p.k) return;
 #pragma unroll
     for (unsigned r = 0; r < M; r++) {
-#pragma unroll
-        for (unsigned mask = 4; mask; mask >>= 1) sum[r] += __shfl_xor(sum[r], mask, 8);
+        sum[r] = sum_wave<8>(sum[r]);
         if (!(threadIdx.x % 8)) {
             unsigned i = r * p.k + col;
             store(p.y, HM_FP32, i, p.y[i] + expand(bf16(sum[r])), err);
@@ -1003,7 +1139,7 @@ hm_status_t hm_mxfp4_rows(hm_context c, const void *g, hm_weights w, hm_scales2 
     return launched();
 }
 template <bool Fast>
-static hm_status_t launch_moe(hm_context c, hm_moe p, unsigned blocks) {
+static hm_status_t launch_moe(hm_context c, auto p, unsigned blocks) {
     if (!valid(c) || !aligned(p.x, 2) || !aligned(p.expert, alignof(hm_expert)) ||
         !aligned(p.ids, 4) || !aligned(p.routes, 4) || !aligned(p.y, 4) || !aligned(p.groups) ||
         !p.m || p.m > 16 || p.experts < 6 || p.experts > 512 || !p.k || p.k % 32 || !p.hidden ||
@@ -1016,10 +1152,16 @@ static hm_status_t launch_moe(hm_context c, hm_moe p, unsigned blocks) {
         if (launched() != HM_OK) return HM_HIP_ERROR;
         dim3 grid((p.k + 63) / 64, p.m);
         bool reuse_shared = p.m >= 2 && p.m <= 8;
+        bool split = shared_split_fits(p.k, p.hidden, 0, HM_TARGET_WGPS);
         auto w13 = [&]<bool Cache>() {
             moe_fast_w13<false, Cache>
                 <<<dim3(h, 6, p.m), 1024, moe_lds(k), stream(c)>>>(p, c.device_error);
             if (launched() != HM_OK) return HM_HIP_ERROR;
+            if (split) {
+                auto *input = static_cast<Group *>(p.groups);
+                return shared_split<bench::Load::nt>(c, {p.expert + p.experts, input,
+                    input + p.m * k + 6 * h, p.y, nullptr, p.m, p.k, p.hidden, 7});
+            }
             if (reuse_shared) return HM_OK;
             moe_fast_w13<true, Cache>
                 <<<dim3(h, 1, p.m), 1024, moe_lds(k), stream(c)>>>(p, c.device_error);
@@ -1039,8 +1181,10 @@ static hm_status_t launch_moe(hm_context c, hm_moe p, unsigned blocks) {
         };
         if (!reuse_shared) return w2.template operator()<true>();
         return dispatch_rows(p.m, [&]<unsigned M>() {
-            moe_fast_w13_shared<M><<<h, 1024, 0, stream(c)>>>(p, c.device_error);
-            if (launched() != HM_OK) return HM_HIP_ERROR;
+            if (!split) {
+                moe_fast_w13_shared<M><<<h, 1024, 0, stream(c)>>>(p, c.device_error);
+                if (launched() != HM_OK) return HM_HIP_ERROR;
+            }
             if (w2.template operator()<false>() != HM_OK) return HM_HIP_ERROR;
             moe_fast_w2_shared<M><<<grid.x, 512, 0, stream(c)>>>(p, c.device_error);
             return launched();
@@ -1058,6 +1202,10 @@ hm_status_t hm_moe_persistent(hm_context c, hm_moe p, unsigned blocks) {
 hm_status_t hm_moe_persistent_fast(hm_context c, hm_moe p, unsigned blocks) {
     return launch_moe<true>(c, p, blocks);
 }
+hm_status_t hm_moe_persistent_fast_u2(hm_context c, hm_moe_u2 p, unsigned blocks) {
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    return launch_moe<true>(c, U2<hm_moe>{p.base, p.routed}, blocks);
+}
 
 size_t hm_moe_grouped_scratch_bytes(unsigned m, unsigned k, unsigned h, unsigned experts) {
     if (!m || m > 65535 || !k || k % 32 || k > 65536 || !h || h % 32 || h > 65536 ||
@@ -1068,36 +1216,38 @@ size_t hm_moe_grouped_scratch_bytes(unsigned m, unsigned k, unsigned h, unsigned
 }
 
 namespace {
-__device__ bool grouped_weights(hm_weights w) {
-    return w.data && !(reinterpret_cast<uintptr_t>(w.data) & 15) && w.scales;
-}
-
 // One block validates the CSR before following any indirect pointer. A
 // duplicate slot necessarily leaves a missing slot, caught by expert_order.
-__global__ void grouped_schedule(hm_moe_grouped p, unsigned *err) {
+__global__ void grouped_schedule(auto p, unsigned *err) {
     GroupedScratch s(p);
     unsigned t = threadIdx.x;
-    __shared__ unsigned bad, count;
-    if (!t) bad = count = 0;
+    __shared__ unsigned bad, wave_count[16];
+    if (!t) bad = 0;
     for (unsigned j = t; j < 6 * p.m; j += 512) s.ids[j] = UINT32_MAX;
     __syncthreads();
     for (unsigned e = t; e <= p.experts; e += 512) {
-        auto w = p.expert[e];
-        if (!grouped_weights(w.w1) || !grouped_weights(w.w3) || !grouped_weights(w.w2) ||
+        bool valid = e == p.experts ? valid_expert(p.expert[e]) : valid_expert(expert(p, e));
+        if (!valid ||
             (e < p.experts && !valid_span(e, p.offsets[e], p.offsets[e + 1], p.m, p.experts)))
             atomicOr(&bad, 1u);
     }
     sync_lds();
-    if (!bad && t < p.experts) {
-        unsigned begin = p.offsets[t], end = p.offsets[t + 1];
-        unsigned rows = expert_rows(p.m, p.experts);
-        unsigned at = begin == end ? 0 : atomicAdd(&count, (end - begin + rows - 1) / rows);
-        for (unsigned pos = begin; pos < end; pos += rows)
-            s.tiles[at++] = {t, pos, min(rows, end - pos)};
-        for (unsigned pos = begin; pos < end; ++pos) {
-            unsigned j = p.jobs[pos];
-            if (j < p.m * 6) atomicExch(s.ids + j, t);
-        }
+    // Prefix the tile counts in expert order. An invalid span must never
+    // participate in the scan or reach an indirect load.
+    bool active = !bad && t < p.experts;
+    unsigned begin = active ? p.offsets[t] : 0, end = active ? p.offsets[t + 1] : 0;
+    unsigned rows = expert_rows(p.m, p.experts);
+    unsigned number = (end - begin + rows - 1) / rows;
+    unsigned incl = scan_wave<false>(number, t % 32);
+    if (t % 32 == 31) wave_count[t / 32] = incl;
+    sync_lds();
+    unsigned at = incl - number;
+    for (unsigned w = 0; w < t / 32; ++w) at += wave_count[w];
+    for (unsigned pos = begin; pos < end; pos += rows)
+        s.tiles[at++] = expert_tile(t, pos, end, rows);
+    for (unsigned pos = begin; pos < end; ++pos) {
+        unsigned j = p.jobs[pos];
+        if (j < p.m * 6) atomicExch(s.ids + j, t);
     }
     __syncthreads();
     for (unsigned r = t; r < p.m; r += 512) {
@@ -1105,9 +1255,10 @@ __global__ void grouped_schedule(hm_moe_grouped p, unsigned *err) {
         if (order == UINT32_MAX) atomicOr(&bad, 1u);
         s.order[r] = order;
     }
-    sync_lds();
-    if (!t) {
-        *s.count = bad ? 0 : count;
+    __syncthreads();
+    if (t == 511) {
+        *s.cursor(true) = *s.cursor(false) = 0;
+        *s.count = bad ? 0 : at;
         if (bad) reject(err, HM_INVALID_ARGUMENT);
     }
 }
@@ -1123,18 +1274,43 @@ __global__ void grouped_quant(hm_moe_grouped p, unsigned *err) {
     if (!(i % 32)) reinterpret_cast<float *>(s.out + size_t(p.m) * p.k)[i / 32] = scale;
 }
 
-template <bool First, bool Shared, unsigned Rows>
-__global__ __launch_bounds__(256)
-void grouped_project(hm_moe_grouped p, unsigned *err) {
+using bench::Panel;
+
+// Reuse both halves and the eight row scales for every W1/W3 column
+// owned by the wave. Keep the K32 and FP32 accumulation order fixed.
+template <bool Shared, class W>
+__device__ __forceinline__ void grouped_dot(Acc &total, Fragment lo, Fragment hi, Acc sx,
+                                             const W &w, unsigned c, unsigned slot) {
+    Acc part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, w.data.get(c, 0), Acc{});
+    part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, w.data.get(c, 1), part);
+    float sw = w.scale[W::scale_row(c, slot)];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        float v = Shared ? part[i] * sx[i] : mx_group_sum(part[i], sx[i]);
+        total[i] += v * sw;
+    }
+}
+
+template <unsigned Rows, Panel Layout>
+constexpr unsigned grouped_threads = Rows <= 32 && Layout != Panel::padded ? 128 : 256;
+
+template <bool First, bool Shared, unsigned Rows, Panel Layout>
+__device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsigned index,
+                                            unsigned start) {
     GroupedScratch s(p);
-    unsigned index = blockIdx.y;
-    if (!*s.count || (!Shared && index >= *s.count)) return;
     ExpertTile tile = Shared ? ExpertTile{p.experts, Rows * index, min(Rows, p.m - Rows * index)}
                              : s.tiles[index];
-    auto w = p.expert[tile.id];
-    unsigned t = threadIdx.x, lane = t % 16, half = t / 16 % 2, wave = t / 32;
-    unsigned row = t / 4, strip = t % 4, start = 64 * blockIdx.x;
-    unsigned base = wave / 2 * 16, bc = wave % 2 * 32, col = start + bc;
+    auto &w = expert<Shared>(p, tile.id);
+    unsigned t = threadIdx.x;
+    // Recompute lane addresses per tile so they do not stay live for
+    // the entire queue. This is a compiler constraint, no ISA is issued.
+    if constexpr (!Shared && Layout != Panel::padded) asm volatile("" : "+v"(t));
+    unsigned lane = t % 16, half = t / 16 % 2, wave = t / 32;
+    constexpr bool narrow = Rows == 16 && Layout != Panel::padded;
+    constexpr unsigned columns = narrow ? 1 : 2;
+    unsigned row = t / 4, strip = t % 4;
+    unsigned base = narrow ? 0 : wave / 2 * 16, bc = narrow ? wave * 16 : wave % 2 * 32;
+    unsigned col = start + bc;
     unsigned n = First ? p.hidden : p.k;
     unsigned blocks = (First ? p.k : p.hidden) / 32;
     const auto *input = First ? s.out : s.mid;
@@ -1144,19 +1320,27 @@ void grouped_project(hm_moe_grouped p, unsigned *err) {
         if (row < tile.rows) src = p.jobs[src] / 6;
     } else if constexpr (!First && Shared)
         src += 6 * p.m;
-    constexpr unsigned projections = First ? 2 : 1, loaders = 4;
+    constexpr unsigned projections = First ? 2 : 1;
+    constexpr unsigned loaders = !Shared && Layout == Panel::compact_bk64 ? 2 : 4;
     constexpr unsigned depth = WeightPanel<Shared, loaders>::depth;
-    constexpr unsigned jobs = 16;
-    unsigned weight_row = t / loaders % 64;
-    __shared__ Tile<Rows> a[depth];
-    __shared__ Tile<64, loaders> weights[projections][depth];
+    constexpr unsigned workers = grouped_threads<Rows, Layout>;
+    constexpr unsigned loads = (64 * loaders + workers - 1) / workers;
+    unsigned weight_row = t / loaders;
+    using A = std::conditional_t<Layout == Panel::padded, Tile<Rows>, CompactTile<Rows>>;
+    using W = std::conditional_t<Layout == Panel::padded, Tile<64>, CompactTile<64, loaders>>;
+    __shared__ A a[depth];
+    __shared__ W weights[projections][depth];
     Acc result[projections][2]{};
-    WeightLoad next_w[projections];
+    WeightLoad next_w[projections][loads];
     auto fetch_panel = [&](unsigned z) {
+        if (t >= 64 * loaders) return;
 #pragma unroll
         for (unsigned q = 0; q < projections; ++q) {
             auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
-            next_w[q] = fetch_weight<Shared, loaders>(matrix, start + weight_row, n, blocks, z);
+#pragma unroll
+            for (unsigned i = 0; i < loads; ++i)
+                next_w[q][i] = fetch_weight<Shared, loaders>(
+                    matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
         }
     };
     fetch_panel(0);
@@ -1175,7 +1359,12 @@ void grouped_project(hm_moe_grouped p, unsigned *err) {
         if (z) sync_lds();
 #pragma unroll
         for (unsigned q = 0; q < projections; ++q) {
-            stage_weight<Shared>(weights[q], weight_row, next_w[q], err);
+            if (t < 64 * loaders) {
+#pragma unroll
+                for (unsigned i = 0; i < loads; ++i)
+                    stage_weight<Shared, !Shared>(weights[q], weight_row + i * (workers / loaders),
+                                                  next_w[q][i], err);
+            }
             __builtin_amdgcn_sched_barrier(0);
         }
         if (row < Rows) {
@@ -1191,17 +1380,54 @@ void grouped_project(hm_moe_grouped p, unsigned *err) {
 #pragma unroll
         for (unsigned b = 0; b < depth; ++b) {
             if (z + b >= blocks) break;
+            auto lo = a[b].data.get(base + lane, 0);
+            auto hi = a[b].data.get(base + lane, 1);
+            Acc sx;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) sx[i] = a[b].scale[base + 2 * i + half];
 #pragma unroll
             for (unsigned q = 0; q < projections; ++q)
 #pragma unroll
-                for (unsigned j = 0; j < 2; ++j)
-                    accumulate<jobs>(result[q][j], a[b], weights[q][b],
-                                     base, bc + 16 * j + lane);
+                for (unsigned j = 0; j < columns; ++j)
+                    grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b], bc + 16 * j + lane, b);
         }
+    }
+    if constexpr (narrow) {
+        // Four waves own 16 columns each. Adjacent pairs agree on one
+        // activation scale per 32 columns, even on a short final tile.
+        __shared__ float peaks[4][16];
+        Acc mid{};
+#pragma unroll
+        for (unsigned d = 0; d < 8; ++d) {
+            unsigned r = 2 * d + half;
+            if (r >= tile.rows || col >= n) continue;
+            unsigned job = p.jobs[tile.begin + r];
+            if constexpr (First) {
+                mid[d] = finish_hidden(result[0][0][d], result[1][0][d], p.routes[job], err);
+                if (!isfinite(mid[d])) reject(err);
+                float high = maximum<16>(fabsf(mid[d]));
+                if (!lane) peaks[wave][r] = high;
+            } else
+                store(s.out, HM_BF16, size_t(job) * n + col + lane, result[0][0][d], err);
+        }
+        if constexpr (First) {
+            sync_lds();
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+                unsigned r = 2 * d + half;
+                if (r >= tile.rows || col >= n) continue;
+                float peak = fmaxf(peaks[wave][r], peaks[wave ^ 1][r]);
+                float sc = activation_scale(fmaxf(peak, 1.e-4f));
+                size_t i = size_t(tile.begin + r) * n + col;
+                if (!(wave % 2) && !lane) s.mid_scale[i / 32] = sc;
+                s.mid[i + lane] = round_e4m3(mid[d] * inverse_activation_scale(sc));
+            }
+        }
+        return;
     }
     if (col >= n) return;
 #pragma unroll
-    for (unsigned d = 0; d < jobs / 2; ++d) {
+    for (unsigned d = 0; d < 8; ++d) {
         unsigned r = base + 2 * d + half;
         __builtin_amdgcn_sched_barrier(0);
         if (r >= tile.rows) continue;
@@ -1239,9 +1465,31 @@ void grouped_project(hm_moe_grouped p, unsigned *err) {
         }
     }
 }
+template <bool First, bool Shared, unsigned Rows, Panel Layout>
+__global__ __launch_bounds__((grouped_threads<Rows, Layout>))
+void grouped_project(auto p, unsigned *err) {
+    GroupedScratch s(p);
+    unsigned count = *s.count;
+    if (!count) return;
+    if constexpr (Shared || Layout == Panel::padded) {
+        if (Shared || blockIdx.y < count)
+            grouped_tile<First, Shared, Rows, Layout>(p, err, blockIdx.y, 64 * blockIdx.x);
+    } else {
+        // One reservation per whole CTA, including the column index.
+        // Publishing the reservation also protects reuse of the LDS panel.
+        __shared__ unsigned next;
+        unsigned cols = ((First ? p.hidden : p.k) + 63) / 64;
+        for (unsigned task = blockIdx.x; task < count * cols; task = next) {
+            auto item = grouped_task(task, cols);
+            grouped_tile<First, false, Rows, Layout>(p, err, item.row, 64 * item.col);
+            if (!threadIdx.x) next = gridDim.x + atomicAdd(s.cursor(First), 1u);
+            sync_lds();
+        }
+    }
+}
 } // namespace
 
-hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
+static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) {
     size_t bytes = hm_moe_grouped_scratch_bytes(p.m, p.k, p.hidden, p.experts);
     if (!bytes || p.scratch_bytes < bytes || !valid(c) || !aligned(p.x) || !aligned(p.scratch) ||
         !aligned(p.expert, alignof(hm_expert)) || !aligned(p.offsets, 4) || !aligned(p.jobs, 4) ||
@@ -1252,21 +1500,44 @@ hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
     grouped_quant<<<(size_t(p.m) * p.k + 255) / 256, 256, 0, stream(c)>>>(p, c.device_error);
     if (launched() != HM_OK) return HM_HIP_ERROR;
     auto run = [&]<bool First, bool Shared>() {
-        auto project = [&]<unsigned Rows>() {
-            unsigned tiles = Shared ? (p.m + Rows - 1) / Rows : tile_limit(p.m, p.experts);
-            dim3 grid(((First ? p.hidden : p.k) + 63) / 64, tiles);
-            grouped_project<First, Shared, Rows><<<grid, 256, 0, stream(c)>>>(p, c.device_error);
+        auto project = [&]<unsigned Rows, Panel Layout>() {
+            unsigned cols = ((First ? p.hidden : p.k) + 63) / 64;
+            constexpr unsigned threads = grouped_threads<Rows, Layout>;
+            dim3 grid(cols, Shared ? (p.m + Rows - 1) / Rows : tile_limit(p.m, p.experts));
+            if constexpr (!Shared && Layout != Panel::padded) {
+                constexpr unsigned per_wgp = Rows == 64 ? 5 : First ? 6 : 10;
+                grid = dim3(grouped_blocks(p.m, Rows, cols, HM_TARGET_WGPS * per_wgp));
+            }
+            if constexpr (Shared)
+                grouped_project<First, true, Rows, Layout>
+                    <<<grid, threads, 0, stream(c)>>>(static_cast<hm_moe_grouped>(p), c.device_error);
+            else
+                grouped_project<First, false, Rows, Layout>
+                    <<<grid, threads, 0, stream(c)>>>(p, c.device_error);
+        };
+        auto launch = [&]<unsigned Rows>() {
+            auto mode = First ? gate : down;
+            if constexpr (!Shared && requires { p.routed; })
+                project.template operator()<Rows, Panel::compact_bk64>();
+            else if (mode == Panel::padded)
+                project.template operator()<Rows, Panel::padded>();
+            else if constexpr (Shared)
+                project.template operator()<Rows, Panel::compact_bk128>();
+            else if (mode == Panel::compact_bk64)
+                project.template operator()<Rows, Panel::compact_bk64>();
+            else
+                project.template operator()<Rows, Panel::compact_bk128>();
         };
         if constexpr (Shared) {
-            project.template operator()<64>();
+            launch.template operator()<64>();
         } else {
             unsigned rows = expert_rows(p.m, p.experts);
             if (rows == 16)
-                project.template operator()<16>();
+                launch.template operator()<16>();
             else if (rows == 32)
-                project.template operator()<32>();
+                launch.template operator()<32>();
             else
-                project.template operator()<64>();
+                launch.template operator()<64>();
         }
         return launched();
     };
@@ -1277,6 +1548,18 @@ hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
     return run.template operator()<false, true>();
 }
 
+hm_status_t hm::bench::grouped(hm_context c, hm_moe_grouped p, Panel gate, Panel down) {
+    return launch_grouped(c, p, gate, down);
+}
+hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
+    return launch_grouped(c, p, Panel::compact_bk64, Panel::compact_bk64);
+}
+hm_status_t hm_moe_grouped_prefill_u2(hm_context c, hm_moe_grouped_u2 p) {
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    return launch_grouped(c, U2<hm_moe_grouped>{p.base, p.routed},
+                          Panel::compact_bk64, Panel::compact_bk64);
+}
+
 namespace {
 // Mid slots 0..m-1 belong to the shared expert. Native BF16 shared
 // activations fit in the same storage as the 68-byte quantized groups.
@@ -1285,7 +1568,7 @@ template <unsigned Rows> struct DecodeScratch {
     hm_bf16 *partial;
     Group *mid, *input;
 
-    __device__ explicit DecodeScratch(hm_moe_dedup p) {
+    __host__ __device__ explicit DecodeScratch(hm_moe_dedup p) {
         unsigned jobs = p.m * (p.topk + 1);
         schedule = static_cast<DecodeSchedule<Rows> *>(p.scratch);
         partial = reinterpret_cast<hm_bf16 *>(schedule + 1);
@@ -1295,22 +1578,22 @@ template <unsigned Rows> struct DecodeScratch {
 };
 
 template <unsigned Rows, bool Split>
-__global__ void dedup_schedule(hm_moe_dedup p, unsigned *err) {
+__device__ __forceinline__ void build_schedule(const auto &p, const unsigned *ids,
+                                                 const float *routes, unsigned *err) {
     DecodeScratch<Rows> s(p);
-    __shared__ unsigned ids[8 * Rows], bad, count, heavy;
+    __shared__ unsigned bad, count, heavy;
     unsigned t = threadIdx.x, slots = p.m * p.topk;
     if (!t) {
         bad = count = 0;
         if constexpr (Split) heavy = 0;
     }
-    if (t < slots) ids[t] = p.ids[t];
     sync_lds();
     if (t < p.m) {
         unsigned order = expert_order(ids + t * p.topk, p.experts, p.topk);
         if (order == UINT32_MAX) atomicOr(&bad, 1u);
         s.schedule->order[t] = order;
     }
-    if (t < slots && !isfinite(p.routes[t])) atomicOr(&bad, 2u);
+    if (t < slots && !isfinite(routes[t])) atomicOr(&bad, 2u);
     sync_lds();
     bool valid_ids = !bad;
     sync_lds();
@@ -1324,19 +1607,38 @@ __global__ void dedup_schedule(hm_moe_dedup p, unsigned *err) {
             collect_jobs(s.schedule->active[i], ids, slots, t);
         }
         // A full 64 x 8 batch uses every thread, including the shared validator.
-        auto validate = [&](unsigned id) {
-            auto w = p.expert[id];
-            if (!grouped_weights(w.w1) || !grouped_weights(w.w3) || !grouped_weights(w.w2))
-                atomicOr(&bad, 1u);
-        };
-        if (active) validate(ids[t]);
-        if (!t && !p.shared_w1_bf16) validate(p.experts);
+        if (active && !valid_expert(expert(p, ids[t]))) atomicOr(&bad, 1u);
+        if (!t && !p.shared_w1_bf16 && !valid_expert(p.expert[p.experts])) atomicOr(&bad, 1u);
     }
     sync_lds();
     if (!t) {
         s.schedule->count = bad ? 0 : count + (Split ? heavy : 0);
-        if constexpr (Split) s.schedule->long_count = bad ? 0 : heavy;
+        s.schedule->long_count = Split && !bad ? heavy : 0;
         if (bad) reject(err, bad & 1 ? HM_INVALID_ARGUMENT : HM_NONFINITE);
+    }
+}
+
+template <unsigned Rows, bool Split>
+__global__ void dedup_schedule(auto p, unsigned *err) {
+    __shared__ unsigned ids[8 * Rows];
+    unsigned t = threadIdx.x;
+    if (t < p.m * p.topk) ids[t] = p.ids[t];
+    build_schedule<Rows, Split>(p, ids, p.routes, err);
+}
+
+__global__ void route_schedule(hm_moe_dedup p, const float *logits, const float *bias,
+                               unsigned *ids, float *routes, bool rounded, unsigned *err) {
+    unsigned t = threadIdx.x, r = t / 32;
+    __shared__ float raw[8][512], weights[8 * 6];
+    __shared__ unsigned selected[8 * 6];
+    if (r < p.m)
+        route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err, rounded);
+    // The schedule's first LDS barrier publishes all active waves' routes.
+    // Write the caller's outputs once, without reading them back here.
+    build_schedule<16, false>(p, selected, weights, err);
+    if (t < 6 * p.m) {
+        ids[t] = selected[t];
+        routes[t] = weights[t];
     }
 }
 
@@ -1349,12 +1651,12 @@ __global__ void dedup_quant(hm_moe_dedup p, unsigned *err) {
 
 // A short list can hold more consecutive K groups per job in the same
 // LDS allocation. Capacity stays a multiple of both reduction widths.
-template <unsigned M, bool First, bool Shared, unsigned Capacity, unsigned Size>
-__device__ __forceinline__ void dedup_rows(hm_moe_dedup p, DecodeScratch<Size> s,
+template <unsigned M, bool First, bool Shared, unsigned Capacity, bench::Load Policy, unsigned Size>
+__device__ __forceinline__ void dedup_rows(const auto &p, DecodeScratch<Size> s,
                                            const ExpertJobs<Size> &list,
                                            Group *cache, float (*tile)[32], unsigned *err,
                                            unsigned rows = M) {
-    auto w = p.expert[Shared ? p.experts : list.id];
+    auto &w = expert<Shared>(p, Shared ? p.experts : list.id);
     constexpr unsigned lanes = First ? 32 : 8;
     unsigned t = threadIdx.x, lane = t % lanes;
     unsigned col = blockIdx.x * (blockDim.x / lanes) + t / lanes;
@@ -1382,14 +1684,14 @@ __device__ __forceinline__ void dedup_rows(hm_moe_dedup p, DecodeScratch<Size> s
             if constexpr (!Shared && M == 1 && First && Capacity <= 192) {
                 // No other job needs these weights. Consume each 128-bit
                 // group directly instead of keeping 16 decoded pairs live.
-                gate[0] += dot<false, false, true>(cache[b], w.w1, col, blocks, start + b, err);
-                up[0] += dot<false, false, true>(cache[b], w.w3, col, blocks, start + b, err);
+                gate[0] += dot<false, false, true, Policy>(cache[b], w.w1, col, blocks, start + b, err);
+                up[0] += dot<false, false, true, Policy>(cache[b], w.w3, col, blocks, start + b, err);
             } else {
-                shared_dot<M, Shared>(gate, cache + b * pitch, 1, First ? w.w1 : w.w2, col, blocks,
-                                      start + b, err, rows);
+                shared_dot<M, Shared, Policy>(gate, cache + b * pitch, 1, First ? w.w1 : w.w2,
+                                              col, blocks, start + b, err, rows);
                 if constexpr (First)
-                    shared_dot<M, Shared>(up, cache + b * pitch, 1, w.w3, col, blocks,
-                                          start + b, err, rows);
+                    shared_dot<M, Shared, Policy>(up, cache + b * pitch, 1, w.w3, col, blocks,
+                                                  start + b, err, rows);
             }
         }
     }
@@ -1403,9 +1705,7 @@ __device__ __forceinline__ void dedup_rows(hm_moe_dedup p, DecodeScratch<Size> s
                 tile[r][t / 32] = finish_hidden(g, u, route, err);
             }
         } else {
-#pragma unroll
-            for (unsigned mask = 4; mask; mask >>= 1)
-                gate[r] += __shfl_xor(gate[r], mask, 8);
+            gate[r] = sum_wave<8>(gate[r]);
             if (!lane) store(s.partial, HM_BF16, slot(r) * p.k + col, gate[r], err);
         }
     }
@@ -1420,10 +1720,10 @@ __device__ __forceinline__ void dedup_rows(hm_moe_dedup p, DecodeScratch<Size> s
 // Keep a decoded weight group in registers while 16-job activation slabs
 // pass through LDS. Even an expert selected by all 64 rows is read once.
 template <bool First, bool Shared, unsigned Limit = 64>
-__device__ __forceinline__ void dedup_long(hm_moe_dedup p, DecodeScratch<64> s,
+__device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
                                           const ExpertJobs<64> &list, Group *cache,
                                           float (*gate)[32], unsigned rows, unsigned *err) {
-    auto w = p.expert[Shared ? p.experts : list.id];
+    auto &w = expert<Shared>(p, Shared ? p.experts : list.id);
     constexpr unsigned lanes = First ? 32 : 8, slab = 16, words = sizeof(Group) / 4;
     unsigned t = threadIdx.x, lane = t % lanes, col = blockIdx.x * 32 + t / lanes;
     unsigned blocks = (First ? p.k : p.hidden) / 32;
@@ -1469,9 +1769,7 @@ __device__ __forceinline__ void dedup_long(hm_moe_dedup p, DecodeScratch<64> s,
         for (unsigned r = 0; r < Limit; ++r) {
             if (r >= rows) continue;
             __builtin_amdgcn_sched_barrier(0);
-            float sum = sums[r];
-#pragma unroll
-            for (unsigned d = lanes / 2; d; d /= 2) sum += __shfl_xor(sum, d, lanes);
+            float sum = sum_wave<lanes>(sums[r]);
             if (lane) continue;
             if constexpr (First) {
                 auto &v = gate[r][t / lanes];
@@ -1489,31 +1787,32 @@ __device__ __forceinline__ void dedup_long(hm_moe_dedup p, DecodeScratch<64> s,
 
 // The common 1-3 job grid never reserves registers or LDS for a long
 // list. Fold the less frequent lists into the shared expert's launch.
-template <bool First, unsigned Size>
-__global__ void dedup_shared_long(hm_moe_dedup p, unsigned *err) {
+template <bool First, unsigned Size, bench::Load Policy>
+__global__ void dedup_shared_long(auto p, unsigned *err, unsigned skip_shared) {
     DecodeScratch<Size> s(p);
-    if (!s.schedule->count || blockIdx.y > s.schedule->long_count) return;
+    unsigned entry = blockIdx.y + skip_shared;
+    if (!s.schedule->count || entry > s.schedule->long_count) return;
     __shared__ Group cache[17 * 32];
     __shared__ float tile[First ? (Size == 64 ? 32 : 16) : 1][32];
-    if (!blockIdx.y) {
+    if (!entry) {
         const auto &unused = s.schedule->active[0];
         if constexpr (Size == 64)
             dedup_long<First, true, 32>(p, s, unused, cache, tile, p.m, err);
         else
-            dedup_rows<16, First, true, 32>(p, s, unused, cache, tile, err, p.m);
+            dedup_rows<16, First, true, 32, Policy>(p, s, unused, cache, tile, err, p.m);
     } else {
-        const auto &list = s.schedule->active[8 * Size - blockIdx.y];
+        const auto &list = s.schedule->active[8 * Size - entry];
         if constexpr (Size == 64)
             if (list.count > 16)
                 return dedup_long<First, false, 32>(p, s, list, cache, tile, list.count, err);
-        dedup_rows<16, First, false, 32>(p, s, list, cache, tile, err, list.count);
+        dedup_rows<16, First, false, 32, Policy>(p, s, list, cache, tile, err, list.count);
     }
 }
 
 // The choice is uniform across the block. Keep the same wave reduction
 // for W13 and eight-lane reduction for W2 as persistent_fast.
-template <unsigned M, bool First, bool Shared, unsigned Size>
-__global__ void dedup_project(hm_moe_dedup p, unsigned *err) {
+template <unsigned M, bool First, bool Shared, unsigned Size, bench::Load Policy>
+__global__ void dedup_project(auto p, unsigned *err) {
     DecodeScratch<Size> s(p);
     constexpr bool short_only = M == 3;
     unsigned count = s.schedule->count;
@@ -1534,7 +1833,7 @@ __global__ void dedup_project(hm_moe_dedup p, unsigned *err) {
     if constexpr (!Shared) {
         auto exact = [&]<unsigned Rows>() {
             constexpr unsigned capacity = First ? strips / (Rows | 1) * 32 : 32;
-            dedup_rows<Rows, First, false, capacity>(p, s, list, cache, tile, err);
+            dedup_rows<Rows, First, false, capacity, Policy>(p, s, list, cache, tile, err);
         };
         switch (list.count) {
         case 1: return exact.template operator()<1>();
@@ -1543,7 +1842,8 @@ __global__ void dedup_project(hm_moe_dedup p, unsigned *err) {
         }
     }
     if constexpr (!short_only)
-        dedup_rows<M, First, Shared, 32>(p, s, list, cache, tile, err, Shared ? p.m : list.count);
+        dedup_rows<M, First, Shared, 32, Policy>(p, s, list, cache, tile, err,
+                                                Shared ? p.m : list.count);
 }
 
 // The native BF16 shared expert has no activation quantizer. Use the same
@@ -1617,7 +1917,10 @@ size_t hm_moe_decode_dedup_scratch_bytes(unsigned m, unsigned k, unsigned h, uns
            (jobs * h + m * k) / 32 * sizeof(Group);
 }
 
-hm_status_t hm_moe_decode_dedup(hm_context c, hm_moe_dedup p) {
+template <bench::Load Policy>
+static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = nullptr,
+                               const float *bias = nullptr, unsigned *ids = nullptr,
+                               float *routes = nullptr, bool rounded = false, bool allow_split = true) {
     size_t bytes = hm_moe_decode_dedup_scratch_bytes(p.m, p.k, p.hidden, p.experts, p.topk);
     bool native = p.shared_w1_bf16 || p.shared_w3_bf16 || p.shared_w2_bf16;
     if (!bytes || !valid(c) || !aligned(p.scratch) || p.scratch_bytes < bytes ||
@@ -1628,7 +1931,11 @@ hm_status_t hm_moe_decode_dedup(hm_context c, hm_moe_dedup p) {
         return HM_INVALID_ARGUMENT;
     auto run = [&]<unsigned M, unsigned Size = 16>() {
         constexpr bool split = M == 3;
-        dedup_schedule<Size, split><<<1, Size == 16 ? 256 : 512, 0, stream(c)>>>(p, c.device_error);
+        if (logits)
+            route_schedule<<<1, 256, 0, stream(c)>>>(p, logits, bias, ids, routes, rounded,
+                                                     c.device_error);
+        else
+            dedup_schedule<Size, split><<<1, Size == 16 ? 256 : 512, 0, stream(c)>>>(p, c.device_error);
         if (launched() != HM_OK) return HM_HIP_ERROR;
         dedup_quant<Size><<<(p.m * (p.k / 32) + 3) / 4, 128, 0, stream(c)>>>(p, c.device_error);
         if (launched() != HM_OK) return HM_HIP_ERROR;
@@ -1636,16 +1943,27 @@ hm_status_t hm_moe_decode_dedup(hm_context c, hm_moe_dedup p) {
             unsigned n = First ? p.hidden : p.k;
             constexpr unsigned threads = First ? 1024 : 256;
             dim3 grid(n / 32, std::min(p.m * p.topk, p.experts));
-            dedup_project<M, First, false, Size><<<grid, threads, 0, stream(c)>>>(p, c.device_error);
+            dedup_project<M, First, false, Size, Policy>
+                <<<grid, threads, 0, stream(c)>>>(p, c.device_error);
             if (launched() != HM_OK) return HM_HIP_ERROR;
+            bool split_k = First && !native && allow_split &&
+                           shared_split_fits(p.k, p.hidden, p.topk, HM_TARGET_WGPS);
+            if (split_k) {
+                DecodeScratch<Size> s(p);
+                auto status = shared_split<Policy>(c, {p.expert + p.experts, s.input, s.mid,
+                    reinterpret_cast<float *>(s.partial), &s.schedule->count, p.m, p.k, p.hidden, 1});
+                if (status != HM_OK || !split) return status;
+            }
             if constexpr (split) {
-                dim3 combined(grid.x, 1 + std::min(p.m * p.topk / 4, p.experts));
-                dedup_shared_long<First, Size><<<combined, threads, 0, stream(c)>>>(p, c.device_error);
+                dim3 combined(grid.x, !split_k + std::min(p.m * p.topk / 4, p.experts));
+                dedup_shared_long<First, Size, Policy>
+                    <<<combined, threads, 0, stream(c)>>>(p, c.device_error, split_k);
             } else if (native)
                 dedup_bf16<M, First, Size><<<dim3(n / 4, (p.m + M - 1) / M), 128, 0, stream(c)>>>(
                     p, c.device_error);
             else
-                dedup_project<M, First, true, Size><<<grid.x, threads, 0, stream(c)>>>(p, c.device_error);
+                dedup_project<M, First, true, Size, Policy>
+                    <<<grid.x, threads, 0, stream(c)>>>(static_cast<hm_moe_dedup>(p), c.device_error);
             return launched();
         };
         if (project.template operator()<true>() != HM_OK ||
@@ -1656,32 +1974,60 @@ hm_status_t hm_moe_decode_dedup(hm_context c, hm_moe_dedup p) {
     };
     if (!native && p.m >= 9 && p.m <= 32) {
         if (p.m <= 16) return run.template operator()<3>();
-        return run.template operator()<3, 64>();
+        if constexpr (Policy == bench::Load::nt) return run.template operator()<3, 64>();
     }
     if (p.m <= 4) return run.template operator()<4>();
     if (p.m <= 8) return run.template operator()<8>();
     if (p.m <= 16) return run.template operator()<16>();
-    return run.template operator()<16, 64>();
+    if constexpr (Policy == bench::Load::nt) return run.template operator()<16, 64>();
+    return HM_INVALID_ARGUMENT;
+}
+
+hm_status_t hm_moe_decode_dedup(hm_context c, hm_moe_dedup p) {
+    return launch_dedup<bench::Load::nt>(c, p);
+}
+
+hm_status_t hm_moe_decode_dedup_u2(hm_context c, hm_moe_dedup_u2 p) {
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    return launch_dedup<bench::Load::nt>(c, U2<hm_moe_dedup>{p.base, p.routed});
+}
+
+hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const float *bias,
+                                   unsigned *ids, float *routes, hm_moe_dedup p, int round_bf16) {
+    if (p.m < 2 || p.m > 8 || p.topk != 6 || !aligned(logits, 4) || !aligned(bias, 4) ||
+        (round_bf16 != 0 && round_bf16 != 1))
+        return HM_INVALID_ARGUMENT;
+    p.ids = ids;
+    p.routes = routes;
+    return launch_dedup<bench::Load::nt>(c, p, logits, bias, ids, routes, round_bf16);
+}
+
+hm_status_t hm::bench::dedup(hm_context c, hm_moe_dedup p, Load mode, bool split_k) {
+    if (p.m > 16 || uint64_t(p.k) * p.hidden > UINT32_MAX) return HM_INVALID_ARGUMENT;
+    return with_load(mode, [&]<Load Policy>() {
+        return launch_dedup<Policy>(c, p, nullptr, nullptr, nullptr, nullptr, false, split_k);
+    });
 }
 
 namespace {
 // With up to eight rows a wave can hold two columns of accumulators.
 // Both use the same activation fragment and retain GEMV's lane reduction.
-template <unsigned M, unsigned Lanes, class X>
+template <unsigned M, unsigned Lanes, bench::Load Policy, unsigned Columns, class X>
 __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned m,
                                  unsigned n, unsigned blocks, unsigned *err) {
-    constexpr unsigned columns = 1;
+    using Shape = bench::Fp8Shape<Lanes, Columns>;
+    static_assert(Columns == 1 || M == 6 || M == 8);
     if constexpr (M <= 8) m = M;
     __shared__ Group cache[M * 32];
     size_t g = blockIdx.y, groups = gridDim.y;
     unsigned t = threadIdx.x, lane = t % Lanes;
-    unsigned col = (blockIdx.x * (512 / Lanes) + t / Lanes) * columns;
+    unsigned col = Shape::column(blockIdx.x, t);
     w = fp8_group(w, g, n, blocks);
-    float sum[columns][M]{};
+    float sum[Columns][M]{};
     for (unsigned start = 0; start < blocks; start += 32) {
         unsigned count = min(32u, blocks - start);
         if (start) sync_lds();
-        for (unsigned i = t; i < m * 32 * 4; i += 512) {
+        for (unsigned i = t; i < m * 32 * 4; i += Shape::threads) {
             unsigned r = i / 128, b = i / 4 % 32;
             if (b >= count) continue;
             auto v = activation_strip(x, ((r * groups + g) * blocks + start + b) * 32 + (i % 4) * 8);
@@ -1690,12 +2036,12 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         sync_lds();
         if (col >= n) continue;
         for (unsigned b = lane; b < count; b += Lanes) {
-            if constexpr (columns == 1) {
-                shared_dot(sum[0], cache + b, 32, w, col, blocks, start + b, err, m);
+            if constexpr (Columns == 1) {
+                shared_dot<M, true, Policy>(sum[0], cache + b, 32, w, col, blocks, start + b, err, m);
             } else {
-                auto lo = decode_group<true>(w, col, blocks, start + b, err);
+                auto lo = decode_group<true, Policy>(w, col, blocks, start + b, err);
                 Group hi{};
-                if (col + 1 < n) hi = decode_group<true>(w, col + 1, blocks, start + b, err);
+                if (col + 1 < n) hi = decode_group<true, Policy>(w, col + 1, blocks, start + b, err);
 #pragma unroll
                 for (unsigned r = 0; r < M; ++r) {
                     const auto a = cache[32 * r + b];
@@ -1707,14 +2053,12 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         }
     }
 #pragma unroll
-    for (unsigned j = 0; j < columns; ++j) {
+    for (unsigned j = 0; j < Columns; ++j) {
         if (col + j >= n) continue;
 #pragma unroll
         for (unsigned r = 0; r < M; ++r) {
             if (r >= m) continue;
-            float v = sum[j][r];
-#pragma unroll
-            for (unsigned mask = Lanes / 2; mask; mask >>= 1) v += __shfl_xor(v, mask, Lanes);
+            float v = sum_wave<Lanes>(sum[j][r]);
             if (!lane) store(y, HM_BF16, (r * groups + g) * n + col + j, v, err);
         }
     }
@@ -1746,7 +2090,7 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
             Fragment a = i ? fetch_activation(x, row + 16 + lane, half, m, blocks, z, groups)
                            : in.x;
             float high = peak<16>(a, err);
-            float sx = activation_scale(fmaxf(high, __shfl_xor(high, 16, 32)));
+            float sx = activation_scale(fmaxf(high, exchange<16>(high)));
             float inv = inverse_activation_scale(sx);
 #pragma unroll
             for (unsigned j = 0; j < 16; ++j) a[j] = round_e4m3(expand(a[j]) * inv);
@@ -1757,7 +2101,7 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
                 half ? a : ax, half ? weight : bw, part);
 #pragma unroll
             for (unsigned j = 0; j < 8; ++j)
-                total[i][j] += part[j] * __shfl(sx, 2 * j + half, 32) * sw;
+                total[i][j] += part[j] * wmma_scale(sx, half, j) * sw;
         }
     }
     if constexpr (Waves == 1) {
@@ -1783,9 +2127,9 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
     }
 }
 
-template <class X>
+template <bench::Load Policy = bench::Load::nt, class X>
 hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsigned m,
-                        unsigned groups, unsigned n, unsigned k) {
+                        unsigned groups, unsigned n, unsigned k, bool two_columns = false) {
     constexpr bool packed = std::is_same_v<X, uint8_t>;
     if (!valid(c) || !aligned(x, packed ? 1 : 16) || !aligned(w.data) || !w.scales ||
         !aligned(y, 2) || !m || m > 65535 * 64 || !groups || groups > 65535 || !n ||
@@ -1800,11 +2144,17 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
             return HM_INVALID_ARGUMENT;
     }
     if (m <= 16) {
-        auto run = [&]<unsigned M>() {
+        if constexpr (!packed) {
+            if (m == 1) {
+                launch_gemv<true, false, true, Policy>(c, x, w, {}, y, HM_BF16, n, k / 32, groups);
+                return launched();
+            }
+        }
+        auto run = [&]<unsigned M, unsigned Columns = 1>() {
             auto launch = [&]<unsigned Lanes>() {
-                constexpr unsigned cols = 512 / Lanes;
-                dim3 grid((n + cols - 1) / cols, groups);
-                grouped_fp8_rows<M, Lanes><<<grid, 512, 0, stream(c)>>>(
+                using Shape = bench::Fp8Shape<Lanes, Columns>;
+                dim3 grid((n + Shape::cols - 1) / Shape::cols, groups);
+                grouped_fp8_rows<M, Lanes, Policy, Columns><<<grid, Shape::threads, 0, stream(c)>>>(
                     x, w, y, m, n, k / 32, c.device_error);
             };
             if (k / 32 < 32)
@@ -1815,10 +2165,14 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
         };
         if constexpr (packed)
             if (m == 1) return run.template operator()<1>();
+        if constexpr (!packed) {
+            if (two_columns && m == 6) return run.template operator()<6, 2>();
+            if (two_columns && m == 8) return run.template operator()<8, 2>();
+        }
         if (m <= 8) return dispatch_rows(m, run);
         return run.template operator()<16>();
     }
-    if (m <= 48) {
+    if (m <= 48 || (m <= 64 && gemm_cols(m, n) == 16)) {
         auto run = [&]<unsigned Waves>() {
             dim3 grid((n + 15) / 16, (m + 31) / 32, groups);
             grouped_fp8_tile<Waves><<<grid, 32 * Waves, 0, stream(c)>>>(
@@ -1833,6 +2187,16 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
     return launched();
 }
 } // namespace
+
+hm_status_t hm::bench::fp8(hm_context c, const hm_bf16 *x, hm_weights w, hm_bf16 *y,
+                           unsigned m, unsigned groups, unsigned n, unsigned k, Load mode,
+                           bool two_columns) {
+    if (m > 16 || (two_columns && m != 6 && m != 8) || uint64_t(n) * k > UINT32_MAX)
+        return HM_INVALID_ARGUMENT;
+    return with_load(mode, [&]<Load Policy>() {
+        return grouped_fp8<Policy>(c, x, w, y, m, groups, n, k, two_columns);
+    });
+}
 
 hm_status_t hm_fp8_ue8m0_grouped_gemm_bf16(hm_context c, const hm_bf16 *x, hm_weights w, hm_bf16 *y,
                                            unsigned m, unsigned groups, unsigned n, unsigned k) {

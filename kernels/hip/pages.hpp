@@ -16,6 +16,26 @@ inline unsigned attention_keys(unsigned m, unsigned heads) {
     return m >= 16 ? 16 : 32;
 }
 
+// A 16-byte LDS read spans eight consecutive keys. Offset each head's
+// strip to a different group of four banks without permuting its keys.
+HM_PAGE unsigned attention_probability(unsigned head, unsigned key) {
+    return key ^ ((head & 7) << 3);
+}
+HM_PAGE unsigned attention_slice(unsigned wave, unsigned half, unsigned i) {
+    return 128 * (wave % 4) + 32 * i + 16 * half;
+}
+
+HM_PAGE float attention_denom(float previous, float change, const float *probability) {
+    // Keep the first multiply-add fused as in attention_heads. A separate
+    // multiplication can flip a BF16 midpoint after normalization.
+    float sum = fmaf(previous, change, probability[0]);
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+    for (unsigned i = 1; i < 64; ++i) sum += probability[i];
+    return sum;
+}
+
 HM_PAGE bool same_attention_keys(hm_attention p, unsigned row, unsigned t, unsigned step) {
     if (!p.kv || (row ^ 1) >= p.m) return false;
     auto *a = p.indices + size_t(row) * p.width;

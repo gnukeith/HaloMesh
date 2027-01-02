@@ -11,7 +11,12 @@ void device_error(Bench &b, hm_status_t expected) {
     check(hipMemsetAsync(b.error.p, 0, sizeof(unsigned)));
 }
 
-void dedup_bench(Bench &b, unsigned m, unsigned unique = 0) {
+void dedup_variants(Bench &, hm_moe_dedup, const vector<unsigned> &, Buffer<float> &,
+                    const vector<float> &, size_t);
+void fp8_variants(Bench &, const hm_bf16 *, hm_weights, Buffer<hm_bf16> &, const vector<hm_bf16> &,
+                  unsigned, unsigned, unsigned, unsigned, size_t);
+
+void dedup_bench(Bench &b, unsigned m, unsigned unique = 0, bool variants = false) {
     constexpr unsigned k = 5120, h = 768, experts = 384;
     vector<unsigned> ids(m * 6);
     if (unique) {
@@ -63,6 +68,8 @@ void dedup_bench(Bench &b, unsigned m, unsigned unique = 0) {
     }
     auto want = baseline.read();
     if (b.error.read()[0]) fail("MoE reference rejected");
+    if (variants)
+        return dedup_variants(b, p, ids, y, want, bytes + 6 * x.size + 8 * ids.size());
     b.run("dedup_moe", m, h, k, bytes + 6 * x.size + 8 * ids.size(), 42ull * m * h * k,
           [&] { return hm_moe_decode_dedup(b.ctx, p); },
           [&](Errors &e) { exact_bits(e, y.read(), want); });
@@ -168,7 +175,8 @@ void native_shared_bench(Bench &b, unsigned m = 16) {
     if (b.error.read()[0]) fail("dedup BF16 shared-only rejected");
 }
 
-void strided_fp8_bench(Bench &b, unsigned m, unsigned groups, unsigned n, unsigned k) {
+void strided_fp8_bench(Bench &b, unsigned m, unsigned groups, unsigned n, unsigned k,
+                       bool variants = false) {
     const unsigned scales = ((n + 31) / 32) * (k / 32);
     auto x = inputs(m * groups * k);
     vector<uint8_t> data, codes;
@@ -198,13 +206,16 @@ void strided_fp8_bench(Bench &b, unsigned m, unsigned groups, unsigned n, unsign
             std::copy_n(result.begin() + r * n, n, want.begin() + (r * groups + g) * n);
     }
     if (b.error.read()[0]) fail("strided FP8 reference rejected");
+    if (variants)
+        return fp8_variants(b, dx.p, w, y, want, m, groups, n, k,
+                            data.size() + codes.size() + 2 * (x.size() + y.size));
     b.run("grouped_fp8_gemm", m, n * groups, k, data.size() + codes.size() + 2 * (x.size() + y.size),
           2ull * m * n * k * groups,
           [&] { return hm_fp8_ue8m0_grouped_gemm_bf16(b.ctx, dx.p, w, y.p, m, groups, n, k); },
           [&](Errors &e) { exact_bits(e, y.read(), want); });
 }
 
-void zip_bench(Bench &b, unsigned m, unsigned n, unsigned k) {
+void zip_bench(Bench &b, unsigned m, unsigned n, unsigned k, bool check_schedule = false) {
     auto x = inputs(m * k), w = inputs(n * k);
     ref::Zip z(w);
     Buffer<hm_bf16> dx(x), dw(w), out(m * n);
@@ -242,6 +253,14 @@ void zip_bench(Bench &b, unsigned m, unsigned n, unsigned k) {
     b.run("zip3_gemm_bf16", m, n, k, bytes + 2 * out.size, work,
           [&] { return hm_zip3_gemm_bf16(b.ctx, dx.p, zip, out.p, m, n, k); },
           [&](Errors &e) { exact_bits(e, out.read(), rounded); });
+    if (check_schedule) {
+        raw.poison();
+        check(hm::bench::fixed_prefill(b.ctx, dx.p, dw.p, raw.p, m, n, k));
+        Errors e;
+        e.name = "persistent vs fixed prefill";
+        exact_bits(e, raw.read(), want);
+        if (b.error.read()[0]) fail("fixed prefill control rejected");
+    }
     if (m != 1) return;
     Buffer<hm_bf16> single(n);
     b.run("zip3_gemv_bf16", m, n, k, bytes + 2 * n, work,
@@ -309,7 +328,17 @@ void attention_parity(Bench &b, unsigned m = 64, unsigned n = 640) {
         b.run("sparse_mla_shared_24h_640", m, n, 512,
               2 * (q.size + kv.size) + out.size + 4 * (ids.size() + m + heads),
               4ull * m * heads * width * 512, [&] { return hm_sparse_mla(b.ctx, p); },
-              [&](Errors &e) { exact_bits(e, out.read(), baseline.read()); });
+              [&](Errors &e) {
+                  auto result = out.read(), reference = baseline.read();
+                  auto diff = std::mismatch(result.begin(), result.end(), reference.begin());
+                  if (diff.first != result.end()) {
+                      size_t i = diff.first - result.begin();
+                      std::fprintf(stderr, "attention m=%u n=%u row=%zu head=%zu byte=%zu\n",
+                                   m, n, i / HM_WINDOW_BYTES / heads, i / HM_WINDOW_BYTES % heads,
+                                   i % HM_WINDOW_BYTES);
+                  }
+                  exact_bits(e, result, reference);
+              });
         return;
     }
     check(hm_sparse_mla(b.ctx, p));
