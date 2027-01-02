@@ -160,7 +160,7 @@ __device__ __forceinline__ float dot_mxfp4_loaded(const Group &a, Words4 words, 
 }
 
 template <bool EightBit, bool Strict = false, bool Moe = false,
-          bench::Load Policy = bench::Load::nt, bool FloatInput = false>
+          bench::Load Policy = bench::Load::nt>
 __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigned blocks, unsigned b,
                             uint32_t *err) {
     size_t offset = (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
@@ -181,12 +181,9 @@ __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigne
                 for (int j = 0; j < 4; j++) {
                     Pair weight = __builtin_bit_cast(Pair, pairs.v[j]);
                     Pair x = a.pairs[4 * i + j];
-                    if constexpr (Strict || FloatInput) {
-                        // Native F32 uses four independent stripes. Packed dot2
-                        // can leave a residue even on exactly representable sums.
-                        int stripe = Strict ? 0 : j;
-                        part[stripe] = strict_fma(float(x[0]), float(weight[0]), part[stripe]);
-                        part[stripe] = strict_fma(float(x[1]), float(weight[1]), part[stripe]);
+                    if constexpr (Strict) {
+                        part[0] = strict_fma(float(x[0]), float(weight[0]), part[0]);
+                        part[0] = strict_fma(float(x[1]), float(weight[1]), part[0]);
                     } else
                         part[j] = __builtin_amdgcn_fdot2(x, weight, part[j], false);
                 }
@@ -342,8 +339,7 @@ __global__ void gemv(const X *x, W weights, hm_weights up, void *y, hm_dtype_t t
                 }
             } else {
                 for (unsigned b = lane; b < count; b += Lanes)
-                    gate += dot<EightBit, false, false, Policy, std::is_same_v<X, float>>(
-                        a[b], w, col, blocks, start + b, err);
+                    gate += dot<EightBit, false, false, Policy>(a[b], w, col, blocks, start + b, err);
             }
         }
         if (start + count < blocks) sync_lds();
