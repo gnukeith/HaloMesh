@@ -124,6 +124,18 @@ int main() {
     if (routed(10, 32, 32) != HM_INVALID_ARGUMENT) fail("missing last expert scale accepted");
     matrices[9] = {data + 1, data};
     if (routed(10, 0, 32) != HM_INVALID_ARGUMENT) fail("misaligned last expert accepted");
+    hm_weights table[16 * 10];
+    for (auto &mat : table) mat = {data, data};
+    auto batch = [&](unsigned rows, unsigned groups, unsigned stride) {
+        return hm_mxfp4_routed_rows_f32(c, input, table, out, rows, groups, 1, 32, stride);
+    };
+    if (batch(0, 10, 0) != HM_INVALID_ARGUMENT || batch(17, 1, 32) != HM_INVALID_ARGUMENT ||
+        batch(2, 11, 32) != HM_INVALID_ARGUMENT || batch(16, 10, 1) != HM_INVALID_ARGUMENT)
+        fail("invalid routed batch accepted");
+    table[159].scales = nullptr;
+    if (batch(16, 10, 0) != HM_INVALID_ARGUMENT) fail("missing final routed scale accepted");
+    table[39].data = data + 1;
+    if (batch(4, 10, 32) != HM_INVALID_ARGUMENT) fail("misaligned final routed matrix accepted");
     auto grouped = [&](unsigned g, unsigned n, unsigned k) {
         return hm_fp8_ue8m0_grouped_gemv_bf16(c, x, {data, data}, y, g, n, k);
     };

@@ -49,10 +49,27 @@ struct NemoSeq {
     NemoSeq &operator=(const NemoSeq &) = delete;
 };
 
+// Private one-sequence qualification. Target picks alone define the stream.
+// A mismatch commits the correction, never a subsequent draft position.
+struct NemoTrial {
+    static constexpr uint32_t limit = 700, width = 16;
+    static constexpr size_t stride = (nemo::kNemoStateBytes + nemo::kNemoConvBytes) / 4;
+    float *features = nullptr;
+    float *journal = nullptr;
+    uint32_t taps = 0;
+    uint32_t kept = 0, picks[width]{};
+    bool take(uint32_t r, uint32_t token, uint32_t draft, uint32_t rows, uint32_t eos) {
+        picks[r] = token;
+        kept = r + 1;
+        return kept < rows && token != eos && token == draft;
+    }
+};
+
 struct NemoRun {
     uint32_t row0 = 0, count = 0;
     float *conv = nullptr;      // base of all recurrent layers
     float *state = nullptr;     // base state all layers
+    float *journal = nullptr;   // optional, one solo verification block
 };
 
 // One pinned allocation. The stream owns each input slice until the next
@@ -66,6 +83,7 @@ struct NemoHost {
     uint32_t ids[kRoutes], route_map[kRoutes], expert_rows[kRoutes], expert_dest[kRoutes];
     float weights[kRoutes], expert_weights[kRoutes];
     uint32_t emit[kMaxRows], offset[nemo::kExperts + 1];
+    uint32_t head_error;  // pinned with the matching head scores
 
     bool group_routes(uint32_t rows, uint32_t begin, uint32_t end);
 };
@@ -122,7 +140,8 @@ hm_engine_status_t nemo_workspace_init(Engine &e);
 hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_t cb,
                                         void *ctx);
 #if HM_NEMO_NANO
-hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx);
+hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx,
+                                  NemoTrial *trial = nullptr);
 #endif
 hm_engine_status_t nemo_seq_init(Engine &e, SeqState &s);
 hm_engine_status_t nemo_seq_free(Engine &e, SeqState &s);
@@ -138,6 +157,8 @@ namespace ops {
 void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
 #if HM_NEMO_NANO
 void weighted_row(const float *down, const float *host_weights, float *dst);
+[[nodiscard]] bool weighted_rows(const float *down, const float *host_weights, float *dst,
+                                 unsigned rows);
 void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows);
 #endif
 [[nodiscard]] bool nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
@@ -169,7 +190,7 @@ void index_scores(const float *idx_q, const float *idx_w, const uint8_t *pages,
                   uint32_t page_bytes);
 void select_top2048(const float *scores, uint32_t nkeys, int32_t *out, uint32_t rows,
                     unsigned *err);
-void mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
+[[nodiscard]] bool mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
                    const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                    float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes);
 void store_weighted_slots(const float *down, const uint32_t *dest, const float *w, float *dst,

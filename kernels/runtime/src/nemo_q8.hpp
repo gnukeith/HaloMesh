@@ -27,4 +27,10 @@ inline float q8_value(const Q8Block *blocks, uint32_t i) {
     return q8_block_value(b, i % 32);
 }
 
+// The complete vocabulary must be finite, including nonwinning scores.
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline bool valid_head(float score) { return __builtin_isfinite(score); }
+
 } // namespace nemo

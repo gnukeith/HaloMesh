@@ -52,6 +52,11 @@ hm_status_t hm_mxfp4_gemv_f32(hm_context, const float *x, hm_weights gate, hm_we
 hm_status_t hm_mxfp4_routed_gemv_f32(hm_context, const float *x, const hm_weights *weights,
                                      float *y, uint32_t groups, uint32_t n, uint32_t k,
                                      uint32_t input_stride);
+// As above for 1..16 independent rows. Descriptors and outputs are in
+// [row,group] order. A zero stride broadcasts x[row] only within that row.
+hm_status_t hm_mxfp4_routed_rows_f32(hm_context, const float *x, const hm_weights *weights,
+                                     float *y, uint32_t rows, uint32_t groups, uint32_t n,
+                                     uint32_t k, uint32_t input_stride);
 hm_status_t hm_fp8_ue8m0_gemv_bf16(hm_context, const hm_bf16 *x, hm_weights, void *y, hm_dtype_t,
                                    uint32_t n, uint32_t k);
 // Independent contiguous groups: x[G,K], weights[G,N,K], scales[G,ceil(N/32),K/32], y[G,N].
