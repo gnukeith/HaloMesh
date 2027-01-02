@@ -180,6 +180,12 @@ HM_PACK unsigned prefill_row(unsigned row, unsigned strip) {
     return row ^ (strip & 7);
 }
 
+// Conflict-free [256][4] K32 panel swizzle for 128x128x64 persistent dense:
+// both 16-lane ds_store_b128 (4 rows x 4 strips) and 8-row ds_load_b128 hit 32/32 banks.
+HM_PACK unsigned persistent_strip(unsigned row, unsigned strip) {
+    return (strip & 3u) ^ ((row >> 1) & 3u);
+}
+
 // Keep both operands of an 8x8 tile group together in the last-level
 // cache. Interleave row/column bits for full squares. A clipped edge
 // visits only the live rows and columns, with no padded work IDs.

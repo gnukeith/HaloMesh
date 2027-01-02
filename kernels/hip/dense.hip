@@ -550,6 +550,154 @@ void prefill(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k, ui
     prefill_tile<Rows, Cols, Full, Wide, false>(x, w, y, m, n, k, err, tile);
 }
 
+template <class T> using DenseGlobalPtr = const T __attribute__((address_space(1))) *;
+using DenseWords4 = unsigned __attribute__((ext_vector_type(4)));
+
+template <class T>
+__device__ __forceinline__ T dense_gload(const void *base, size_t byte_offset) {
+    auto addr = reinterpret_cast<uintptr_t>(base) + byte_offset;
+    auto v = *reinterpret_cast<DenseGlobalPtr<DenseWords4>>(addr);
+    return __builtin_bit_cast(T, v);
+}
+
+__device__ __forceinline__ unsigned dense_tid(unsigned t) {
+    asm volatile("" : "+v"(t));
+    return t;
+}
+
+// Prefill-only 128x128x64 persistent BF16 GEMM (0-ULP ascending K16 WMMA order):
+//   - 16,384 B conflict-free K32 LDS panel ([256][4] via persistent_strip -> 32/32 banks)
+//   - 128 B coalesced K64 global_load_b128 prefetch (8 lanes/row, channel-staggered)
+//   - Recomputed LDS offsets + single-live B fragment -> <=144 VGPRs (10 w/SIMD, 5 WGs/WGP)
+template <bool Full, class Y>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10)))
+void persistent_prefill_128(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m, unsigned n,
+                            unsigned k, unsigned *err) {
+    using Strip = typename BfTile<256>::Strip;
+    using Pair = typename BfTile<256>::Halves;
+    __shared__ Strip panel[256][4]; // 16,384 B: rows 0..127 = A, rows 128..255 = B
+
+    unsigned nx = (n + 127) / 128, ny = (m + 127) / 128, count = nx * ny;
+    for (unsigned task = blockIdx.x;; task += gridDim.x) {
+        auto tile = persistent_tile(task, nx, ny);
+        unsigned row = tile.row * 128u, col = tile.col * 128u;
+        unsigned stagger = tile.col & 3u;
+        Acc acc[2][4]{};
+        Eight next_x[4], next_w[4];
+
+        auto fetch = [&](size_t z) {
+            unsigned lt = dense_tid(threadIdx.x);
+            unsigned strip = lt % 8u, first = lt / 8u;
+            size_t offset = z + size_t(strip) * 8u;
+#pragma unroll
+            for (unsigned jj = 0; jj < 4; ++jj) {
+                unsigned j = (jj + stagger) & 3u;
+                unsigned r = row + first + j * 32u;
+                next_x[jj] = Full || (r < m && offset < k)
+                                 ? dense_gload<Eight>(x, (size_t(r) * k + offset) * sizeof(hm_bf16))
+                                 : Eight{};
+            }
+#pragma unroll
+            for (unsigned jj = 0; jj < 4; ++jj) {
+                unsigned j = (jj + stagger) & 3u;
+                unsigned c = col + first + j * 32u;
+                next_w[jj] = Full || (c < n && offset < k)
+                                 ? dense_gload<Eight>(w, (size_t(c) * k + offset) * sizeof(hm_bf16))
+                                 : Eight{};
+            }
+        };
+
+        auto stage = [&](unsigned half_k) {
+            unsigned lt = dense_tid(threadIdx.x);
+            unsigned strip = lt % 8u, first = lt / 8u;
+            if ((strip >> 2) != half_k) return;
+            unsigned s = strip & 3u;
+#pragma unroll
+            for (unsigned jj = 0; jj < 4; ++jj) {
+                unsigned j = (jj + stagger) & 3u;
+                unsigned lr = first + j * 32u;
+                panel[lr][persistent_strip(lr, s)] = next_x[jj];
+            }
+#pragma unroll
+            for (unsigned jj = 0; jj < 4; ++jj) {
+                unsigned j = (jj + stagger) & 3u;
+                unsigned lc = first + j * 32u;
+                panel[128u + lc][persistent_strip(lc, s)] = next_w[jj];
+            }
+        };
+
+        auto compute_k32 = [&](size_t z_base) {
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                if (!Full && z_base + h * 16u >= k) break;
+                unsigned lt = dense_tid(threadIdx.x);
+                unsigned l = lt % 16u, wave = lt / 32u;
+                unsigned ar = (wave / 2u) * 32u, bc = (wave % 2u) * 64u + l;
+                unsigned s0 = 2u * h, s1 = s0 + 1u;
+                auto get = [&](unsigned r) {
+                    unsigned lr = r & 127u;
+                    Pair v{panel[r][persistent_strip(lr, s0)], panel[r][persistent_strip(lr, s1)]};
+                    return __builtin_bit_cast(Fragment, v);
+                };
+                Fragment a0 = get(ar + l);
+                Fragment a1 = get(ar + l + 16u);
+                Fragment b[2];
+                b[0] = get(128u + bc);
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    if (j + 1 < 4) b[(j + 1) & 1] = get(128u + bc + 16u * (j + 1));
+                    acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b[j & 1], acc[0][j]);
+                    acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b[j & 1], acc[1][j]);
+                    asm volatile("" : "+v"(acc[0][j]), "+v"(acc[1][j]) : : "memory");
+                }
+            }
+        };
+
+        fetch(0);
+        for (size_t z = 0; z < k; z += 64) {
+            if (z) sync_lds();
+            stage(0);
+            sync_lds();
+            compute_k32(z);
+            if (Full || z + 32 < k) {
+                sync_lds();
+                stage(1);
+                sync_lds();
+                if (z + 64 < k) fetch(z + 64);
+                compute_k32(z + 32);
+            }
+        }
+
+        unsigned lt = dense_tid(threadIdx.x);
+        unsigned l = lt % 16u, half = (lt / 16u) % 2u, wave = lt / 32u;
+        unsigned ar = (wave / 2u) * 32u, bc = (wave % 2u) * 64u + l;
+        bool invalid = false;
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i)
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+#pragma unroll
+                for (unsigned d = 0; d < 8; ++d) {
+                    unsigned r = row + ar + 16u * i + 2u * d + half;
+                    unsigned c = col + bc + 16u * j;
+                    if (Full || (r < m && c < n)) {
+                        float v = acc[i][j][d];
+                        if constexpr (std::is_same_v<Y, hm_bf16>) {
+                            hm_bf16 b = bf16(v);
+                            invalid |= (b & 0x7f80) == 0x7f80;
+                            y[size_t(r) * n + c] = b;
+                        } else {
+                            invalid |= !isfinite(v);
+                            y[size_t(r) * n + c] = v;
+                        }
+                    }
+                }
+        if (invalid) reject(err);
+        if (count - task <= gridDim.x) break;
+        sync_lds();
+    }
+}
+
 template <unsigned Cols, bool Full, class Y, class W>
 __global__ __launch_bounds__(256, 8)
 void persistent_prefill(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k,
@@ -619,19 +767,28 @@ static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
         // Persistent tiles use the K32 non-wide schedule, which beats non-persistent
         // raw BF16 by 23-27% but drops HMZ3's cooperative Wide=true unpack at M=2048.
         if (unsigned cols = persistent ? hm::persistent_cols(m, n, k, HM_TARGET_WGPS) : 0) {
-            auto run = [&]<unsigned Cols>() {
-                constexpr unsigned limit = (Cols == 128 ? 4 : 5) * HM_TARGET_WGPS;
-                unsigned count = ((n + Cols - 1) / Cols) * ((m + 127) / 128);
+            if (cols == 128) {
+                constexpr unsigned limit = 5 * HM_TARGET_WGPS;
+                unsigned count = ((n + 127) / 128) * ((m + 127) / 128);
                 unsigned grid = count < limit ? count : limit;
-                if (!(m % 128 || n % Cols || k % 64))
-                    persistent_prefill<Cols, true><<<grid, 256, 0, hm::stream(c)>>>(
+                if (!(m % 128 || n % 128 || k % 64))
+                    persistent_prefill_128<true><<<grid, 256, 0, hm::stream(c)>>>(
                         x, w, y, m, n, k, c.device_error);
                 else
-                    persistent_prefill<Cols, false><<<grid, 256, 0, hm::stream(c)>>>(
+                    persistent_prefill_128<false><<<grid, 256, 0, hm::stream(c)>>>(
                         x, w, y, m, n, k, c.device_error);
                 return hm::launched();
-            };
-            return cols == 128 ? run.template operator()<128>() : run.template operator()<64>();
+            }
+            constexpr unsigned limit = 5 * HM_TARGET_WGPS;
+            unsigned count = ((n + 63) / 64) * ((m + 127) / 128);
+            unsigned grid = count < limit ? count : limit;
+            if (!(m % 128 || n % 64 || k % 64))
+                persistent_prefill<64, true><<<grid, 256, 0, hm::stream(c)>>>(
+                    x, w, y, m, n, k, c.device_error);
+            else
+                persistent_prefill<64, false><<<grid, 256, 0, hm::stream(c)>>>(
+                    x, w, y, m, n, k, c.device_error);
+            return hm::launched();
         }
     }
     if constexpr (std::is_pointer_v<W>) {
