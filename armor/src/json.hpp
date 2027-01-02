@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace hm::json {
@@ -118,9 +119,24 @@ private:
         expect('"');
         std::string out;
         while (p_ < s_.size()) {
+            size_t chunk_start = p_;
+            while (p_ < s_.size()) {
+                unsigned char c = static_cast<unsigned char>(s_[p_]);
+                if (c == '"' || c == '\\') break;
+                if (c < 0x20) fail("unescaped control character");
+                ++p_;
+            }
+            if (p_ > chunk_start) {
+                if (out.empty() && p_ < s_.size() && s_[p_] == '"') {
+                    std::string fast(s_.data() + chunk_start, p_ - chunk_start);
+                    ++p_;
+                    return fast;
+                }
+                out.append(s_.data() + chunk_start, p_ - chunk_start);
+            }
+            if (p_ >= s_.size()) break;
             unsigned char c = static_cast<unsigned char>(s_[p_++]);
             if (c == '"') return out;
-            if (c != '\\') { out.push_back(char(c)); continue; }
             if (p_ >= s_.size()) fail("truncated escape");
             char e = s_[p_++];
             switch (e) {
@@ -160,9 +176,24 @@ private:
             v.kind = Value::Kind::Object;
             skip();
             if (consume('}')) return v;
+            // Small objects scan linearly without heap allocation; larger objects
+            // (e.g. tokenizer.json's 128k vocab) promote to a hash set to stay O(N).
+            constexpr size_t kHashThreshold = 16;
+            std::unordered_set<std::string> seen;
             for (;;) {
                 skip();
                 std::string key = string_literal();
+                if (v.object.size() < kHashThreshold) {
+                    for (const auto &kv : v.object) {
+                        if (kv.first == key) fail("duplicate object key");
+                    }
+                } else {
+                    if (seen.empty()) {
+                        seen.reserve(v.object.size() * 2);
+                        for (const auto &kv : v.object) seen.insert(kv.first);
+                    }
+                    if (!seen.insert(key).second) fail("duplicate object key");
+                }
                 skip();
                 expect(':');
                 v.object.emplace_back(std::move(key), value(depth + 1));

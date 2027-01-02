@@ -2,11 +2,13 @@
 
 #include "halomesh_armor.h"
 #include "safetensors.hpp"
+#include "thread_pool.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -52,6 +54,9 @@ struct Config {
     double sliding_theta = 1e4;
     std::vector<LayerType> layer_types;
 };
+
+bool load_config(const std::string &dir, Config &cfg, std::string &err);
+bool valid_parameters(const Config &cfg);
 
 // Mask rules from attention.py Sees.rows: full layers are bidirectional over the state
 // and within one question; sliding layers stay causal within the window.
@@ -145,7 +150,6 @@ private:
     bool map_file(const std::string &path, std::string &err);
     const uint16_t *tensor(const std::string &name, std::initializer_list<int> shape,
                            std::string &err);
-    bool load_config(const std::string &dir, std::string &err);
     bool load_weights(std::string &err);
     bool check_deadline(std::chrono::steady_clock::time_point deadline, std::string &err);
 
@@ -157,6 +161,9 @@ private:
     Config cfg_;
     int threads_ = 1;
     int max_tokens_ = 2048;
+    mutable std::unique_ptr<pool::PersistentThreadPool> pool_;
+    size_t scores_thread_stride_ = 0;
+    size_t keys_thread_stride_ = 0;
     st::Header header_;
     const st::Header *st_ = nullptr;
     std::set<std::string> seen_;
@@ -169,7 +176,7 @@ private:
     size_t map_size_ = 0;
     bool locked_ = false;
 
-    // Packed N48_K2 text-tower weights (2 MiB THP-backed bit-exact BF16 copy for 8x48 VDPBF16PS).
+    // Packed N32_K2 text-tower weights (2 MiB THP-backed bit-exact BF16 copy for 12x32 VDPBF16PS).
     HugeBuf<uint16_t> packed_weights_;
 
     // Resident workspace, reused across calls.

@@ -1,4 +1,7 @@
 #include "halomesh_transport.h"
+#ifdef HALOMESH_ARMOR_DEDICATED_ROCE
+#include "halomesh_armor_rdma.h"
+#endif
 #include "reduce3.hpp"
 #include "rdma_runtime.hpp"
 
@@ -1136,7 +1139,7 @@ hm_transport_status_t handshake_one_link(
     uint32_t link_index,
     const BootstrapHello &local_hello,
     const uint8_t key[HM_RDMA_KEY_BYTES],
-    uint32_t timeout_ms,
+    uint32_t timeout_ms, uint16_t port,
     BootstrapHello *peer_hello_out) {
     const hm_rdma_link_config_t &lc = cfg.links[link_index];
     uint32_t local_host = 0, peer_host = 0;
@@ -1150,7 +1153,7 @@ hm_transport_status_t handshake_one_link(
         return HM_TRANSPORT_E_HANDSHAKE;
     }
     bool listener = cfg.node_id < lc.peer_id;
-    uint16_t bind_port = listener ? HM_RDMA_BOOTSTRAP_PORT : 0;
+    uint16_t bind_port = listener ? port : 0;
     if (!bind_socket_fabric(fd, lc, local_host, bind_port, listener)) {
         close(fd);
         return HM_TRANSPORT_E_CONFINEMENT;
@@ -1183,7 +1186,7 @@ hm_transport_status_t handshake_one_link(
         struct sockaddr_in addr;
         std::memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
-        addr.sin_port = htons(HM_RDMA_BOOTSTRAP_PORT);
+        addr.sin_port = htons(port);
         addr.sin_addr.s_addr = htonl(peer_host);
         int flags = 0;
         for (;;) {
@@ -2704,9 +2707,9 @@ hm_transport_status_t hm_rdma_engine_create(
     return hm_rdma_engine_create_with_alloc(cfg, nullptr, nullptr, nullptr, out_engine);
 }
 
-hm_transport_status_t hm_rdma_engine_create_with_alloc(
+static hm_transport_status_t create_engine(
     const hm_rdma_config_t *cfg, hm_rdma_alloc_fn alloc_fn, hm_rdma_free_fn free_fn,
-    void *alloc_ctx, hm_rdma_engine_t **out_engine) {
+    void *alloc_ctx, hm_rdma_engine_t **out_engine, bool apply_affinity) {
     if (cfg == nullptr || out_engine == nullptr) {
         return HM_TRANSPORT_E_INVALID;
     }
@@ -2738,9 +2741,11 @@ hm_transport_status_t hm_rdma_engine_create_with_alloc(
             cfg->links[1].peer_id >= HM_RDMA_WORLD_SIZE) {
             return HM_TRANSPORT_E_INVALID;
         }
-        hm_transport_status_t affinity_st = hm_rdma_set_cpu_affinity();
-        if (affinity_st != HM_TRANSPORT_OK) {
-            return affinity_st;
+        if (apply_affinity) {
+            hm_transport_status_t affinity_st = hm_rdma_set_cpu_affinity();
+            if (affinity_st != HM_TRANSPORT_OK) {
+                return affinity_st;
+            }
         }
         uint64_t stride = align_up(cfg->max_payload_bytes, 4096);
         uint64_t pool_bytes = 0;
@@ -2971,6 +2976,19 @@ hm_transport_status_t hm_rdma_engine_create_with_alloc(
     }
 }
 
+hm_transport_status_t hm_rdma_engine_create_with_alloc(
+    const hm_rdma_config_t *cfg, hm_rdma_alloc_fn alloc_fn, hm_rdma_free_fn free_fn,
+    void *alloc_ctx, hm_rdma_engine_t **out_engine) {
+    return create_engine(cfg, alloc_fn, free_fn, alloc_ctx, out_engine, true);
+}
+
+#ifdef HALOMESH_ARMOR_DEDICATED_ROCE
+hm_transport_status_t hm_rdma_armor_create(
+    const hm_rdma_config_t *cfg, hm_rdma_engine_t **out_engine) {
+    return create_engine(cfg, nullptr, nullptr, nullptr, out_engine, false);
+}
+#endif
+
 hm_transport_status_t hm_rdma_engine_local_info(
     const hm_rdma_engine_t *engine, hm_rdma_local_info_t *out_info) {
     if (engine == nullptr || out_info == nullptr) {
@@ -3007,11 +3025,11 @@ hm_transport_status_t hm_rdma_engine_local_info(
     return HM_TRANSPORT_OK;
 }
 
-hm_transport_status_t hm_rdma_engine_bootstrap(
+static hm_transport_status_t bootstrap_engine(
     const hm_rdma_config_t *cfg,
     const hm_rdma_local_info_t *local,
     hm_rdma_local_info_t peer_infos[HM_RDMA_WORLD_SIZE - 1],
-    uint32_t timeout_ms) {
+    uint32_t timeout_ms, uint16_t port) {
     if (cfg == nullptr || local == nullptr || peer_infos == nullptr ||
         local->node_id != cfg->node_id || timeout_ms == 0 || timeout_ms > 60000) {
         return HM_TRANSPORT_E_INVALID;
@@ -3069,7 +3087,7 @@ hm_transport_status_t hm_rdma_engine_bootstrap(
             workers[i] = std::thread([&, i]() {
                 try {
                     results[i] = handshake_one_link(
-                        *cfg, i, local_hellos[i], key, timeout_ms, &peer_hellos[i]);
+                        *cfg, i, local_hellos[i], key, timeout_ms, port, &peer_hellos[i]);
                 } catch (...) {
                     results[i] = HM_TRANSPORT_E_RDMA_INIT;
                 }
@@ -3112,6 +3130,23 @@ hm_transport_status_t hm_rdma_engine_bootstrap(
         return HM_TRANSPORT_E_RDMA_INIT;
     }
 }
+
+hm_transport_status_t hm_rdma_engine_bootstrap(
+    const hm_rdma_config_t *cfg,
+    const hm_rdma_local_info_t *local,
+    hm_rdma_local_info_t peer_infos[HM_RDMA_WORLD_SIZE - 1],
+    uint32_t timeout_ms) {
+    return bootstrap_engine(cfg, local, peer_infos, timeout_ms, HM_RDMA_BOOTSTRAP_PORT);
+}
+
+#ifdef HALOMESH_ARMOR_DEDICATED_ROCE
+hm_transport_status_t hm_rdma_armor_bootstrap(
+    const hm_rdma_config_t *cfg, const hm_rdma_local_info_t *local,
+    hm_rdma_local_info_t peers[HM_RDMA_LINKS], uint16_t port, uint32_t timeout_ms) {
+    if (!port || port == HM_RDMA_BOOTSTRAP_PORT) return HM_TRANSPORT_E_INVALID;
+    return bootstrap_engine(cfg, local, peers, timeout_ms, port);
+}
+#endif
 
 hm_transport_status_t hm_rdma_engine_connect(
     hm_rdma_engine_t *engine,
