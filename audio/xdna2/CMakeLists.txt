@@ -90,6 +90,10 @@ set(XDNA2_CORE_SOURCES
     src/weights.cpp
     src/tokenizer.cpp
     src/ctc_spec.cpp
+    src/execution_policy.cpp
+    src/rowops_runtime.cpp
+    src/bias_gemm_runtime.cpp
+    src/combined_audio_runtime.cpp
     src/runtime.cpp
     ../src/safetensors.cpp
 )
@@ -161,3 +165,75 @@ if(DEFINED ENV{HALOMESH_COHERE_MODEL} AND NOT "$ENV{HALOMESH_COHERE_MODEL}" STRE
     set_tests_properties(xdna2_unit PROPERTIES
         ENVIRONMENT "HALOMESH_COHERE_MODEL=$ENV{HALOMESH_COHERE_MODEL}")
 endif()
+
+add_executable(test_xdna2_execution_policy tests/test_execution_policy.cpp)
+target_include_directories(test_xdna2_execution_policy
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_options(test_xdna2_execution_policy PRIVATE ${XDNA2_FLAGS})
+target_link_options(test_xdna2_execution_policy PRIVATE ${XDNA2_LINK_FLAGS})
+target_link_libraries(test_xdna2_execution_policy PRIVATE halomesh_audio_xdna2_core dl pthread)
+add_test(NAME xdna2_execution_policy COMMAND test_xdna2_execution_policy)
+
+add_executable(test_xdna2_combined_audio_runtime tests/test_combined_audio_runtime.cpp)
+target_include_directories(test_xdna2_combined_audio_runtime
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_options(test_xdna2_combined_audio_runtime PRIVATE ${XDNA2_FLAGS})
+target_link_options(test_xdna2_combined_audio_runtime PRIVATE ${XDNA2_LINK_FLAGS})
+target_link_libraries(test_xdna2_combined_audio_runtime PRIVATE halomesh_audio_xdna2_core dl pthread)
+add_test(NAME xdna2_combined_audio_runtime COMMAND test_xdna2_combined_audio_runtime)
+
+add_executable(test_xdna2_bias_gemm_runtime tests/test_bias_gemm_runtime.cpp)
+target_include_directories(test_xdna2_bias_gemm_runtime
+    PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_options(test_xdna2_bias_gemm_runtime PRIVATE ${XDNA2_FLAGS})
+target_link_options(test_xdna2_bias_gemm_runtime PRIVATE ${XDNA2_LINK_FLAGS})
+target_link_libraries(test_xdna2_bias_gemm_runtime PRIVATE halomesh_audio_xdna2_core dl pthread)
+add_test(NAME xdna2_bias_gemm_runtime COMMAND test_xdna2_bias_gemm_runtime)
+
+add_executable(test_xdna2_rowops_runtime tests/test_rowops_runtime.cpp)
+target_include_directories(test_xdna2_rowops_runtime
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_options(test_xdna2_rowops_runtime PRIVATE ${XDNA2_FLAGS})
+target_link_options(test_xdna2_rowops_runtime PRIVATE ${XDNA2_LINK_FLAGS})
+target_link_libraries(test_xdna2_rowops_runtime PRIVATE halomesh_audio_xdna2_core dl pthread)
+add_test(NAME xdna2_rowops_runtime COMMAND test_xdna2_rowops_runtime)
+
+add_executable(test_xdna2_gemm_unit_sharing tests/test_gemm_unit_sharing.cpp)
+target_include_directories(test_xdna2_gemm_unit_sharing
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_options(test_xdna2_gemm_unit_sharing PRIVATE ${XDNA2_FLAGS})
+target_link_options(test_xdna2_gemm_unit_sharing PRIVATE ${XDNA2_LINK_FLAGS})
+target_link_libraries(test_xdna2_gemm_unit_sharing PRIVATE halomesh_audio_xdna2_core dl pthread)
+add_test(NAME xdna2_gemm_unit_sharing COMMAND test_xdna2_gemm_unit_sharing)
+
+add_executable(test_xdna2_gemm_binding tests/test_gemm_bf16_binding.cpp)
+target_include_directories(test_xdna2_gemm_binding
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_options(test_xdna2_gemm_binding PRIVATE ${XDNA2_FLAGS})
+target_link_options(test_xdna2_gemm_binding PRIVATE ${XDNA2_LINK_FLAGS})
+target_link_libraries(test_xdna2_gemm_binding PRIVATE halomesh_audio_xdna2_core dl pthread)
+add_test(NAME xdna2_gemm_binding COMMAND test_xdna2_gemm_binding)
