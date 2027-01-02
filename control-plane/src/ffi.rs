@@ -1,5 +1,5 @@
 //! Thin `extern "C"` ABI v2 boundary, ownership-safe bounded token channel,
-//! Tool Armor post-emission hook, and the audio worker seam.
+//! and Tool Armor post-emission hook.
 //!
 //! Kernels are a separate component. Production selects `FfiBackend` with a
 //! linked C ABI function table; when no backend is linked the request fails
@@ -7,13 +7,13 @@
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::io::{self, Write};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::{offset_of, size_of};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+pub use crate::audio::{AudioBackend, AudioError, AudioResult, UnavailableAudio};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -104,10 +104,6 @@ const HM_ARMOR_DEFAULT_TIMEOUT_MS: u64 = 80;
 const HM_ARMOR_ALLOW: c_int = 0;
 const HM_ARMOR_SOFT_DENY: c_int = 1;
 const HM_ARMOR_FABRIC_IDLE: c_int = 0;
-const HM_AUDIO_OK: c_int = 0;
-const HM_AUDIO_ERR_NPU_UNAVAILABLE: c_int = -2;
-const HM_AUDIO_VERBATIM: c_int = 0;
-const AUDIO_TEXT_CAP: usize = 64 * 1024;
 const ARMOR_REASON_CAP: usize = 192;
 
 fn status_is_fatal(status: c_int) -> bool {
@@ -418,23 +414,6 @@ pub struct HmArmorCallVerdict {
     pub reason: [c_char; ARMOR_REASON_CAP],
 }
 
-/// C ABI: `hm_audio_config_t`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct HmAudioConfig {
-    pub model_dir: *const c_char,
-    pub npu_backend_lib: *const c_char,
-    pub device_path: *const c_char,
-}
-
-/// C ABI: `hm_audio_options_t`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct HmAudioOptions {
-    pub language: *const c_char,
-    pub transcript_mode: c_int,
-}
-
 const _: () = assert!(size_of::<HmRuntimeLinkCfg>() == 40);
 const _: () = assert!(size_of::<HmRuntimeFabricConfig>() == 136);
 const _: () = assert!(size_of::<HmRuntimeImage>() == 32);
@@ -445,8 +424,6 @@ const _: () = assert!(size_of::<HmLoadShardsOut>() == 88);
 const _: () = assert!(size_of::<HmArmorConfig>() == 32);
 const _: () = assert!(size_of::<HmArmorToolCall>() == 24);
 const _: () = assert!(size_of::<HmArmorCallVerdict>() == 204);
-const _: () = assert!(size_of::<HmAudioConfig>() == 24);
-const _: () = assert!(size_of::<HmAudioOptions>() == 16);
 
 pub type HmEngineCreateFn =
     unsafe extern "C" fn(cfg: *const HmEngineConfig, out: *mut *mut c_void) -> c_int;
@@ -542,23 +519,6 @@ pub type HmArmorPreflightFn = unsafe extern "C" fn(
     n_calls: usize,
     out_packed_tokens: *mut u32,
     cancel_flag: *const u32,
-    err: *mut c_char,
-    err_len: usize,
-) -> c_int;
-pub type HmAudioWorkerOpenFn = unsafe extern "C" fn(
-    cfg: *const HmAudioConfig,
-    out: *mut *mut c_void,
-    err: *mut c_char,
-    err_len: usize,
-) -> c_int;
-pub type HmAudioWorkerCloseFn = unsafe extern "C" fn(worker: *mut c_void);
-pub type HmAudioTranscribeWavFn = unsafe extern "C" fn(
-    worker: *mut c_void,
-    wav_path: *const c_char,
-    opts: *const HmAudioOptions,
-    out_text: *mut c_char,
-    out_text_len: usize,
-    out_text_used: *mut usize,
     err: *mut c_char,
     err_len: usize,
 ) -> c_int;
@@ -838,6 +798,119 @@ pub enum BackendError {
     Rejected(String),
     TimedOut,
     Cancelled,
+}
+
+/// Bounded, privacy-safe classification of a `BackendError::Rejected` reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RejectionInfo {
+    pub stage: &'static str,
+    pub status: Option<i32>,
+    pub step_id: Option<u64>,
+    pub status_kind: &'static str,
+}
+
+impl RejectionInfo {
+    const fn plain(stage: &'static str) -> Self {
+        Self {
+            stage,
+            status: None,
+            step_id: None,
+            status_kind: "none",
+        }
+    }
+}
+
+/// Maps `hm_engine_status_t` (see `kernels/include/halomesh_engine.h`) to a stable label.
+fn engine_status_kind(status: i32) -> &'static str {
+    match status {
+        0 => "ok",
+        1 => "invalid",
+        HM_ENGINE_E_HIP => "hip",
+        3 => "abi",
+        HM_ENGINE_E_RDMA => "rdma",
+        5 => "load",
+        6 => "budget",
+        7 => "capacity",
+        8 => "tokenizer",
+        9 => "protocol",
+        HM_ENGINE_E_NONFINITE => "nonfinite",
+        ..0 => "negative",
+        _ => "other",
+    }
+}
+
+fn parse_i32_strict(raw: &str) -> Option<i32> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<i32>().ok())
+        .flatten()
+}
+
+fn parse_u64_strict(raw: &str) -> Option<u64> {
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<u64>().ok())
+        .flatten()
+}
+
+/// Classify a rejection string strictly against known emission sites.
+/// Unrecognized or decorated text becomes `stage="unknown"` with no numeric fields.
+pub(crate) fn classify_rejection(message: &str) -> RejectionInfo {
+    if let Some((site, rest)) = message.split_once(" failed with status ") {
+        let spec = match site {
+            "hm_engine_set_seq_images_scoped" => Some(("images_bind_scoped", false)),
+            "hm_engine_set_seq_images" => Some(("images_bind", false)),
+            "hm_engine_set_seq_sampling" => Some(("sampling_bind", false)),
+            "prefill_stage" => Some(("prefill_stage", false)),
+            "mixed_prefill_stage" => Some(("mixed_prefill_stage", false)),
+            "decode_step" => Some(("decode_step", true)),
+            "mixed_step" => Some(("mixed_step", true)),
+            "prefill_step" => Some(("prefill_step", true)),
+            "cancel_step" => Some(("cancel_step", true)),
+            _ => None,
+        };
+        if let Some((stage, has_step)) = spec {
+            let parsed = if has_step {
+                rest.split_once(" step_id ").and_then(|(status, step)| {
+                    Some((parse_i32_strict(status)?, Some(parse_u64_strict(step)?)))
+                })
+            } else {
+                parse_i32_strict(rest).map(|status| (status, None))
+            };
+            if let Some((status, step_id)) = parsed {
+                return RejectionInfo {
+                    stage,
+                    status: Some(status),
+                    step_id,
+                    status_kind: engine_status_kind(status),
+                };
+            }
+        }
+    }
+    RejectionInfo::plain(match message {
+        "vision spans are not supported by this engine ABI" => "images_unsupported",
+        "too many images in one request" => "images_count",
+        "image media type contains a NUL byte" => "images_media_type",
+        "session token count exceeds ABI range" => "sampling_range",
+        "token sink rejected output" => "token_sink",
+        "decode step emitted no token" => "decode_no_token",
+        "prompt has no tokens after cached prefix" => "prompt_empty",
+        "prompt position exceeds ABI range" | "generated position exceeds ABI range" => {
+            "position_range"
+        }
+        "engine step id space exhausted" => "step_id_exhausted",
+        "engine worker lock poisoned" => "worker_lock",
+        msg if matches!(
+            msg,
+            "failed to spawn compatibility backend" | "failed to spawn engine worker thread"
+        ) || msg
+            .strip_prefix("failed to spawn compatibility backend: ")
+            .or_else(|| msg.strip_prefix("failed to spawn engine worker thread: "))
+            .is_some_and(|detail| !detail.is_empty()) =>
+        {
+            "worker_spawn"
+        }
+        _ => "unknown",
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2422,8 +2495,9 @@ impl EngineWorker {
                     }
                 }
                 Err(status) => {
-                    let err =
-                        BackendError::Rejected(format!("cancel step failed with status {status}"));
+                    let err = BackendError::Rejected(format!(
+                        "cancel_step failed with status {status} step_id {step_id}"
+                    ));
                     for item in chunk {
                         item.fail(&err);
                     }
@@ -2998,7 +3072,9 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
-            let err = BackendError::Rejected(format!("kernel backend status {status}"));
+            let err = BackendError::Rejected(format!(
+                "decode_step failed with status {status} step_id {step_id}"
+            ));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
             return;
@@ -3164,7 +3240,7 @@ impl EngineWorker {
                 self.broken.store(true, Ordering::Release);
             }
             active[chosen].terminal = Some(Err(BackendError::Rejected(format!(
-                "hm_engine_stage_prefill_tokens failed with status {status}"
+                "mixed_prefill_stage failed with status {status}"
             ))));
             self.decode_indices.clear();
             return;
@@ -3193,7 +3269,9 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
-            let err = BackendError::Rejected(format!("kernel backend status {status}"));
+            let err = BackendError::Rejected(format!(
+                "mixed_step failed with status {status} step_id {step_id}"
+            ));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
             self.decode_indices.clear();
@@ -3329,7 +3407,7 @@ impl EngineWorker {
                     self.broken.store(true, Ordering::Release);
                 }
                 active[chosen].terminal = Some(Err(BackendError::Rejected(format!(
-                    "hm_engine_stage_prefill_tokens failed with status {status}"
+                    "prefill_stage failed with status {status}"
                 ))));
                 return;
             }
@@ -3362,7 +3440,9 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
-            let err = BackendError::Rejected(format!("kernel backend status {status}"));
+            let err = BackendError::Rejected(format!(
+                "prefill_step failed with status {status} step_id {step_id}"
+            ));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
             return;
@@ -3637,14 +3717,12 @@ impl Backend for UnavailableBackend {
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
-const MFD_CLOEXEC: c_uint = 1;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *mut c_char;
     fn dlclose(handle: *mut c_void) -> c_int;
-    fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
 }
 
 struct DlLibrary {
@@ -4486,208 +4564,6 @@ impl Drop for LiveArmorGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioResult {
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AudioError {
-    Unavailable,
-    Failed(String),
-}
-
-pub trait AudioBackend: Send + Sync {
-    fn transcribe(
-        &self,
-        user_id: u32,
-        model: &str,
-        filename: &str,
-        bytes: &[u8],
-    ) -> Result<AudioResult, AudioError>;
-
-    fn is_available(&self) -> bool {
-        true
-    }
-
-    fn supports_prefix_cache(&self) -> bool {
-        true
-    }
-}
-
-/// Fail-closed audio worker when the dedicated NPU worker is not connected.
-pub struct UnavailableAudio;
-
-impl AudioBackend for UnavailableAudio {
-    fn transcribe(
-        &self,
-        _user_id: u32,
-        _model: &str,
-        _filename: &str,
-        _bytes: &[u8],
-    ) -> Result<AudioResult, AudioError> {
-        Err(AudioError::Unavailable)
-    }
-
-    fn is_available(&self) -> bool {
-        false
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct LiveAudioConfig {
-    pub lib_path: String,
-    pub model_dir: String,
-    pub npu_backend_lib: Option<String>,
-    pub device_path: Option<String>,
-}
-
-pub struct LiveAudioBackend {
-    worker: *mut c_void,
-    transcribe_wav: HmAudioTranscribeWavFn,
-    close: HmAudioWorkerCloseFn,
-    call_lock: Mutex<()>,
-    _lib: DlLibrary,
-}
-
-// SAFETY: worker calls are serialized by `call_lock`, and the library stays
-// loaded until `Drop` runs after the last caller.
-unsafe impl Send for LiveAudioBackend {}
-unsafe impl Sync for LiveAudioBackend {}
-
-impl LiveAudioBackend {
-    pub fn open(config: &LiveAudioConfig) -> Result<Self, String> {
-        let lib = DlLibrary::open(&config.lib_path)?;
-        let open: HmAudioWorkerOpenFn = lib.required_symbol(c"hm_audio_worker_open")?;
-        let close: HmAudioWorkerCloseFn = lib.required_symbol(c"hm_audio_worker_close")?;
-        let transcribe_wav: HmAudioTranscribeWavFn =
-            lib.required_symbol(c"hm_audio_transcribe_wav")?;
-        let model_dir = c_string(&config.model_dir, "audio model dir")?;
-        let npu_backend =
-            c_optional_string(config.npu_backend_lib.as_deref(), "audio NPU backend path")?;
-        let device = c_optional_string(config.device_path.as_deref(), "audio device path")?;
-        let cfg = HmAudioConfig {
-            model_dir: model_dir.as_ptr(),
-            npu_backend_lib: npu_backend
-                .as_ref()
-                .map_or(std::ptr::null(), |path| path.as_ptr()),
-            device_path: device
-                .as_ref()
-                .map_or(std::ptr::null(), |path| path.as_ptr()),
-        };
-        let mut worker = std::ptr::null_mut();
-        let mut err: [c_char; 512] = [0; 512];
-        // SAFETY: config pointers are live for the call; worker/err are valid out buffers.
-        let status = unsafe { open(&cfg, &mut worker, err.as_mut_ptr(), err.len()) };
-        if status != HM_AUDIO_OK {
-            if !worker.is_null() {
-                // SAFETY: worker handle came from `open` and has no other owner.
-                unsafe { close(worker) };
-            }
-            return Err(format!(
-                "hm_audio_worker_open failed with status {status}: {}",
-                c_buffer_string(&err)
-            ));
-        }
-        if worker.is_null() {
-            return Err("hm_audio_worker_open returned a null worker".to_owned());
-        }
-        Ok(Self {
-            worker,
-            transcribe_wav,
-            close,
-            call_lock: Mutex::new(()),
-            _lib: lib,
-        })
-    }
-}
-
-impl AudioBackend for LiveAudioBackend {
-    fn transcribe(
-        &self,
-        _user_id: u32,
-        _model: &str,
-        _filename: &str,
-        bytes: &[u8],
-    ) -> Result<AudioResult, AudioError> {
-        if bytes.is_empty() {
-            return Err(AudioError::Failed("audio upload is empty".to_owned()));
-        }
-        let _guard = self
-            .call_lock
-            .lock()
-            .map_err(|_| AudioError::Failed("audio worker lock poisoned".to_owned()))?;
-        // SAFETY: `memfd_create` is a Linux libc syscall wrapper and the name is NUL-terminated.
-        let raw_fd = unsafe { memfd_create(c"halomesh-audio".as_ptr(), MFD_CLOEXEC) };
-        if raw_fd < 0 {
-            return Err(AudioError::Failed(format!(
-                "memfd_create failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: `raw_fd` is a fresh owned descriptor returned by memfd_create.
-        let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
-        file.write_all(bytes)
-            .map_err(|err| AudioError::Failed(format!("cannot stage audio upload: {err}")))?;
-        let path = c_string(
-            &format!("/proc/self/fd/{}", file.as_raw_fd()),
-            "audio memfd path",
-        )
-        .map_err(AudioError::Failed)?;
-        let opts = HmAudioOptions {
-            language: std::ptr::null(),
-            transcript_mode: HM_AUDIO_VERBATIM,
-        };
-        let mut out_text = vec![0u8; AUDIO_TEXT_CAP];
-        let mut used: usize = 0;
-        let mut err: [c_char; 512] = [0; 512];
-        // SAFETY: `path`, `opts`, `out_text`, `used` and `err` live across this
-        // synchronous call and `self.worker` is valid while `self` is alive.
-        let status = unsafe {
-            (self.transcribe_wav)(
-                self.worker,
-                path.as_ptr(),
-                &opts as *const HmAudioOptions,
-                out_text.as_mut_ptr() as *mut c_char,
-                out_text.len(),
-                &mut used as *mut usize,
-                err.as_mut_ptr(),
-                err.len(),
-            )
-        };
-        if status == HM_AUDIO_ERR_NPU_UNAVAILABLE {
-            return Err(AudioError::Unavailable);
-        }
-        if status != HM_AUDIO_OK {
-            return Err(AudioError::Failed(format!(
-                "hm_audio_transcribe_wav failed with status {status}: {}",
-                c_buffer_string(&err)
-            )));
-        }
-        let used = used.min(out_text.len());
-        let text = String::from_utf8(out_text[..used].to_vec())
-            .map_err(|_| AudioError::Failed("audio transcript is not valid UTF-8".to_owned()))?;
-        Ok(AudioResult { text })
-    }
-
-    fn is_available(&self) -> bool {
-        true
-    }
-
-    fn supports_prefix_cache(&self) -> bool {
-        true
-    }
-}
-
-impl Drop for LiveAudioBackend {
-    fn drop(&mut self) {
-        if !self.worker.is_null() {
-            // SAFETY: `worker` came from `hm_audio_worker_open` and is closed once.
-            unsafe { (self.close)(self.worker) };
-        }
-    }
-}
-
 fn split_chunks(text: &str, cap: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -5211,5 +5087,199 @@ mod tests {
         assert!(!status_is_fatal(0));
         assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
         assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
+    }
+
+    #[test]
+    fn classify_rejection_and_engine_sites_preserve_stage_status_and_privacy() {
+        let info = |stage, status, step_id, status_kind| RejectionInfo {
+            stage,
+            status,
+            step_id,
+            status_kind,
+        };
+        for (raw, expected) in [
+            (
+                "hm_engine_set_seq_images_scoped failed with status 7",
+                info("images_bind_scoped", Some(7), None, "capacity"),
+            ),
+            (
+                "hm_engine_set_seq_images failed with status 1",
+                info("images_bind", Some(1), None, "invalid"),
+            ),
+            (
+                "hm_engine_set_seq_sampling failed with status 6",
+                info("sampling_bind", Some(6), None, "budget"),
+            ),
+            (
+                "prefill_stage failed with status 7",
+                info("prefill_stage", Some(7), None, "capacity"),
+            ),
+            (
+                "mixed_prefill_stage failed with status 4",
+                info("mixed_prefill_stage", Some(4), None, "rdma"),
+            ),
+            (
+                "prefill_step failed with status 7 step_id 42",
+                info("prefill_step", Some(7), Some(42), "capacity"),
+            ),
+            (
+                "mixed_step failed with status 2 step_id 101",
+                info("mixed_step", Some(2), Some(101), "hip"),
+            ),
+            (
+                "decode_step failed with status 10 step_id 999",
+                info("decode_step", Some(10), Some(999), "nonfinite"),
+            ),
+            (
+                "cancel_step failed with status -5 step_id 12",
+                info("cancel_step", Some(-5), Some(12), "negative"),
+            ),
+            (
+                "prefill_step failed with status 99 step_id 7",
+                info("prefill_step", Some(99), Some(7), "other"),
+            ),
+        ] {
+            assert_eq!(classify_rejection(raw), expected, "raw={raw}");
+        }
+        for (raw, stage) in [
+            (
+                "vision spans are not supported by this engine ABI",
+                "images_unsupported",
+            ),
+            ("too many images in one request", "images_count"),
+            ("image media type contains a NUL byte", "images_media_type"),
+            ("session token count exceeds ABI range", "sampling_range"),
+            ("token sink rejected output", "token_sink"),
+            ("decode step emitted no token", "decode_no_token"),
+            ("prompt has no tokens after cached prefix", "prompt_empty"),
+            ("prompt position exceeds ABI range", "position_range"),
+            ("generated position exceeds ABI range", "position_range"),
+            ("engine step id space exhausted", "step_id_exhausted"),
+            ("engine worker lock poisoned", "worker_lock"),
+            ("failed to spawn compatibility backend", "worker_spawn"),
+            (
+                "failed to spawn compatibility backend: Resource temporarily unavailable (os error 11)",
+                "worker_spawn",
+            ),
+            ("failed to spawn engine worker thread", "worker_spawn"),
+            (
+                "failed to spawn engine worker thread: permission denied /srv/private",
+                "worker_spawn",
+            ),
+        ] {
+            assert_eq!(
+                classify_rejection(raw),
+                RejectionInfo::plain(stage),
+                "raw={raw}"
+            );
+        }
+        for hostile in [
+            "canary-auth canary-path/img.bin image/png canary-model\nstage=fake",
+            "hm_engine_set_seq_images failed with status 7 canary",
+            "hm_engine_set_seq_images failed with status +7",
+            "prefill_stage failed with status 7 step_id 1",
+            "prefill_step failed with status 7",
+            "prefill_step failed with status 7 step_id -1",
+            "prefill_step failed with status 7 step_id 12 extra",
+            "failed to spawn engine worker thread: ",
+            "scheduler_capacity",
+        ] {
+            assert_eq!(
+                classify_rejection(hostile),
+                RejectionInfo::plain("unknown"),
+                "hostile={hostile}"
+            );
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let b = unsafe { &*batch };
+            let fail_kind = ctx as usize as u8;
+            if b.slots[0].kind == fail_kind {
+                return 7;
+            }
+            let ev = HmTokenEvent {
+                seq_id: b.slots[0].seq_id,
+                token_id: 42,
+                index: 0,
+                flags: 0,
+                step_id: b.step_id,
+                text: std::ptr::null(),
+                text_len: 0,
+                slot_index: 0,
+            };
+            unsafe { cb(cb_ctx, &ev) };
+            0
+        }
+        unsafe extern "C" fn mock_img_cap(
+            _: *mut c_void,
+            _: u32,
+            _: u64,
+            _: *const HmRuntimeImage,
+            _: u32,
+        ) -> c_int {
+            7
+        }
+        let img = ImageRecord {
+            digest: [1; 32],
+            media_type: "image/png".to_owned(),
+            data: vec![1, 2, 3],
+            detail: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        for (backend, images, expected) in [
+            (
+                unsafe { FfiBackend::new(HM_STEP_KIND_PREFILL as usize as *mut c_void, mock_step) },
+                Vec::new(),
+                info("prefill_step", Some(7), Some(1), "capacity"),
+            ),
+            (
+                unsafe { FfiBackend::new(HM_STEP_KIND_DECODE as usize as *mut c_void, mock_step) },
+                Vec::new(),
+                info("decode_step", Some(7), Some(2), "capacity"),
+            ),
+            (
+                unsafe { FfiBackend::new(u8::MAX as usize as *mut c_void, mock_step) }
+                    .with_set_seq_images_scoped(mock_img_cap),
+                vec![img],
+                info("images_bind_scoped", Some(7), None, "capacity"),
+            ),
+        ] {
+            let req = BatchRequest {
+                user_id: 1,
+                scope_hash: 1,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images,
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            };
+            let Err(BackendError::Rejected(msg)) = backend.submit_batch(&ticket, &req, &NoopSink)
+            else {
+                panic!("expected Rejected");
+            };
+            assert_eq!(classify_rejection(&msg), expected);
+        }
     }
 }

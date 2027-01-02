@@ -9,20 +9,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Request, State};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
-use futures_util::stream;
+use futures_util::{SinkExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::audio::{
+    AbortOnDrop, AudioBackend, AudioError, AudioInputFormat, AudioStreamConfig, AudioStreamInput,
+    AudioStreamMode, AudioStreamOutput, AudioTranscribeRequest, DEFAULT_MAX_AUDIO_BODY_BYTES,
+    DEFAULT_MAX_AUDIO_INFLIGHT_BYTES, DEFAULT_MAX_AUDIO_TEXT_BYTES, append_segment_text,
+    infer_audio_format, sse_audio_event,
+};
 use crate::ffi::{
     ARMOR_FAIL_NONE, ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
-    AudioBackend, AudioError, BackendError, FinishReason, PrefixAttach, RingSink, StringSink,
-    TokenRing, TokenRingEntry, TokenSlot,
+    BackendError, FinishReason, PrefixAttach, RingSink, StringSink, TokenRing, TokenRingEntry,
+    TokenSlot,
 };
 use crate::keys::{AuthContext, KeyError, KeyInfo, KeyStore};
 use crate::metrics::Metrics;
@@ -48,6 +56,9 @@ use crate::wire::{
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub max_body_bytes: usize,
+    pub max_audio_body_bytes: usize,
+    pub max_audio_inflight_bytes: usize,
+    pub max_audio_text_bytes: usize,
     pub backend_timeout: Duration,
     pub default_max_tokens: u32,
     pub max_tokens_limit: u32,
@@ -67,6 +78,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             max_body_bytes: 16 * 1024 * 1024,
+            max_audio_body_bytes: DEFAULT_MAX_AUDIO_BODY_BYTES,
+            max_audio_inflight_bytes: DEFAULT_MAX_AUDIO_INFLIGHT_BYTES,
+            max_audio_text_bytes: DEFAULT_MAX_AUDIO_TEXT_BYTES,
             backend_timeout: Duration::from_secs(120),
             default_max_tokens: 32_768,
             max_tokens_limit: 384_000,
@@ -196,6 +210,10 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
     }
 
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    }
+
     fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", message)
     }
@@ -268,16 +286,27 @@ struct ListKeysResponse {
 
 pub fn build_router(state: AppState) -> Router {
     let body_limit = state.config.max_body_bytes;
+    let audio_body_limit = state.config.max_audio_body_bytes.max(body_limit);
+    let audio_upload_limiter = AudioUploadLimiter::new(state.config.max_audio_inflight_bytes);
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/models", get(models_list))
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions)
+                .layer(axum::extract::DefaultBodyLimit::max(audio_body_limit)),
+        )
+        .route(
+            "/v1/audio/transcriptions/stream",
+            get(audio_transcriptions_stream),
+        )
         .route("/admin/keys", get(admin_list_keys).post(admin_create_key))
         .route("/admin/keys/{id}", delete(admin_delete_key))
         .route("/admin/keys/{id}/revoke", post(admin_revoke_key))
         .route("/metrics", get(metrics))
+        .layer(Extension(audio_upload_limiter))
         .layer(axum::extract::DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
@@ -288,6 +317,7 @@ async fn health() -> Json<Value> {
 
 async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     let backend = state.scheduler.backend_available();
+    let audio_ready = state.audio.check_ready().await;
     let status = if backend {
         StatusCode::OK
     } else {
@@ -299,7 +329,7 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
             "status": if backend { "ready" } else { "not_ready" },
             "backend": backend,
             "armor": state.armor.is_available(),
-            "audio": state.audio.is_available(),
+            "audio": audio_ready,
         })),
     )
 }
@@ -533,7 +563,34 @@ fn publish_checkpoint(
     }
 }
 
-fn map_scheduler_error(error: SchedulerError) -> ApiError {
+#[derive(Debug, Clone, Copy)]
+struct RejectionContext {
+    image_count: usize,
+    prompt_tokens: u64,
+    stream: bool,
+}
+
+fn format_backend_rejection(
+    reference: &str,
+    message: &str,
+    ctx: RejectionContext,
+) -> (String, String) {
+    let info = crate::ffi::classify_rejection(message);
+    let status = info
+        .status
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    let step_id = info
+        .step_id
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    let log_line = format!(
+        "halomesh-control-plane: backend_rejected ref={reference} stage={} status={status} status_kind={} step_id={step_id} images={} prompt_tokens={} stream={}",
+        info.stage, info.status_kind, ctx.image_count, ctx.prompt_tokens, ctx.stream
+    );
+    let client_message = format!("model backend rejected request (reference {reference})");
+    (client_message, log_line)
+}
+
+fn map_scheduler_error(error: SchedulerError, ctx: RejectionContext) -> ApiError {
     match error {
         SchedulerError::KeyRevoked => ApiError::unauthorized(),
         SchedulerError::Capacity => ApiError::new(
@@ -558,8 +615,10 @@ fn map_scheduler_error(error: SchedulerError) -> ApiError {
             ApiError::unavailable("model request cancelled")
         }
         SchedulerError::Backend(BackendError::Rejected(message)) => {
-            eprintln!("halomesh-control-plane: backend rejected request: {message}");
-            ApiError::internal("model backend rejected request")
+            let reference = completion_id();
+            let (client_message, log_line) = format_backend_rejection(&reference, &message, ctx);
+            eprintln!("{log_line}");
+            ApiError::internal(client_message)
         }
         SchedulerError::Invalid => ApiError::bad_request("invalid inference request"),
     }
@@ -1157,6 +1216,11 @@ async fn chat_completions(
         keys: state.keys.clone(),
         cache: state.cache.clone(),
     };
+    let rejection_ctx = RejectionContext {
+        image_count: plan.images.len(),
+        prompt_tokens,
+        stream: request.stream,
+    };
     if !request.stream {
         let sink = Arc::new(StringSink::default());
         let auth_task = auth.clone();
@@ -1205,7 +1269,7 @@ async fn chat_completions(
                 sink.clone(),
                 on_complete,
             )
-            .map_err(map_scheduler_error)?;
+            .map_err(|err| map_scheduler_error(err, rejection_ctx))?;
         // A disconnect drops this future without returning a timeout. The
         // completion callback still owns the leases until the worker stops.
         let mut cancel_guard = CancelInferenceOnDrop {
@@ -1220,7 +1284,7 @@ async fn chat_completions(
         cancel_guard.armed = false;
         let result = match joined {
             Err(_) => return Err(ApiError::internal("backend task join error")),
-            Ok(Err(err)) => return Err(map_scheduler_error(err)),
+            Ok(Err(err)) => return Err(map_scheduler_error(err, rejection_ctx)),
             Ok(Ok(value)) => value,
         };
         let text = sink
@@ -1407,7 +1471,7 @@ async fn chat_completions(
                 }),
                 on_complete,
             )
-            .map_err(map_scheduler_error)?;
+            .map_err(|err| map_scheduler_error(err, rejection_ctx))?;
         let meta = ChunkMeta {
             id: completion_id(),
             created: unix_secs(),
@@ -1426,6 +1490,7 @@ async fn chat_completions(
             state.config.armor_gate_timeout,
             target_user,
             plan.armor_authority.clone(),
+            plan.images.len(),
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1484,6 +1549,7 @@ struct SseState {
     armor_gate_timeout: Duration,
     user_id: u32,
     armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+    image_count: usize,
     prompt_tokens: u64,
     matched_tokens: u64,
     live_prefix_cache: bool,
@@ -1522,6 +1588,7 @@ impl SseState {
         armor_gate_timeout: Duration,
         user_id: u32,
         armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+        image_count: usize,
         prompt_tokens: u64,
         matched_tokens: u64,
         live_prefix_cache: bool,
@@ -1562,6 +1629,7 @@ impl SseState {
             armor_gate_timeout,
             user_id,
             armor_authority,
+            image_count,
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1704,17 +1772,25 @@ impl SseState {
         let result = match self.ring.take_result() {
             Some(Ok(result)) => result,
             Some(Err(err)) => {
-                if let BackendError::Rejected(message) = &err {
-                    eprintln!("halomesh-control-plane: backend rejected request: {message}");
-                }
                 let (kind, code, message) = match err {
                     BackendError::Unavailable => {
                         ("service_unavailable", 503, "model backend is not available")
                     }
                     BackendError::TimedOut => ("timeout", 504, "model backend timed out"),
                     BackendError::Cancelled => ("server_error", 500, "model request cancelled"),
-                    BackendError::Rejected(_) => {
-                        ("server_error", 500, "model backend rejected request")
+                    BackendError::Rejected(reason) => {
+                        let (client_message, log_line) = format_backend_rejection(
+                            &self.meta.id,
+                            &reason,
+                            RejectionContext {
+                                image_count: self.image_count,
+                                prompt_tokens: self.prompt_tokens,
+                                stream: true,
+                            },
+                        );
+                        eprintln!("{log_line}");
+                        self.fail(&client_message, "server_error", 500);
+                        return;
                     }
                 };
                 self.fail(message, kind, code);
@@ -1914,14 +1990,521 @@ impl SseState {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AudioStreamQuery {
+    language: Option<String>,
+    format: Option<String>,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    beam: Option<usize>,
+    low_cpu: Option<bool>,
+    prompt: Option<String>,
+}
+
+const WS_MAX_AUDIO_FRAME_BYTES: usize = 256 * 1024;
+const AUDIO_PROMPT_MAX_BYTES: usize = 8 * 1024;
+const AUDIO_SSE_CHUNK_BYTES: usize = 64 * 1024;
+
+struct ValidatedAudioParams {
+    format: AudioInputFormat,
+    sample_rate: u32,
+    channels: u16,
+    language: Option<String>,
+    beam: Option<usize>,
+    prompt: Option<String>,
+}
+
+fn validate_audio_stream_params(
+    format: Option<&str>,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    language: Option<&str>,
+    beam: Option<usize>,
+    prompt: Option<&str>,
+    default_format: AudioInputFormat,
+) -> Result<ValidatedAudioParams, ApiError> {
+    let fmt = match format {
+        Some(raw) if !raw.trim().is_empty() => {
+            AudioInputFormat::parse(raw).map_err(ApiError::bad_request)?
+        }
+        _ => default_format,
+    };
+    let sr = sample_rate.unwrap_or(16_000);
+    if !(8_000..=192_000).contains(&sr) {
+        return Err(ApiError::bad_request(
+            "sample_rate must be between 8000 and 192000",
+        ));
+    }
+    let ch = channels.unwrap_or(1);
+    if !(1..=2).contains(&ch) {
+        return Err(ApiError::bad_request("channels must be 1 or 2"));
+    }
+    let lang = match language.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(code) => {
+            if code.len() > 32
+                || !code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(ApiError::bad_request(
+                    "language must be a single ASCII code (e.g. 'en' or 'auto')",
+                ));
+            }
+            Some(code.to_owned())
+        }
+        None => None,
+    };
+    if let Some(b) = beam
+        && !(1..=8).contains(&b)
+    {
+        return Err(ApiError::bad_request("beam must be between 1 and 8"));
+    }
+    let prompt = match prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => {
+            if text.len() > AUDIO_PROMPT_MAX_BYTES {
+                return Err(ApiError::bad_request("prompt exceeds 8 KiB cap"));
+            }
+            Some(text.to_owned())
+        }
+        None => None,
+    };
+    Ok(ValidatedAudioParams {
+        format: fmt,
+        sample_rate: sr,
+        channels: ch,
+        language: lang,
+        beam,
+        prompt,
+    })
+}
+
+fn map_audio_error(err: AudioError) -> ApiError {
+    match err {
+        AudioError::Unavailable => ApiError::unavailable("audio worker is unavailable"),
+        AudioError::BadRequest(msg) => ApiError::bad_request(msg),
+        AudioError::TooLarge(msg) => ApiError::payload_too_large(msg),
+        AudioError::Unsupported(msg) => ApiError::bad_request(msg),
+        AudioError::Failed(_) => ApiError::internal("audio worker failed"),
+    }
+}
+
+async fn audio_transcriptions_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AudioStreamQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    // Authenticate before upgrading the WebSocket connection.
+    let _auth = authenticate(&headers, &state)?;
+    if !state.audio.is_configured() {
+        return Err(ApiError::unavailable(
+            "audio worker routing is configured but no audio worker is available",
+        ));
+    }
+    let params = validate_audio_stream_params(
+        query.format.as_deref(),
+        query.sample_rate,
+        query.channels,
+        query.language.as_deref(),
+        query.beam,
+        query.prompt.as_deref(),
+        AudioInputFormat::Pcm16Le,
+    )?;
+    let stream_cfg = AudioStreamConfig {
+        mode: AudioStreamMode::Live,
+        format: params.format,
+        sample_rate: params.sample_rate,
+        channels: params.channels,
+        language: params.language,
+        beam: params.beam,
+        low_cpu: query.low_cpu.unwrap_or(false),
+        prompt: params.prompt,
+    };
+    // Open the TinyASR session before completing the upgrade so invalid
+    // language/config or worker saturation returns clean HTTP 400 / 503.
+    let session = state
+        .audio
+        .open_stream(stream_cfg)
+        .await
+        .map_err(map_audio_error)?;
+    let idle_timeout = state.config.stream_idle_timeout;
+    Ok(ws
+        .max_message_size(WS_MAX_AUDIO_FRAME_BYTES)
+        .max_frame_size(WS_MAX_AUDIO_FRAME_BYTES)
+        .on_upgrade(move |socket| serve_audio_websocket(socket, session, idle_timeout)))
+}
+
+async fn ws_send_bounded(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    msg: WsMessage,
+    limit: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(limit, ws_tx.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn serve_audio_websocket(
+    socket: WebSocket,
+    mut session: crate::audio::AudioStreamSession,
+    idle_timeout: Duration,
+) {
+    let ws_send_timeout = idle_timeout.min(Duration::from_secs(15));
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    if !ws_send_bounded(
+        &mut ws_tx,
+        WsMessage::Text(session.initial_ready_json.into()),
+        ws_send_timeout,
+    )
+    .await
+    {
+        return;
+    }
+
+    let idle_sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_sleep);
+    let mut client_finished = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            worker_msg = session.rx.recv() => {
+                match worker_msg {
+                    Some(AudioStreamOutput::Json(raw))
+                    | Some(AudioStreamOutput::Commit { raw_json: raw, .. })
+                    | Some(AudioStreamOutput::Replace { raw_json: raw, .. }) => {
+                        if !ws_send_bounded(&mut ws_tx, WsMessage::Text(raw.into()), ws_send_timeout).await {
+                            return;
+                        }
+                    }
+                    Some(AudioStreamOutput::Done { raw_json, .. }) => {
+                        let _ = ws_send_bounded(&mut ws_tx, WsMessage::Text(raw_json.into()), ws_send_timeout).await;
+                        let _ = ws_send_bounded(&mut ws_tx, WsMessage::Close(None), ws_send_timeout).await;
+                        return;
+                    }
+                    Some(AudioStreamOutput::Error(err)) => {
+                        let msg = match err {
+                            AudioError::Unavailable => "audio worker is unavailable",
+                            AudioError::BadRequest(ref m)
+                            | AudioError::TooLarge(ref m)
+                            | AudioError::Unsupported(ref m) => m.as_str(),
+                            AudioError::Failed(_) => "audio worker failed",
+                        };
+                        let frame = json!({"type": "error", "message": msg}).to_string();
+                        let _ = ws_send_bounded(&mut ws_tx, WsMessage::Text(frame.into()), ws_send_timeout).await;
+                        let _ = ws_send_bounded(&mut ws_tx, WsMessage::Close(None), ws_send_timeout).await;
+                        return;
+                    }
+                    None => {
+                        let frame = json!({
+                            "type": "error",
+                            "message": "audio worker stream ended unexpectedly"
+                        })
+                        .to_string();
+                        let _ = ws_send_bounded(&mut ws_tx, WsMessage::Text(frame.into()), ws_send_timeout).await;
+                        let _ = ws_send_bounded(&mut ws_tx, WsMessage::Close(None), ws_send_timeout).await;
+                        return;
+                    }
+                }
+            }
+            ws_msg = ws_rx.next(), if !client_finished => {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                match ws_msg {
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        if !bytes.is_empty()
+                            && !matches!(
+                                tokio::time::timeout(
+                                    ws_send_timeout,
+                                    session.tx.send(AudioStreamInput::Audio(bytes)),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
+                        {
+                            return;
+                        }
+                    }
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let trimmed = text.trim();
+                        if trimmed == "finish" {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    ws_send_timeout,
+                                    session.tx.send(AudioStreamInput::Finish),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                let frame = json!({
+                                    "type": "error",
+                                    "message": "failed to deliver finish to audio worker"
+                                })
+                                .to_string();
+                                let _ = ws_send_bounded(
+                                    &mut ws_tx,
+                                    WsMessage::Text(frame.into()),
+                                    ws_send_timeout,
+                                )
+                                .await;
+                                let _ = ws_send_bounded(
+                                    &mut ws_tx,
+                                    WsMessage::Close(None),
+                                    ws_send_timeout,
+                                )
+                                .await;
+                                return;
+                            }
+                            client_finished = true;
+                        } else if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            match val.get("type").and_then(Value::as_str) {
+                                Some("finish") => {
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            ws_send_timeout,
+                                            session.tx.send(AudioStreamInput::Finish),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        let frame = json!({
+                                            "type": "error",
+                                            "message": "failed to deliver finish to audio worker"
+                                        })
+                                        .to_string();
+                                        let _ = ws_send_bounded(
+                                            &mut ws_tx,
+                                            WsMessage::Text(frame.into()),
+                                            ws_send_timeout,
+                                        )
+                                        .await;
+                                        let _ = ws_send_bounded(
+                                            &mut ws_tx,
+                                            WsMessage::Close(None),
+                                            ws_send_timeout,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    client_finished = true;
+                                }
+                                Some("ping") => {
+                                    if !ws_send_bounded(
+                                        &mut ws_tx,
+                                        WsMessage::Text("{\"type\":\"pong\"}".into()),
+                                        ws_send_timeout,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                _ => {
+                                    let frame = json!({
+                                        "type": "error",
+                                        "message": "unsupported control message (expected 'finish' or 'ping')"
+                                    }).to_string();
+                                    if !ws_send_bounded(&mut ws_tx, WsMessage::Text(frame.into()), ws_send_timeout).await {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else {
+                            let frame = json!({
+                                "type": "error",
+                                "message": "control frame must be valid JSON or 'finish'"
+                            }).to_string();
+                            if !ws_send_bounded(&mut ws_tx, WsMessage::Text(frame.into()), ws_send_timeout).await {
+                                return;
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if !ws_send_bounded(&mut ws_tx, WsMessage::Pong(payload), ws_send_timeout).await {
+                            return;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        // Client is gone; drop `session` immediately so `StreamTaskGuard`
+                        // aborts both IPC pumps and releases the worker permit.
+                        return;
+                    }
+                    Some(Err(_)) => return,
+                }
+            }
+            () = &mut idle_sleep => {
+                let frame = json!({"type": "error", "message": "audio stream idle timeout"}).to_string();
+                let _ = ws_send_bounded(&mut ws_tx, WsMessage::Text(frame.into()), ws_send_timeout).await;
+                let _ = ws_send_bounded(&mut ws_tx, WsMessage::Close(None), ws_send_timeout).await;
+                return;
+            }
+        }
+    }
+}
+
+fn multipart_text<'a>(form: &MultipartForm<'a>, key: &str) -> Result<Option<&'a str>, ApiError> {
+    let Some(field) = form.fields.get(key) else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(field.bytes)
+        .map_err(|_| ApiError::bad_request(format!("multipart field '{key}' must be UTF-8")))?;
+    Ok(Some(text.trim()))
+}
+
+fn parse_optional_bool_field(form: &MultipartForm<'_>, key: &str) -> Result<bool, ApiError> {
+    match multipart_text(form, key)? {
+        None | Some("") | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "multipart field '{key}' must be true or false, got '{other}'"
+        ))),
+    }
+}
+
+const AUDIO_UPLOAD_PERMIT_UNIT: usize = 64 * 1024;
+
+/// Bounds aggregate in-flight audio upload bytes across all concurrent HTTP
+/// `/v1/audio/transcriptions` requests in 64 KiB semaphore units.
+#[derive(Clone)]
+struct AudioUploadLimiter {
+    sem: Arc<Semaphore>,
+}
+
+impl AudioUploadLimiter {
+    fn new(max_inflight_bytes: usize) -> Self {
+        let units = max_inflight_bytes.div_ceil(AUDIO_UPLOAD_PERMIT_UNIT).max(1);
+        Self {
+            sem: Arc::new(Semaphore::new(units)),
+        }
+    }
+
+    fn units_for(bytes: usize) -> u32 {
+        bytes
+            .div_ceil(AUDIO_UPLOAD_PERMIT_UNIT)
+            .max(1)
+            .min(u32::MAX as usize) as u32
+    }
+
+    fn try_acquire(&self, units: u32) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.sem
+            .clone()
+            .try_acquire_many_owned(units)
+            .map_err(|_| {
+                ApiError::unavailable(
+                    "audio upload memory budget saturated; retry later or use WebSocket streaming (/v1/audio/transcriptions/stream)",
+                )
+            })
+    }
+}
+
+struct AudioUploadLease {
+    permit: Option<OwnedSemaphorePermit>,
+    units: u32,
+}
+
+impl AudioUploadLease {
+    fn empty() -> Self {
+        Self {
+            permit: None,
+            units: 0,
+        }
+    }
+
+    fn grow_to(&mut self, limiter: &AudioUploadLimiter, target_units: u32) -> Result<(), ApiError> {
+        if target_units <= self.units {
+            return Ok(());
+        }
+        let delta = target_units - self.units;
+        let extra = limiter.try_acquire(delta)?;
+        match self.permit.as_mut() {
+            Some(existing) => existing.merge(extra),
+            None => self.permit = Some(extra),
+        }
+        self.units = target_units;
+        Ok(())
+    }
+
+    fn shrink_to(&mut self, retained_bytes: usize) {
+        let target_units = AudioUploadLimiter::units_for(retained_bytes);
+        if target_units >= self.units {
+            return;
+        }
+        if let Some(permit) = self.permit.as_mut() {
+            let release = (self.units - target_units) as usize;
+            drop(permit.split(release));
+            self.units = target_units;
+        }
+    }
+}
+
+async fn read_audio_body_bounded(
+    req: Request,
+    max_bytes: usize,
+    limiter: &AudioUploadLimiter,
+) -> Result<(Bytes, AudioUploadLease), ApiError> {
+    let declared_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+
+    let mut lease = AudioUploadLease::empty();
+    if let Some(cl) = declared_len {
+        if cl > max_bytes {
+            return Err(ApiError::payload_too_large("request body exceeds limit"));
+        }
+        lease.grow_to(limiter, AudioUploadLimiter::units_for(cl))?;
+    } else {
+        lease.grow_to(limiter, 1)?;
+    }
+
+    let initial_cap = declared_len.unwrap_or(0).min(256 * 1024);
+    if initial_cap > 0 {
+        lease.grow_to(limiter, AudioUploadLimiter::units_for(initial_cap))?;
+    }
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut stream = req.into_body().into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk =
+            chunk_res.map_err(|_| ApiError::payload_too_large("request body exceeds limit"))?;
+        let new_len = buf
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| ApiError::payload_too_large("request body exceeds limit"))?;
+        if new_len > max_bytes {
+            return Err(ApiError::payload_too_large("request body exceeds limit"));
+        }
+        // Charge the actual allocated capacity BEFORE reserving so peak Vec memory
+        // never exceeds the admitted in-flight byte budget.
+        if new_len > buf.capacity() {
+            let cap_ceiling = declared_len.unwrap_or(max_bytes).clamp(new_len, max_bytes);
+            let grow_cap = buf
+                .capacity()
+                .saturating_mul(2)
+                .max(new_len)
+                .min(cap_ceiling);
+            lease.grow_to(limiter, AudioUploadLimiter::units_for(grow_cap))?;
+            buf.reserve_exact(grow_cap - buf.len());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    // Trim excess capacity in-place (avoiding a 2x duplicate copy) and align the lease.
+    buf.shrink_to_fit();
+    lease.shrink_to(buf.capacity());
+    Ok((Bytes::from(buf), lease))
+}
+
 async fn audio_transcriptions(
     State(state): State<AppState>,
+    Extension(upload_limiter): Extension<AudioUploadLimiter>,
     req: Request,
 ) -> Result<Response, ApiError> {
     let headers = req.headers().clone();
     // Authenticate before reading or parsing multipart bodies.
     let auth = authenticate(&headers, &state)?;
-    if !state.audio.is_available() {
+    if !state.audio.is_configured() {
         return Err(ApiError::unavailable(
             "audio worker routing is configured but no audio worker is available",
         ));
@@ -1931,8 +2514,22 @@ async fn audio_transcriptions(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let body = normalize_audio_body(read_body(req, state.config.max_body_bytes).await?);
-    let (filename, bytes, model) = {
+    let (body, mut upload_lease) =
+        read_audio_body_bounded(req, state.config.max_audio_body_bytes, &upload_limiter).await?;
+    let (
+        filename,
+        bytes,
+        detached_copy,
+        model,
+        format,
+        sample_rate,
+        channels,
+        language,
+        beam,
+        prompt,
+        response_format,
+        stream_sse,
+    ) = {
         let mut form = parse_multipart(&content_type, &body).map_err(ApiError::bad_request)?;
         let mut file = form
             .fields
@@ -1942,32 +2539,319 @@ async fn audio_transcriptions(
             .filename
             .take()
             .unwrap_or_else(|| "audio.bin".to_owned());
+        let will_copy = body.len().saturating_sub(file.bytes.len()) > DETACH_BODY_THRESHOLD;
+        if will_copy {
+            // Charge the transient duplicate allocation BEFORE copying so concurrent
+            // uploads with padded non-file fields cannot exceed `max_audio_inflight_bytes`.
+            let peak_bytes = body.len().saturating_add(file.bytes.len());
+            upload_lease.grow_to(&upload_limiter, AudioUploadLimiter::units_for(peak_bytes))?;
+        }
         let bytes = detach_upload_bytes(&body, file.bytes);
-        let model = form
-            .fields
-            .get("model")
-            .and_then(|field| std::str::from_utf8(field.bytes).ok())
+        let model = multipart_text(&form, "model")?
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| "halomesh-audio".to_owned());
-        (filename, bytes, model)
+        validate_model_name(&model)?;
+        let format_field = multipart_text(&form, "format")?;
+        let inferred =
+            infer_audio_format(format_field, &filename, &bytes).map_err(ApiError::bad_request)?;
+        let sample_rate = match multipart_text(&form, "sample_rate")? {
+            Some(s) if !s.is_empty() => Some(
+                s.parse::<u32>()
+                    .map_err(|_| ApiError::bad_request("invalid sample_rate"))?,
+            ),
+            _ => None,
+        };
+        let channels = match multipart_text(&form, "channels")? {
+            Some(s) if !s.is_empty() => Some(
+                s.parse::<u16>()
+                    .map_err(|_| ApiError::bad_request("invalid channels"))?,
+            ),
+            _ => None,
+        };
+        let beam = match multipart_text(&form, "beam")? {
+            Some(s) if !s.is_empty() => Some(
+                s.parse::<usize>()
+                    .map_err(|_| ApiError::bad_request("invalid beam"))?,
+            ),
+            _ => None,
+        };
+        let language_field = multipart_text(&form, "language")?;
+        let prompt_field = multipart_text(&form, "prompt")?;
+        let params = validate_audio_stream_params(
+            None,
+            sample_rate,
+            channels,
+            language_field,
+            beam,
+            prompt_field,
+            inferred,
+        )?;
+        let response_format = multipart_text(&form, "response_format")?
+            .filter(|s| !s.is_empty())
+            .unwrap_or("json")
+            .to_ascii_lowercase();
+        if !matches!(response_format.as_str(), "json" | "text" | "verbose_json") {
+            return Err(ApiError::bad_request(
+                "response_format must be json, text, or verbose_json",
+            ));
+        }
+        let stream_sse = parse_optional_bool_field(&form, "stream")?;
+        (
+            filename,
+            bytes,
+            will_copy,
+            model,
+            params.format,
+            params.sample_rate,
+            params.channels,
+            params.language,
+            params.beam,
+            params.prompt,
+            response_format,
+            stream_sse,
+        )
     };
     drop(body);
+    // Only shrink the lease to `bytes.len()` when we copied into an exact buffer;
+    // a zero-copy slice retains the entire multipart `body` backing allocation.
+    if detached_copy {
+        upload_lease.shrink_to(bytes.len());
+    }
+
+    if stream_sse {
+        if bytes.is_empty() {
+            return Err(ApiError::bad_request("audio upload is empty"));
+        }
+        let session = state
+            .audio
+            .open_stream(AudioStreamConfig {
+                mode: AudioStreamMode::File,
+                format,
+                sample_rate,
+                channels,
+                language,
+                beam,
+                low_cpu: false,
+                prompt,
+            })
+            .await
+            .map_err(map_audio_error)?;
+        let max_text_bytes = state.config.max_audio_text_bytes;
+        let tx = session.tx;
+        // Hand `upload_lease` through `FinishWithGuard` behind the final `Bytes::slice`
+        // so the memory budget remains charged until the IPC writer drains and drops the
+        // last slice (or drops immediately if the SSE client disconnects early).
+        let feeder_guard = AbortOnDrop(tokio::spawn(async move {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let end = (offset + AUDIO_SSE_CHUNK_BYTES).min(bytes.len());
+                if tx
+                    .send(AudioStreamInput::Audio(bytes.slice(offset..end)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                offset = end;
+            }
+            drop(bytes);
+            let _ = tx
+                .send(AudioStreamInput::FinishWithGuard(Box::new(upload_lease)))
+                .await;
+        }));
+
+        let sse_stream = stream::unfold(
+            (
+                session.rx,
+                session.guard,
+                feeder_guard,
+                String::new(),
+                false,
+                false,
+            ),
+            move |(
+                mut rx,
+                session_guard,
+                feeder_guard,
+                mut full_text,
+                mut truncated,
+                mut finished,
+            )| async move {
+                if finished {
+                    return None;
+                }
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AudioStreamOutput::Commit {
+                            text, leading_join, ..
+                        } if !text.is_empty() => {
+                            let mut delta = String::new();
+                            if !leading_join
+                                && !full_text.is_empty()
+                                && !full_text.ends_with(|c: char| c.is_whitespace())
+                                && !text.starts_with(|c: char| c.is_whitespace())
+                            {
+                                delta.push(' ');
+                            }
+                            delta.push_str(&text);
+                            if !truncated
+                                && append_segment_text(
+                                    &mut full_text,
+                                    &text,
+                                    leading_join,
+                                    max_text_bytes,
+                                )
+                                .is_err()
+                            {
+                                truncated = true;
+                            }
+                            let frame = sse_audio_event(
+                                "transcript.text.delta",
+                                &json!({
+                                    "type": "transcript.text.delta",
+                                    "delta": delta,
+                                }),
+                            );
+                            return Some((
+                                Ok::<Bytes, Infallible>(frame),
+                                (rx, session_guard, feeder_guard, full_text, truncated, false),
+                            ));
+                        }
+                        AudioStreamOutput::Replace { text, .. } => {
+                            if text.len() <= max_text_bytes {
+                                full_text = text;
+                                truncated = false;
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        AudioStreamOutput::Done {
+                            language, audio_ms, ..
+                        } => {
+                            finished = true;
+                            let mut payload = json!({
+                                "type": "transcript.text.done",
+                                "text": if truncated { Value::Null } else { json!(full_text) },
+                                "truncated": truncated,
+                            });
+                            if truncated {
+                                payload["max_text_bytes"] = json!(max_text_bytes);
+                            }
+                            if let Some(lang) = language {
+                                payload["language"] = json!(lang);
+                            }
+                            if let Some(ms) = audio_ms {
+                                payload["duration"] = json!((ms as f64) / 1000.0);
+                            }
+                            let frame = sse_audio_event("transcript.text.done", &payload);
+                            return Some((
+                                Ok::<Bytes, Infallible>(frame),
+                                (
+                                    rx,
+                                    session_guard,
+                                    feeder_guard,
+                                    full_text,
+                                    truncated,
+                                    finished,
+                                ),
+                            ));
+                        }
+                        AudioStreamOutput::Error(err) => {
+                            finished = true;
+                            let msg = match err {
+                                AudioError::Unavailable => "audio worker is unavailable",
+                                AudioError::BadRequest(ref m)
+                                | AudioError::TooLarge(ref m)
+                                | AudioError::Unsupported(ref m) => m.as_str(),
+                                AudioError::Failed(_) => "audio worker failed",
+                            };
+                            let frame =
+                                sse_audio_event("error", &json!({"type": "error", "message": msg}));
+                            return Some((
+                                Ok::<Bytes, Infallible>(frame),
+                                (
+                                    rx,
+                                    session_guard,
+                                    feeder_guard,
+                                    full_text,
+                                    truncated,
+                                    finished,
+                                ),
+                            ));
+                        }
+                        AudioStreamOutput::Commit { .. } | AudioStreamOutput::Json(_) => {}
+                    }
+                }
+                // Channel closed without `Done` or `Error`: fail closed with explicit SSE error.
+                let frame = sse_audio_event(
+                    "error",
+                    &json!({
+                        "type": "error",
+                        "message": "audio worker stream ended unexpectedly"
+                    }),
+                );
+                Some((
+                    Ok::<Bytes, Infallible>(frame),
+                    (rx, session_guard, feeder_guard, full_text, truncated, true),
+                ))
+            },
+        );
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(sse_stream),
+        )
+            .into_response());
+    }
+
     let audio = state.audio.clone();
     let user_id = auth.user_id;
-    let result =
+    let max_text_bytes = state.config.max_audio_text_bytes;
+    let include_segments = response_format == "verbose_json";
+    let result = if audio.is_async_native() {
+        audio
+            .transcribe_async(AudioTranscribeRequest {
+                user_id,
+                model,
+                filename,
+                bytes,
+                format,
+                sample_rate,
+                channels,
+                language,
+                beam,
+                prompt,
+                max_text_bytes,
+                include_segments,
+            })
+            .await
+    } else {
         tokio::task::spawn_blocking(move || audio.transcribe(user_id, &model, &filename, &bytes))
             .await
-            .map_err(|_| ApiError::internal("audio worker join error"))?;
-    match result {
-        Ok(result) => Ok(Json(json!({"text": result.text})).into_response()),
-        Err(AudioError::Unavailable) => Err(ApiError::unavailable("audio worker is unavailable")),
-        Err(AudioError::Failed(_)) => Err(ApiError::internal("audio worker failed")),
-    }
-}
+            .map_err(|_| ApiError::internal("audio worker join error"))?
+    };
+    drop(upload_lease);
 
-fn normalize_audio_body(body: Bytes) -> Bytes {
-    // Release any oversized or shared transport read buffer so backing capacity matches body.len().
-    Bytes::from(Vec::from(body).into_boxed_slice())
+    let result = result.map_err(map_audio_error)?;
+    match response_format.as_str() {
+        "text" => Ok((
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            result.text,
+        )
+            .into_response()),
+        "verbose_json" => Ok(Json(json!({
+            "task": "transcribe",
+            "language": result.language,
+            "duration": result.duration_ms.map(|ms| (ms as f64) / 1000.0),
+            "text": result.text,
+            "segments": result.segments,
+        }))
+        .into_response()),
+        _ => Ok(Json(json!({"text": result.text})).into_response()),
+    }
 }
 
 const DETACH_BODY_THRESHOLD: usize = 64 * 1024;
@@ -2536,31 +3420,97 @@ mod tests {
     }
 
     #[test]
-    fn normalize_audio_body_drops_oversized_backing_buffer() {
-        let len = 1024;
-        let backing = Bytes::from(vec![b'x'; 512 * 1024]);
-        let shared = backing.slice(128 * 1024..128 * 1024 + len);
-        let orig_start = backing.as_ptr() as usize;
-        let orig_end = orig_start + backing.len();
+    fn rejection_log_and_client_message_shape_and_privacy() {
+        let assert_ref = |reference: &str| {
+            let hex = reference.strip_prefix("chatcmpl-").expect("prefix");
+            assert_eq!(hex.len(), 24);
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        };
+        let reference = completion_id();
+        assert_ref(&reference);
 
-        let norm_shared = normalize_audio_body(shared);
-        let norm_ptr = norm_shared.as_ptr() as usize;
-        assert_eq!(norm_shared.len(), len);
-        assert!(norm_ptr < orig_start || norm_ptr >= orig_end);
-        assert_eq!(Vec::from(norm_shared).capacity(), len);
+        let (client_msg, log_line) = format_backend_rejection(
+            &reference,
+            "prefill_step failed with status 7 step_id 42",
+            RejectionContext {
+                image_count: 2,
+                prompt_tokens: 150,
+                stream: true,
+            },
+        );
+        assert_eq!(
+            client_msg,
+            format!("model backend rejected request (reference {reference})")
+        );
+        assert_eq!(
+            log_line,
+            format!(
+                "halomesh-control-plane: backend_rejected ref={reference} stage=prefill_step status=7 status_kind=capacity step_id=42 images=2 prompt_tokens=150 stream=true"
+            )
+        );
 
-        // Drop the extra handle so only the slice owns the 512 KiB buffer.
-        let unique = backing.slice(256 * 1024..256 * 1024 + len);
-        drop(backing);
-        let norm_unique = normalize_audio_body(unique);
-        assert_eq!(norm_unique.len(), len);
-        assert_eq!(Vec::from(norm_unique).capacity(), len);
+        let canary = "canary-auth canary-path/img.bin image/png canary-model hdr=abc\nstage=spoof";
+        let non_stream = RejectionContext {
+            image_count: 1,
+            prompt_tokens: 33,
+            stream: false,
+        };
+        let (canary_client, canary_log) = format_backend_rejection(&reference, canary, non_stream);
+        assert_eq!(
+            canary_client,
+            format!("model backend rejected request (reference {reference})")
+        );
+        assert_eq!(
+            canary_log,
+            format!(
+                "halomesh-control-plane: backend_rejected ref={reference} stage=unknown status=none status_kind=none step_id=none images=1 prompt_tokens=33 stream=false"
+            )
+        );
+        for forbidden in [
+            "canary-auth",
+            "canary-path",
+            "image/png",
+            "canary-model",
+            "hdr=abc",
+            "stage=spoof",
+            "\n",
+            "\r",
+        ] {
+            assert!(!canary_log.contains(forbidden) && !canary_client.contains(forbidden));
+        }
 
-        // Empty and already exact-capacity buffers stay zero-copy.
-        assert!(normalize_audio_body(Bytes::new()).is_empty());
-        let exact = Bytes::from(vec![b'y'; 4096]);
-        let exact_ptr = exact.as_ptr();
-        let norm_exact = normalize_audio_body(exact);
-        assert_eq!(norm_exact.as_ptr(), exact_ptr);
+        let (spawn_client, spawn_log) = format_backend_rejection(
+            &reference,
+            "failed to spawn engine worker thread: Resource temporarily unavailable (os error 11)",
+            non_stream,
+        );
+        assert_eq!(
+            spawn_client,
+            format!("model backend rejected request (reference {reference})")
+        );
+        assert_eq!(
+            spawn_log,
+            format!(
+                "halomesh-control-plane: backend_rejected ref={reference} stage=worker_spawn status=none status_kind=none step_id=none images=1 prompt_tokens=33 stream=false"
+            )
+        );
+        assert!(
+            !spawn_log.contains("Resource temporarily unavailable")
+                && !spawn_client.contains("os error")
+        );
+
+        let api_err = map_scheduler_error(
+            SchedulerError::Backend(BackendError::Rejected(canary.to_owned())),
+            non_stream,
+        );
+        assert_eq!(api_err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(api_err.kind, "server_error");
+        assert!(!api_err.message.contains("canary-auth"));
+        let api_ref = api_err
+            .message
+            .strip_prefix("model backend rejected request (reference ")
+            .and_then(|s| s.strip_suffix(')'))
+            .expect("reference suffix");
+        assert_ref(api_ref);
     }
 }
