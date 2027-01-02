@@ -293,7 +293,23 @@ struct NemoArenaAccounting {
     uint32_t bind_count = 0;
     uint32_t expert_tables = 0;
 };
-bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out);
+// Placement is fixed by the build. Single and fully sharded layouts also
+// serve as independent references for the Nano arena tests.
+enum class Placement { Sharded, Single, HeadOnly };
+constexpr auto kServicePlacement = HM_NEMO_NANO ? Placement::HeadOnly : Placement::Sharded;
+inline Split placed_split(Placement plan, const std::string &name, Split split) {
+    if (plan == Placement::Sharded) return split;
+    return plan == Placement::HeadOnly && name == "output.weight" ? Split::Row32 : Split::Full;
+}
+bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out,
+                           Placement plan = Placement::Sharded);
+#if HM_NEMO_NANO
+// Preserve the cluster's three independent Q8 dot products, including the
+// shorter last slice. Only rearrange whole, unmodified blocks in host RAM.
+constexpr unsigned kSharedBlocks[3] = {43, 43, 42};
+static_assert(32 * (kSharedBlocks[0] + kSharedBlocks[1] + kSharedBlocks[2]) == kMoeF);
+void pack_shared_down_row(uint8_t *dst, const uint8_t *row, uint32_t y);
+#endif
 
 // Expert ownership: 171/171/170 contiguous experts; layers E have up/down.
 constexpr uint32_t kExpertBegin[3] = {0, 171, 342};
@@ -610,6 +626,17 @@ NEMO_HD float expert_weighted_mul_f32(float weight, float value) {
 NEMO_HD float expert_add_f32(float acc, float value) {
     return acc + value;
 }
+
+#if HM_NEMO_NANO
+// One row in top-k order. Start at slot zero to preserve the sign of zero.
+// As in the unfused path, runtime_ops is built with FP contraction disabled.
+NEMO_HD float weighted_column(const float *column, const float *weights) {
+    float sum = expert_weighted_mul_f32(weights[0], column[0]);
+    for (int i = 1; i < kTopK; ++i)
+        sum = expert_add_f32(sum, expert_weighted_mul_f32(weights[i], column[i * kLatent]));
+    return sum;
+}
+#endif
 
 #undef NEMO_HD
 

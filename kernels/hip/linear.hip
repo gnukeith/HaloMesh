@@ -7,6 +7,7 @@
 #include <hip/hip_cooperative_groups.h>
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <type_traits>
 
 #ifndef HM_TIER1_EAGER_FUSIONS
@@ -266,10 +267,26 @@ __device__ void quant_strip(Group &g, unsigned strip, F32x8 v, unsigned *err) {
 template <bool Fused, unsigned Lanes>
 constexpr unsigned gemv_threads = Lanes == 32 && !Fused ? 256 : 128;
 
-template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy, class X>
-__global__ void gemv(const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+struct RoutedWeights {
+    hm_weights matrices[10];
+    unsigned stride;
+};
+
+template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy,
+          class X, class W>
+__global__ void gemv(const X *x, W weights, hm_weights up, void *y, hm_dtype_t type,
                      unsigned n, unsigned blocks, uint32_t *err) {
     extern __shared__ Group a[];
+    hm_weights w;
+    if constexpr (std::is_same_v<W, RoutedWeights>) {
+        static_assert(!EightBit && !Grouped && !Fused && std::is_same_v<X, float>);
+        const size_t g = blockIdx.y;
+        x += g * weights.stride;
+        w = weights.matrices[g];
+        y = static_cast<float *>(y) + g * n;
+    } else {
+        w = weights;
+    }
     if constexpr (Grouped) {
         size_t g = blockIdx.y;
         x += g * blocks * 32;
@@ -715,14 +732,14 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
 }
 
 template <bool EightBit, bool Fused, bool Grouped = false, bench::Load Policy = bench::Load::nt,
-          class X>
-void launch_gemv(hm_context c, const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+          class X, class W>
+void launch_gemv(hm_context c, const X *x, W w, hm_weights up, void *y, hm_dtype_t type,
                  unsigned n, unsigned blocks, unsigned groups = 1) {
     size_t lds = std::min(blocks, gemv_capacity) * sizeof(Group);
     auto run = [&]<unsigned Lanes>() {
         constexpr unsigned threads = gemv_threads<Fused, Lanes>, cols = threads / Lanes;
         dim3 grid((n + cols - 1) / cols, groups);
-        gemv<EightBit, Fused, Lanes, Grouped, Policy, X>
+        gemv<EightBit, Fused, Lanes, Grouped, Policy, X, W>
             <<<grid, threads, lds, stream(c)>>>(x, w, up, y, type, n, blocks, c.device_error);
     };
     if (blocks < 32)
@@ -774,6 +791,21 @@ hm_status_t hm_mxfp4_gemm_wmma_bf16(hm_context c, const hm_bf16 *x, hm_weights w
 hm_status_t hm_mxfp4_gemv_f32(hm_context c, const float *x, hm_weights w, hm_weights up, void *y,
                               hm_dtype_t type, uint32_t n, uint32_t k) {
     return linear<false>(c, x, w, up, y, type, 1, n, k);
+}
+hm_status_t hm_mxfp4_routed_gemv_f32(hm_context c, const float *x, const hm_weights *weights,
+                                     float *y, unsigned groups, unsigned n, unsigned k,
+                                     unsigned input_stride) {
+    RoutedWeights batch{};
+    if (!valid(c) || !aligned(x) || !weights || !valid_output(y, HM_FP32) ||
+        !groups || groups > std::size(batch.matrices) || !n || n > INT32_MAX ||
+        !k || k % 32 || (input_stride && input_stride != k)) return HM_INVALID_ARGUMENT;
+    for (unsigned i = 0; i < groups; ++i) {
+        if (!aligned(weights[i].data) || !weights[i].scales) return HM_INVALID_ARGUMENT;
+        batch.matrices[i] = weights[i];
+    }
+    batch.stride = input_stride;
+    launch_gemv<false, false>(c, x, batch, {}, y, HM_FP32, n, k / 32, groups);
+    return launched();
 }
 hm_status_t hm_mxfp4_gemm_wmma_f32(hm_context c, const float *x, hm_weights w, void *y,
                                    hm_dtype_t type, uint32_t m, uint32_t n, uint32_t k) {

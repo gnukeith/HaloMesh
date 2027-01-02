@@ -51,6 +51,33 @@ bool same_bits(float a, float b) {
     return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
 }
 
+void test_grouped_experts() {
+    constexpr size_t cols = nemo::kLatent;
+    std::array<float, nemo::kTopK> weights;
+    std::vector<float> values(cols * nemo::kTopK);
+    for (size_t r = 0; r < weights.size(); ++r) {
+        weights[r] = float(r + 1) / 37.0f;
+        for (size_t i = 0; i < cols; ++i)
+            values[r * cols + i] = float(int((r * 19 + i * 31) % 127) - 63) / 3.0f;
+    }
+    bool exact = true, detects_fusion = false;
+    for (size_t i = 0; i < cols; ++i) {
+        float ref = weights[0] * values[i], fused = ref;
+        for (size_t r = 1; r < weights.size(); ++r) {
+            const float x = values[r * cols + i];
+            volatile float rounded = weights[r] * x;
+            ref += rounded;
+            fused = std::fma(weights[r], x, fused);
+        }
+        exact &= same_bits(nemo::weighted_column(values.data() + i, weights.data()), ref);
+        detects_fusion |= !same_bits(ref, fused);
+    }
+    check(exact && detects_fusion, "grouped experts preserve separate FP32 roundings and order");
+    std::fill(values.begin(), values.end(), -0.0f);
+    check(same_bits(nemo::weighted_column(values.data(), weights.data()), -0.0f),
+          "grouped experts preserve negative zero");
+}
+
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 bool pread_exact(int fd, void *dst, size_t n, uint64_t off) {
@@ -347,6 +374,50 @@ void check_slicing() {
           "a replicated 1-D vector is one row of kExperts F32");
 }
 
+void check_solo() {
+    nemo::NemoArenaAccounting one{}, bad{};
+    check(nemo::nemo_arena_accounting(0, one, nemo::Placement::Single) &&
+              !nemo::nemo_arena_accounting(1, bad, nemo::Placement::Single) &&
+              one.expert_tables == 2 * nemo::kMoeLayers * nemo::kExperts &&
+              one.arena_bytes > (49ull << 30) && one.arena_bytes < (50ull << 30),
+          "single GPU holds the full Nano and all routed experts");
+    static_assert(nemo::kServicePlacement == nemo::Placement::HeadOnly);
+    uint64_t total_head = 0;
+    for (uint32_t r = 0; r < 3; ++r) {
+        nemo::NemoArenaAccounting served{};
+        const uint64_t rows = r < 2 ? 87392 : 87360;
+        const uint64_t row_bytes = uint64_t(nemo::kD / 32) * 34;
+        check(nemo::nemo_arena_accounting(r, served, nemo::kServicePlacement) &&
+                  served.expert_tables == one.expert_tables &&
+                  served.experts_bytes == one.experts_bytes &&
+                  served.bind_count == one.bind_count &&
+                  served.binds_bytes + (nemo::kV - rows) * row_bytes == one.binds_bytes &&
+                  served.arena_bytes == align_up(served.arena_cursor, nemo::kNemoArenaAlign),
+              "each service rank replicates all weights except its exact vocabulary slice");
+        total_head += rows;
+    }
+    check(total_head == nemo::kV && !nemo::nemo_arena_accounting(3, bad, nemo::kServicePlacement),
+          "vocabulary covered by exactly three ranks");
+    constexpr size_t width = (nemo::kMoeF / 32) * 34;
+    std::vector<uint8_t> packed(width * nemo::kD + 2, 0xfd);
+    uint8_t row[width];
+    for (unsigned y = 0; y < nemo::kD; ++y) {
+        for (size_t b = 0; b < width; ++b) row[b] = uint8_t(13 * b + y);
+        nemo::pack_shared_down_row(packed.data() + 1, row, y);
+    }
+    bool exact = packed.front() == 0xfd && packed.back() == 0xfd;
+    size_t block = 0;
+    for (size_t n : {43u, 43u, 42u}) {
+        for (unsigned y = 0; y < nemo::kD; ++y) {
+            const auto *p = packed.data() + 1 + (block * nemo::kD + y * n) * 34;
+            for (size_t b = 0; b < n * 34; ++b)
+                exact &= p[b] == uint8_t(13 * (block * 34 + b) + y);
+        }
+        block += n;
+    }
+    check(exact && block == 128, "solo shared down preserves all three exact cluster partitions");
+}
+
 void check_accounting() {
     for (uint32_t r = 0; r < 3; ++r) {
         nemo::NemoArenaAccounting acc{};
@@ -418,7 +489,7 @@ void check_files(const std::array<std::string, nemo::kParts> &paths,
     // rest, with Q8_0 slices landing on whole blocks.
     std::unordered_map<std::string, nemo::Split> splits;
     for (const auto &b : nemo::expected_2d_binds()) splits.emplace(b.name, b.split);
-    uint64_t per_rank_bytes[3] = {0, 0, 0};
+    uint64_t per_rank_bytes[3] = {0, 0, 0}, serving_bytes[3]{};
     bool place_ok = true, block_ok = true;
     for (const auto &entry : meta.tensors) {
         const nemo::TensorMeta &t = entry.second;
@@ -433,6 +504,9 @@ void check_files(const std::array<std::string, nemo::kParts> &paths,
                 rs.src_off + rs.bytes > t.abs_off + t.bytes)
                 place_ok = false;
             per_rank_bytes[r] += align_up(rs.bytes, 256);
+            const auto service = nemo::placed_split(nemo::kServicePlacement, t.name, split);
+            place_ok &= service == (t.name == "output.weight" ? nemo::Split::Row32 : nemo::Split::Full);
+            serving_bytes[r] += align_up(t.name == "output.weight" ? rs.bytes : t.bytes, 256);
             if (split == nemo::Split::Full) {
                 place_ok = place_ok && rs.replicated && rs.src_off == t.abs_off &&
                            rs.bytes == t.bytes;
@@ -532,6 +606,12 @@ void check_files(const std::array<std::string, nemo::kParts> &paths,
                         acc.arena_bytes == align_up(cursor, nemo::kNemoArenaAlign) &&
                         acc.binds_bytes == per_rank_bytes[r];
         check(ok, "rank " + std::to_string(r) + " arena accounting matches its slices");
+        nemo::NemoArenaAccounting serving{};
+        check(nemo::nemo_arena_accounting(r, serving, nemo::kServicePlacement) &&
+                  serving.binds_bytes == serving_bytes[r] &&
+                  serving.experts_bytes * nex == acc.experts_bytes * nemo::kExperts &&
+                  serving.arena_bytes == align_up(serving_bytes[r] + serving.experts_bytes, nemo::kNemoArenaAlign),
+              "service arena matches actual full body and per-rank vocabulary bytes");
     }
 
     // Read real bytes at the planned offsets.
@@ -635,7 +715,9 @@ int main(int argc, char **argv) {
     check_schema();
     check_slicing();
     check_accounting();
+    check_solo();
 
+    test_grouped_experts();
     std::array<std::string, nemo::kParts> paths;
     std::string manifest;
     if (argc >= 4) {

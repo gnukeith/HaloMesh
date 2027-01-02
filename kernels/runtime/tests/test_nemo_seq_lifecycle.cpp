@@ -101,7 +101,11 @@ extern "C" hipError_t hipMalloc(void **out, size_t bytes) {
 
 extern "C" hipError_t hipHostMalloc(void **out, size_t n, unsigned flags) {
     if (n == sizeof(NemoHost)) CHECK(flags == hipHostMallocDefault);
+#if HM_NEMO_NANO
+    else CHECK(n == (4ull << 20) && flags == (hipHostMallocMapped | hipHostMallocCoherent));
+#else
     else CHECK(n == (72ull << 20) && flags == (hipHostMallocMapped | hipHostMallocCoherent));
+#endif
     return hipMalloc(out, n);
 }
 
@@ -705,6 +709,13 @@ void test_nemo_rejects_prefix_and_images() {
     setup_engine(e, true);
     e.w.nemo->scratch_owner = std::make_unique<NemoScratch>();
     StepPlan plan;
+    plan.rows.resize(1);
+    e.cfg.world_size = 1;
+    CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_PROTOCOL);
+    e.cfg.world_size = HM_ENGINE_WORLD_SIZE;
+    CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_RDMA);
+    CHECK(e.seqs.empty() && allocations.empty());
+    plan.rows.clear();
     plan.prefix_pins[0] = 1;
     CHECK(nemo_forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_E_PROTOCOL);
     plan.prefix_pins = {};
@@ -934,6 +945,12 @@ void test_host_lifetime() {
         CHECK(owner->allocate_host() == (fail ? HM_ENGINE_E_HIP : HM_ENGINE_OK));
         CHECK(bool(owner->host) == (fail != 1));
         CHECK(bool(owner->ag_host) == !fail);
+        if (owner->ag_host) {
+            const size_t allocated = find_allocation(owner->ag_host)->bytes.size();
+            CHECK(allocated == owner->ag_bytes);
+            CHECK(allocated >= size_t(NemoHost::kHeadChunk) * nemo::kV * sizeof(float));
+            owner->ag_host[allocated - 1] = 0xa5;
+        }
         if (owner->host) {
             CHECK(owner->allocate_host() == HM_ENGINE_E_PROTOCOL);
             auto *staging = owner->host;

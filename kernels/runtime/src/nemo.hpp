@@ -91,13 +91,11 @@ struct NemoScratch {
     float *qbuf = nullptr;               // [rows][kAttnDim] F32 attn q / [rows][kIdxProjDim] idx q
     float *mixed = nullptr;              // [rows][kConvCh] F32 conv/attention/dense/latent scratch
     float *gdp_out = nullptr;            // [rows][kGdpH * kGdpV] F32 normed recurrent output -> wo
-    uint32_t *expert_dest = nullptr;     // [rows]
     float *routed = nullptr;             // [rows][kLatent] F32 expert partial + allreduce
     float *expert_in = nullptr;          // [rows][kLatent] F32 MXFP4 routed input
     float *expert_mid = nullptr;         // [rows][kMoeF] F32 up output -> in-place activation
     float *expert_down = nullptr;        // [rows][kLatent]
     uint32_t *expert_rows = nullptr;     // [rows]
-    float *expert_w = nullptr;           // [rows]
     float *idx_w = nullptr;              // [rows][kIdxHeads] prescaled indexer weights
     int32_t *idx_topk = nullptr;         // [rows][2048] sorted ascending IDs
     float *idx_scores = nullptr;         // [32M] chunk scores
@@ -136,9 +134,10 @@ hm_engine_status_t tokenizer_load_nemo(Engine &e, const nemo::TokenizerMeta &met
 namespace ops {
 void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
 #if HM_NEMO_NANO
+void weighted_row(const float *down, const float *host_weights, float *dst);
 void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows);
 #endif
-void nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
+[[nodiscard]] bool nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
                    uint32_t k, uint32_t y_stride);
 void rmsnorm_f32(const float *x, const float *w, float *y, uint32_t rows, uint32_t width,
                  float eps);
@@ -150,9 +149,9 @@ void hc_read_norm(const float *streams, const float *read, const float *norm, fl
 void hc_write(float *streams, const uint8_t *mix, const float *write, const float *update_f32,
               uint32_t rows, uint32_t width);
 void expand_streams(const float *x, float *streams, uint32_t rows);
-void conv1d_silu(float *mixed, const float *w, float *state, const NemoRun *runs,
+[[nodiscard]] bool conv1d_silu(float *mixed, const float *w, float *state, const NemoRun *runs,
                  uint32_t nruns, uint32_t layer);
-void gdp(const float *mixed, const float *alpha, const float *beta, const float *gate,
+[[nodiscard]] bool gdp(const float *mixed, const float *alpha, const float *beta, const float *gate,
          const float *ssm_a, const float *dt, const float *norm, float *out,
          const NemoRun *runs, uint32_t nruns, uint32_t layer, float decay_min, float rms_eps);
 void gather_rows_f32(const float *src, uint32_t src_cols, const uint32_t *rows, uint32_t count,
@@ -167,7 +166,7 @@ void index_scores(const float *idx_q, const float *idx_w, const uint8_t *pages,
                   uint32_t page_bytes);
 void select_top2048(const float *scores, uint32_t nkeys, int32_t *out, uint32_t rows,
                     unsigned *err);
-void mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
+[[nodiscard]] bool mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
                    const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                    float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes);
 void store_weighted_slots(const float *down, const uint32_t *dest, const float *w, float *dst,
