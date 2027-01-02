@@ -85,7 +85,6 @@ impl Default for AppConfig {
 
 struct TraceCapture {
     sink: Arc<TraceSink>,
-    request_id: String,
     prompt_token_ids: Vec<u32>,
     messages: Value,
     tools: Value,
@@ -97,16 +96,11 @@ impl TraceCapture {
     #[allow(clippy::too_many_arguments)]
     fn emit(
         self,
-        model: String,
-        user_id: u32,
+        response_id: &str,
+        metrics: &crate::metrics::Record<'_>,
         stream: bool,
         finish_reason: &str,
-        prompt_tokens: u64,
-        cached_tokens: u64,
-        completion_tokens: u64,
         reasoning_tokens: u64,
-        ttft_ms: u64,
-        tps_x1000: u64,
         completion_token_ids: Vec<u32>,
         parsed: &ParsedOutput,
     ) {
@@ -121,18 +115,21 @@ impl TraceCapture {
             })
             .collect();
         self.sink.try_emit(TracePayload {
-            request_id: self.request_id,
+            request_id: response_id.to_owned(),
             ts_ms: now_unix_ms(),
-            model,
-            user_id,
+            model: metrics.model.to_owned(),
+            user_id: metrics.user_id,
             stream,
             finish_reason: finish_reason.to_owned(),
-            prompt_tokens,
-            cached_tokens,
-            completion_tokens,
+            prompt_tokens: metrics.input_tokens,
+            cached_tokens: metrics.cache_hit_tokens,
+            completion_tokens: metrics.output_tokens,
             reasoning_tokens,
-            ttft_ms,
-            decode_tok_s: (tps_x1000 as f64) / 1000.0,
+            ttft_ms: metrics.ttft_ms,
+            decode_tok_s: metrics.tok_per_sec_x1000 as f64 / 1000.0,
+            producer_decode_tok_s: metrics
+                .decode_tok_per_sec_x1000
+                .map(|rate| rate as f64 / 1000.0),
             has_tools_declared: self.has_tools_declared,
             prompt_token_ids: self.prompt_token_ids,
             completion_token_ids,
@@ -828,6 +825,7 @@ fn build_response_message(parsed: &ParsedOutput) -> Value {
 
 #[allow(clippy::too_many_arguments)]
 fn build_non_stream_response(
+    response_id: &str,
     request: &ChatRequest,
     parsed: &ParsedOutput,
     result: &crate::ffi::BatchResult,
@@ -839,7 +837,7 @@ fn build_non_stream_response(
 ) -> Value {
     let output_tokens = result.output_tokens.max(1);
     json!({
-        "id": completion_id(),
+        "id": response_id,
         "object": "chat.completion",
         "created": unix_secs(),
         "model": request.model,
@@ -1011,7 +1009,6 @@ async fn chat_completions(
         let has_tools_declared = tools.as_array().is_some_and(|a| !a.is_empty());
         TraceCapture {
             sink: sink.clone(),
-            request_id: completion_id(),
             prompt_token_ids: plan.tokens.clone(),
             messages,
             tools,
@@ -1270,7 +1267,8 @@ async fn chat_completions(
         let decode_tps_x1000 = first_emit.zip(last_emit).and_then(|(first, last)| {
             crate::metrics::compute_decode_tps_x1000(output_tokens, first, last)
         });
-        state.metrics.record(crate::metrics::Record {
+        let response_id = completion_id();
+        let metrics = crate::metrics::Record {
             user_id: auth.user_id,
             model: &request.model,
             input_tokens: prompt_tokens,
@@ -1280,7 +1278,8 @@ async fn chat_completions(
             decode_tok_per_sec_x1000: decode_tps_x1000,
             cache_hit_tokens: cached_tokens,
             armor_opt_out: opt_out,
-        });
+        };
+        state.metrics.record(metrics);
         if let Some(capture) = trace_capture {
             let completion_ids = sink
                 .token_ids
@@ -1289,21 +1288,17 @@ async fn chat_completions(
                 .unwrap_or_default();
             let finish_reason = finish_reason_for(&parsed, &result);
             capture.emit(
-                request.model.clone(),
-                auth.user_id,
+                &response_id,
+                &metrics,
                 false,
                 finish_reason,
-                prompt_tokens,
-                cached_tokens,
-                output_tokens,
                 reasoning_tokens,
-                ttft_ms,
-                tps_x1000,
                 completion_ids,
                 &parsed,
             );
         }
         let body = build_non_stream_response(
+            &response_id,
             &request,
             &parsed,
             &result,
@@ -1795,7 +1790,7 @@ impl SseState {
         let decode_tps_x1000 = first_emit.zip(last_emit).and_then(|(first, last)| {
             crate::metrics::compute_decode_tps_x1000(output_tokens, first, last)
         });
-        self.metrics.record(crate::metrics::Record {
+        let metrics = crate::metrics::Record {
             user_id: self.metric_user,
             model: &self.model,
             input_tokens: self.prompt_tokens,
@@ -1805,20 +1800,16 @@ impl SseState {
             decode_tok_per_sec_x1000: decode_tps_x1000,
             cache_hit_tokens: cached_tokens,
             armor_opt_out: self.armor_opt_out,
-        });
+        };
+        self.metrics.record(metrics);
         if let Some(capture) = self.trace_capture.take() {
             let completion_ids = std::mem::take(&mut self.completion_token_ids);
             capture.emit(
-                self.model.clone(),
-                self.metric_user,
+                &self.meta.id,
+                &metrics,
                 true,
                 finish_reason,
-                self.prompt_tokens,
-                cached_tokens,
-                output_tokens,
                 reasoning_tokens,
-                ttft_ms,
-                tps_x1000,
                 completion_ids,
                 &parsed,
             );

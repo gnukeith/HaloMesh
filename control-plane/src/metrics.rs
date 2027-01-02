@@ -97,6 +97,7 @@ pub struct MetricsSnapshot {
     pub per_model: BTreeMap<String, ModelUsage>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Record<'a> {
     pub user_id: u32,
     pub model: &'a str,

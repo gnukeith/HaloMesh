@@ -329,7 +329,7 @@
           </div>
           <div class="kpi-value tabular">{fmtCompact(stats.rates.tokens_per_hour_24h)}/h</div>
           <div class="kpi-sub tabular">
-            ETA 20M: {fmtEta(stats.rates.eta_hours_to_full_20m)} · med {stats.totals.median_decode_tok_s} tok/s
+            ETA to 20M {fmtEta(stats.rates.eta_hours_to_full_20m)}
           </div>
         </article>
       </section>
@@ -449,6 +449,14 @@
           </div>
         </div>
 
+        {#if stats.totals.timing_window?.rows}
+          <p class="section-sub tabular">
+            Last {fmtInt(stats.totals.timing_window.rows)} unique traces · first occurrences only
+            · request median {stats.totals.median_decode_tok_s} tok/s
+            · decode median {stats.totals.median_producer_decode_tok_s == null ? "—" : `${stats.totals.median_producer_decode_tok_s.toFixed(2)} tok/s`}
+            ({fmtInt(stats.totals.producer_decode_samples)} measured)
+          </p>
+        {/if}
         {#if filteredTraces.length === 0}
           <div class="empty-box">
             <p class="empty-title">No traces in this view yet</p>
@@ -469,6 +477,7 @@
                   <th class="num">Output (think)</th>
                   <th class="num">Tools</th>
                   <th class="num">TTFT</th>
+                  <th class="num">Request</th>
                   <th class="num">Decode</th>
                   <th>IDs</th>
                 </tr>
@@ -512,6 +521,7 @@
                     <td class="num tabular">{row.tool_call_count}</td>
                     <td class="num tabular">{fmtInt(row.ttft_ms)} ms</td>
                     <td class="num tabular">{row.decode_tok_s.toFixed(1)}/s</td>
+                    <td class="num tabular">{row.producer_decode_tok_s == null ? "—" : `${row.producer_decode_tok_s.toFixed(1)}/s`}</td>
                     <td class="tabular">
                       <span class={row.has_exact_ids ? "ok-text" : "muted"}>
                         {row.has_exact_ids ? "exact" : "text"}
@@ -520,7 +530,7 @@
                   </tr>
                   {#if expandedId === row.id}
                     <tr class="detail-row">
-                      <td colspan="10">
+                      <td colspan="11">
                         <div class="detail-grid">
                           <div class="detail-pane">
                             <div class="detail-label">Prompt preview · req {row.request_id} · finish {row.finish_reason}</div>

@@ -46,7 +46,10 @@ pub struct TracePayload {
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
     pub ttft_ms: u64,
+    /// Legacy end-to-end rate, including time to first token.
     pub decode_tok_s: f64,
+    /// Post-first-token producer rate. Null without a positive interval.
+    pub producer_decode_tok_s: Option<f64>,
     pub has_tools_declared: bool,
     pub prompt_token_ids: Vec<u32>,
     pub completion_token_ids: Vec<u32>,
@@ -332,6 +335,7 @@ mod tests {
             reasoning_tokens: 1,
             ttft_ms: 210,
             decode_tok_s: 42.5,
+            producer_decode_tok_s: Some(51.0),
             has_tools_declared: false,
             prompt_token_ids: vec![1, 2, 3, 4],
             completion_token_ids: vec![10, 11, 12],

@@ -106,6 +106,14 @@ export function parseIngestTrace(raw: unknown): { ok: true; trace: IngestTrace }
     return { ok: false, error: "prompt_tokens and completion_tokens must be non-negative integers" };
   }
 
+  const producerRate = raw.producer_decode_tok_s ?? null;
+  if (producerRate !== null && (
+    typeof producerRate !== "number" || !Number.isFinite(producerRate) || producerRate < 0 ||
+    !Number.isSafeInteger(raw.completion_tokens) || completionTokens < 2
+  )) {
+    return { ok: false, error: "invalid producer decode measurement" };
+  }
+
   const toolCalls: ToolCallRecord[] = [];
   if (Array.isArray(raw.tool_calls)) {
     for (const tc of raw.tool_calls) {
@@ -154,6 +162,7 @@ export function parseIngestTrace(raw: unknown): { ok: true; trace: IngestTrace }
     reasoning_tokens: reasoningTokens,
     ttft_ms: asNonNegInt(raw.ttft_ms, 0),
     decode_tok_s: asNonNegFloat(raw.decode_tok_s, 0),
+    producer_decode_tok_s: producerRate,
     has_tools_declared: raw.has_tools_declared === true || (Array.isArray(raw.tools) && raw.tools.length > 0),
     ...(promptTokenIds !== undefined ? { prompt_token_ids: promptTokenIds } : {}),
     ...(completionTokenIds !== undefined ? { completion_token_ids: completionTokenIds } : {}),
@@ -256,6 +265,8 @@ function shardDateName(tsMs: number): string {
   return `${y}-${m}-${day}.jsonl`;
 }
 
+const TIMING_WINDOW = 200;
+
 export class TraceBucketStore {
   readonly bucketDir: string;
   readonly tracesDir: string;
@@ -268,8 +279,30 @@ export class TraceBucketStore {
     this.dbPath = join(bucketDir, "bucket.sqlite");
     mkdirSync(this.tracesDir, { recursive: true, mode: 0o700 });
     this.db = new Database(this.dbPath, { create: true });
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
+    try {
+      // Concurrent startup can race even before BEGIN, while SQLite switches to WAL.
+      const deadline = performance.now() + 2000;
+      this.db.exec("PRAGMA busy_timeout = 100");
+      for (;;) {
+        try {
+          this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+          this.db.transaction(() => this.initializeSchema()).immediate();
+          break;
+        } catch (error) {
+          if (!isRecord(error) || error.code !== "SQLITE_BUSY" || performance.now() >= deadline) {
+            throw error;
+          }
+          Bun.sleepSync(10);
+        }
+      }
+      this.db.exec("PRAGMA busy_timeout = 0");
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  private initializeSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS traces (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -290,6 +323,7 @@ export class TraceBucketStore {
         is_long_context INTEGER NOT NULL,
         ttft_ms INTEGER NOT NULL,
         decode_tok_s REAL NOT NULL,
+        producer_decode_tok_s REAL,
         prompt_preview TEXT NOT NULL,
         reasoning_preview TEXT NOT NULL,
         content_preview TEXT NOT NULL,
@@ -304,6 +338,11 @@ export class TraceBucketStore {
       );
       INSERT OR IGNORE INTO meta(key, value) VALUES ('duplicates_skipped', 0);
     `);
+    // Existing rows have no producer timestamps. Never backfill from inclusive throughput.
+    const column = this.db.query(
+      "SELECT name FROM pragma_table_info('traces') WHERE name='producer_decode_tok_s'",
+    ).get();
+    if (!column) this.db.exec("ALTER TABLE traces ADD COLUMN producer_decode_tok_s REAL");
   }
 
   close(): void {
@@ -325,6 +364,7 @@ export class TraceBucketStore {
       .query<{ id: number }, [string]>("SELECT id FROM traces WHERE dedup_sha256 = ?")
       .get(dedupSha);
     if (existing) {
+      // Keep the first request and its measurements together in both SQLite and the shard.
       this.db.exec("UPDATE meta SET value = value + 1 WHERE key = 'duplicates_skipped'");
       return {
         accepted: true,
@@ -356,9 +396,9 @@ export class TraceBucketStore {
           request_id, dedup_sha256, ts_ms, model, user_id, category, split,
           finish_reason, prompt_tokens, cached_tokens, completion_tokens,
           reasoning_tokens, tool_call_count, has_exact_ids, is_long_context,
-          ttft_ms, decode_tok_s, prompt_preview, reasoning_preview,
+          ttft_ms, decode_tok_s, producer_decode_tok_s, prompt_preview, reasoning_preview,
           content_preview, tool_names_json, shard_file
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         trace.request_id,
@@ -378,6 +418,7 @@ export class TraceBucketStore {
         isLongContext ? 1 : 0,
         trace.ttft_ms,
         trace.decode_tok_s,
+        trace.producer_decode_tok_s,
         trace.prompt_preview.slice(0, 400),
         trace.reasoning_content.slice(0, 600),
         trace.content.slice(0, 600),
@@ -445,12 +486,13 @@ export class TraceBucketStore {
     const exactIdShare = trajectories > 0 ? exactIdTrajectories / trajectories : 0;
 
     const perfRows = this.db
-      .query<{ ttft_ms: number; decode_tok_s: number }, []>(
-        "SELECT ttft_ms, decode_tok_s FROM traces ORDER BY id DESC LIMIT 200",
+      .query<Pick<RecentTraceSummary, "ttft_ms" | "decode_tok_s" | "producer_decode_tok_s">, [number]>(
+        "SELECT ttft_ms, decode_tok_s, producer_decode_tok_s FROM traces ORDER BY id DESC LIMIT ?",
       )
-      .all();
+      .all(TIMING_WINDOW);
     const medianTtft = median(perfRows.map((r) => r.ttft_ms).filter((v) => v > 0));
     const medianTps = median(perfRows.map((r) => r.decode_tok_s).filter((v) => v > 0));
+    const producerRates = perfRows.map((r) => r.producer_decode_tok_s).filter((v) => v !== null);
 
     const catRows = this.db
       .query<
@@ -634,6 +676,7 @@ export class TraceBucketStore {
           is_long_context: number;
           ttft_ms: number;
           decode_tok_s: number;
+          producer_decode_tok_s: number | null;
           prompt_preview: string;
           reasoning_preview: string;
           content_preview: string;
@@ -643,7 +686,7 @@ export class TraceBucketStore {
       >(
         `SELECT id, request_id, ts_ms, model, user_id, category, split, finish_reason,
           prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens,
-          tool_call_count, has_exact_ids, is_long_context, ttft_ms, decode_tok_s,
+          tool_call_count, has_exact_ids, is_long_context, ttft_ms, decode_tok_s, producer_decode_tok_s,
           prompt_preview, reasoning_preview, content_preview, tool_names_json
          FROM traces ORDER BY id DESC LIMIT ?`,
       )
@@ -685,6 +728,7 @@ export class TraceBucketStore {
         is_long_context: r.is_long_context === 1,
         ttft_ms: r.ttft_ms,
         decode_tok_s: r.decode_tok_s,
+        producer_decode_tok_s: r.producer_decode_tok_s,
         prompt_preview: r.prompt_preview,
         reasoning_preview: r.reasoning_preview,
         content_preview: r.content_preview,
@@ -733,8 +777,13 @@ export class TraceBucketStore {
         long_context_share: longContextShare,
         exact_id_trajectories: exactIdTrajectories,
         exact_id_share: exactIdShare,
+        timing_window: {
+          limit: TIMING_WINDOW, rows: perfRows.length, selection: "latest_unique_first_occurrences",
+        },
         median_ttft_ms: Math.round(medianTtft),
         median_decode_tok_s: Math.round(medianTps * 100) / 100,
+        median_producer_decode_tok_s: producerRates.length ? median(producerRates) : null,
+        producer_decode_samples: producerRates.length,
         last_ingest_ms: agg?.last_ingest_ms ?? null,
       },
       splits: {

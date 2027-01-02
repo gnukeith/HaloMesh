@@ -687,44 +687,44 @@ async fn session_header_is_strict_and_revoke_purges_speculation_and_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+struct TimedTokenIdBackend {
+    token_ids: Vec<u32>,
+}
+
+impl Backend for TimedTokenIdBackend {
+    fn submit_batch(
+        &self,
+        _ticket: &DispatchTicket,
+        _request: &BatchRequest,
+        sink: &dyn TokenSink,
+    ) -> Result<BatchResult, BackendError> {
+        for (idx, &tok) in self.token_ids.iter().enumerate() {
+            if idx > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Simulate native token-ID mode where callback text is empty.
+            assert!(sink.emit(tok, "", idx as u32, 0));
+        }
+        Ok(BatchResult {
+            input_tokens: 4,
+            output_tokens: self.token_ids.len() as u64,
+            cache_hit_tokens: 0,
+            output_text: String::new(),
+            finish_reason: halomesh_control_plane::ffi::FinishReason::Stop,
+        })
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn emits_token_text(&self) -> bool {
+        false
+    }
+}
+
 #[tokio::test]
 async fn decode_metrics_measure_real_streaming_and_non_streaming_token_id_callbacks() {
-    struct TimedTokenIdBackend {
-        token_ids: Vec<u32>,
-    }
-
-    impl Backend for TimedTokenIdBackend {
-        fn submit_batch(
-            &self,
-            _ticket: &DispatchTicket,
-            _request: &BatchRequest,
-            sink: &dyn TokenSink,
-        ) -> Result<BatchResult, BackendError> {
-            for (idx, &tok) in self.token_ids.iter().enumerate() {
-                if idx > 0 {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                // Simulate native token-ID mode where callback text is empty.
-                assert!(sink.emit(tok, "", idx as u32, 0));
-            }
-            Ok(BatchResult {
-                input_tokens: 4,
-                output_tokens: self.token_ids.len() as u64,
-                cache_hit_tokens: 0,
-                output_text: String::new(),
-                finish_reason: halomesh_control_plane::ffi::FinishReason::Stop,
-            })
-        }
-
-        fn is_available(&self) -> bool {
-            true
-        }
-
-        fn emits_token_text(&self) -> bool {
-            false
-        }
-    }
-
     let dir = temp_dir("decode_metrics");
     let admin_key = "hm1_admin_key_for_tests_0123456789abcdef";
     let keys = Arc::new(
@@ -812,4 +812,110 @@ async fn decode_metrics_measure_real_streaming_and_non_streaming_token_id_callba
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn traces_join_response_ids_and_report_producer_decode_separately() {
+    use axum::{Json, Router, routing::post};
+    use halomesh_control_plane::trace_sink::TraceSink;
+    use serde_json::{Value, json};
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/trace", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let router = Router::new().route(
+        "/trace",
+        post(move |Json(trace): Json<Value>| async move {
+            tx.send(trace).await.unwrap();
+        }),
+    );
+    let collector = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = temp_dir("trace_metrics");
+    let keys = Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).unwrap());
+    let user = keys.add_key(Some(42), true, false).unwrap();
+    let bearer = format!("Bearer {}", user.raw_key);
+    let sink = TraceSink::spawn(&url, None).unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let ids = common::tokenizer()
+        .encode("hello world from halomesh")
+        .unwrap();
+    assert!(ids.len() >= 3);
+    for stream in [false, true] {
+        for tokens in [1, 3] {
+            let backend = Arc::new(TimedTokenIdBackend {
+                token_ids: ids[..tokens].to_vec(),
+            });
+            let state = make_state(
+                keys.clone(),
+                backend,
+                Arc::new(UnavailableArmor),
+                Arc::new(UnavailableAudio),
+                AppConfig {
+                    trace_sink: Some(sink.clone()),
+                    ..AppConfig::default()
+                },
+            );
+            let metrics = state.metrics.clone();
+            let (addr, server) = spawn(state).await;
+            let payload = json!({"model":"halomesh-model","messages":[{"role":"user","content":"hello"}],
+                                 "max_tokens":tokens,"stream":stream});
+            let (status, _, body) = request(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("Authorization", bearer.as_str())],
+                &payload.to_string(),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let trace = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let id = trace["request_id"].as_str().unwrap();
+            assert!(seen.insert(id.to_owned()));
+            let frames: Vec<Value> = if stream {
+                assert!(body.contains("data: [DONE]"));
+                body.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_str(&body).unwrap()]
+            };
+            assert!(!frames.is_empty());
+            assert!(frames.iter().all(|frame| frame["id"] == id));
+            assert_eq!(trace["stream"], stream);
+            assert_eq!(trace["completion_tokens"], tokens);
+            assert_eq!(
+                trace["completion_token_ids"].as_array().unwrap().len(),
+                tokens
+            );
+            assert!(trace["completion_token_ids"] == json!(&ids[..tokens]));
+            let snap = metrics.snapshot();
+            assert_eq!(
+                trace["decode_tok_s"],
+                snap.tok_per_sec_x1000.avg as f64 / 1000.0
+            );
+            let producer = trace
+                .get("producer_decode_tok_s")
+                .expect("producer rate field");
+            if tokens == 1 {
+                assert!(producer.is_null());
+                assert_eq!(snap.decode_tok_per_sec_x1000.samples, 0);
+            } else {
+                assert_eq!(snap.decode_tok_per_sec_x1000.samples, 1);
+                assert_eq!(
+                    producer,
+                    &(snap.decode_tok_per_sec_x1000.avg as f64 / 1000.0)
+                );
+            }
+            server.abort();
+        }
+    }
+    collector.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }

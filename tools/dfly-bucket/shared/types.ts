@@ -28,6 +28,7 @@ export interface IngestTrace {
   readonly reasoning_tokens: number;
   readonly ttft_ms: number;
   readonly decode_tok_s: number;
+  readonly producer_decode_tok_s: number | null;
   readonly has_tools_declared: boolean;
   readonly prompt_token_ids?: readonly number[];
   readonly completion_token_ids?: readonly number[];
@@ -80,6 +81,7 @@ export interface RecentTraceSummary {
   readonly is_long_context: boolean;
   readonly ttft_ms: number;
   readonly decode_tok_s: number;
+  readonly producer_decode_tok_s: number | null;
   readonly prompt_preview: string;
   readonly reasoning_preview: string;
   readonly content_preview: string;
@@ -119,8 +121,15 @@ export interface BucketStats {
     readonly long_context_share: number;
     readonly exact_id_trajectories: number;
     readonly exact_id_share: number;
+    readonly timing_window: {
+      readonly limit: number;
+      readonly rows: number;
+      readonly selection: "latest_unique_first_occurrences";
+    };
     readonly median_ttft_ms: number;
     readonly median_decode_tok_s: number;
+    readonly median_producer_decode_tok_s: number | null;
+    readonly producer_decode_samples: number;
     readonly last_ingest_ms: number | null;
   };
   readonly splits: {
