@@ -1,0 +1,56 @@
+--- a/runtime/src/cp_graph.cpp
++++ b/runtime/src/cp_graph.cpp
+@@ -74,13 +74,15 @@
+     return HM_ENGINE_OK;
+ }
+ 
+-// Splice a memory operation into the active capture and make the next GPU
++// Splice one memory operation into the active capture and make the next GPU
+ // command depend on it. A GTE wait releases on failure too. The *next* kernel
+ // must require exact equality before dereferencing a transport address.
+-bool CpProgram::wait_node(void *stream, unsigned index, bool acquire) {
+-    unsigned off = acquire ? 0 : calls[index].cols ? 1 : 2;
+-    hipBatchMemOpNodeParams params{static_cast<hipCtx_t>(context),off == 1 ? 2u : 1u,
+-                                   memops->ops[index]+off,0};
++// One op per node: the ops of a batch node carry no ordering against each
++// other, so the ready doorbell must never share a node with the wait it
++// unblocks, or the host could wait for a write the GPU never reaches.
++bool CpProgram::wait_node(void *stream, unsigned index, unsigned op) {
++    hipBatchMemOpNodeParams params{static_cast<hipCtx_t>(context),1u,
++                                   memops->ops[index]+op,0};
+     auto s = static_cast<hipStream_t>(stream);
+     hipStreamCaptureStatus status;
+     hipGraph_t graph;
+@@ -96,7 +98,7 @@
+ hm_engine_status_t CpProgram::wait_engram(Engine &e, int layer, const uint64_t **guard) {
+     if (cursor >= kCpOps || calls[cursor].engram != layer) return HM_ENGINE_E_PROTOCOL;
+     *guard = calls[cursor].done;
+-    return wait_node(e.stream,cursor++,false) ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++    return wait_node(e.stream,cursor++,2) ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+ 
+ hm_engine_status_t CpProgram::reduce(Engine &e, const void *input, uint16_t *output,
+@@ -106,9 +108,10 @@
+     auto &c = calls[i];
+     auto *slot = slots+i;
+     if (!c.cols || c.cols*rows != count || c.fp32 != fp32) return HM_ENGINE_E_PROTOCOL;
+-    if (!wait_node(e.stream,i,true) ||
++    if (!wait_node(e.stream,i,0) ||
+         !ops::cp_transfer(slot,c.acquired,input,nullptr,count*(fp32 ? 4 : 2)) ||
+-        !wait_node(e.stream,i,false) ||
++        !wait_node(e.stream,i,1) ||
++        !wait_node(e.stream,i,2) ||
+         !ops::cp_transfer(slot,c.done,nullptr,output,count*2))
+         return HM_ENGINE_E_HIP;
+     return HM_ENGINE_OK;
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -1265,7 +1265,7 @@
+     hm_engine_status_t init();
+     hm_engine_status_t reduce(Engine &e, const void *input, uint16_t *output, unsigned count, bool fp32);
+     hm_engine_status_t wait_engram(Engine &e, int layer, const uint64_t **guard);
+-    bool wait_node(void *stream, unsigned index, bool acquire);
++    bool wait_node(void *stream, unsigned index, unsigned op);
+     hm_engine_status_t replay(Engine &e, unsigned shape, EngramPrefetch::Job &job);
+     hm_engine_status_t progress(Engine &e);
+ };

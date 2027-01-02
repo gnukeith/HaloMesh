@@ -1,0 +1,598 @@
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -61,6 +61,22 @@
+     auto rc = hm_rdma_allgather_bytes(e.fabric.rdma,0,g.offsets,g.bytes,
+                                        g.buffer+g.offsets[e.cfg.rank],g.buffer);
+     return map_t_at(rc,"allgather",g.bytes[e.cfg.rank],0);
++}
++
++// Greedy DSpine2 tail: one-round byte-slice gather of this rank's owned candidate scores.
++// Retires the slot the next collective will use first, so the exchange never overlaps an
++// occupied slot, and hm_rdma_allgather_bytes itself refuses while a collective is in flight.
++hm_engine_status_t dspine2_greedy_gather_bytes(Engine &e,
++                                               const size_t offsets[HM_RDMA_WORLD_SIZE],
++                                               const size_t bytes[HM_RDMA_WORLD_SIZE],
++                                               const void *local_src, void *full_dst) {
++    if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
++    if (!e.pipe) {
++        auto st = retire_next_slot(e);
++        if (st != HM_ENGINE_OK) return st;
++    }
++    auto rc = hm_rdma_allgather_bytes(e.fabric.rdma, 0, offsets, bytes, local_src, full_dst);
++    return map_t_at(rc, "greedy_gather", uint32_t(bytes[e.cfg.rank]), 0);
+ }
+ 
+ bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort,
+--- a/kernels/runtime/src/dspine2.cpp
++++ b/kernels/runtime/src/dspine2.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime_internal.hpp"
+ #include "dspine2_save_batch.hpp"
++#include "dspine2_greedy_tail_engine.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+@@ -1831,9 +1832,16 @@
+         if (1u < target_k[b]) active_mask |= (1u << b);
+     }
+ 
++    // Greedy tail gather state: decided once per engine, never re-decided per step.
++    Dspine2GreedyHeadView &greedy_head = e.dspine2_greedy_head;
++    Dspine2GreedyTailPlan greedy_plan;
++    bool greedy_gather = false;
++    bool greedy_owner = false;
++
+     struct StepAgree {
+         uint32_t active_mask;
+         uint32_t toks[kDspine2Slots];
++        uint32_t greedy_digest; // layout fingerprint, cross-checked on every step
+     };
+     static_assert(sizeof(uint32_t) + sizeof(StepAgree) <= 96u);
+ 
+@@ -1920,6 +1928,12 @@
+     if (tail_id_count > kDspine2MaxTail || size_t(bs) * k_cand > kDspine2MaxScores)
+         return HM_ENGINE_E_CAPACITY;
+     static_assert(kDspine2Pass1TopK <= 1024u && kDspine2Slots <= 16u);
++    // Fallback decided before the tail loop, from replicated data plus the once-per-engine
++    // agreed capability vote.  When false the tail runs the stock dense allreduce unchanged.
++    if (greedy) {
++        if (auto gst = dspine2_greedy_agree_head(e); gst != HM_ENGINE_OK) return gst;
++        greedy_gather = dspine2_greedy_gather_eligible(greedy_head, e, bs, k_cand);
++    }
+     constexpr uint32_t kMaxF32ReduceElems = uint32_t(kRdmaMaxPayload / 4u);
+     const bool compact_cand =
+         e.rdma_zero_copy && !e.pipe && bs <= kDspine2Slots && k_cand == kDspine2Pass1TopK &&
+@@ -1992,61 +2006,81 @@
+                                     h_corr, bs);
+         if (down_out != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
+ 
+-        // 4. Score locally owned Top-1024 candidates directly into mapped RDMA FP32 buffer
+-        //    (zero global atomics, zero D2H copies) and select y_j on host.
++        // 4. Score locally owned Top-1024 candidates and select y_j on host.  Greedy gathers
++        //    only this rank's owned FP32 positions to the owner in original shortlist order;
++        //    sampled keeps the dense allreduce untouched.  No replica, no distributed exp.
+         F32HostReduction score_red;
+-        st = score_red.begin(e, bs * k_cand);
+-        if (st != HM_ENGINE_OK) return st;
++        if (!greedy_gather) {
++            st = score_red.begin(e, bs * k_cand);
++            if (st != HM_ENGINE_OK) return st;
++        }
++        float *local_scores =
++            greedy_gather ? e.dspine2_step_scores_pin : score_red.dest(e.dspine2_cand_vals);
+         if (compact_cand) {
+-            if (!score_red.slot.tx) return HM_ENGINE_E_PROTOCOL;
+-            float *tx = static_cast<float *>(score_red.slot.tx);
+-            std::memset(tx, 0, size_t(bs) * k_cand * sizeof(float));
++            if (!greedy_gather && !score_red.slot.tx) return HM_ENGINE_E_PROTOCOL;
++            std::memset(local_scores, 0, size_t(bs) * k_cand * sizeof(float));
+             if (step_has_invalid[j - 1u]) {
+                 const uint32_t *sids = e.dspine2_step_ids_pin + step_id_off;
+                 for (uint32_t b = 0; b < bs; ++b) {
+                     if (j >= target_k[b]) continue;
+                     for (uint32_t c = 0; c < k_cand; ++c) {
+                         if (sids[size_t(b) * k_cand + c] >= uint32_t(kVocab))
+-                            tx[size_t(b) * k_cand + c] = -INFINITY;
++                            local_scores[size_t(b) * k_cand + c] = -INFINITY;
+                     }
+                 }
+             }
+             std::atomic_thread_fence(std::memory_order_release);
+             st = ops::dspine2_cand_score_shard_compact(
+                 e.w.head, h_corr, e.dspine2_cand_ids + step_compact_off[j - 1u],
+-                step_compact_cnt[j - 1u], k_cand, e.w.head_rows, tx);
++                step_compact_cnt[j - 1u], k_cand, e.w.head_rows, local_scores);
+         } else {
+             st = ops::dspine2_cand_score_shard(e.w.head, h_corr, e.dspine2_cand_ids + step_id_off,
+                                                bs, k_cand, e.w.head_off, e.w.head_rows,
+-                                               score_red.dest(e.dspine2_cand_vals));
+-        }
+-        if (st != HM_ENGINE_OK) return st;
+-        st = score_red.finish(e, e.dspine2_cand_vals, e.dspine2_step_scores_pin);
+-        if (st != HM_ENGINE_OK) return st;
++                                               local_scores);
++        }
++        if (st != HM_ENGINE_OK) return st;
++        if (greedy_gather) {
++            st = dspine2_greedy_gather_step(e, greedy_head, e.dspine2_step_ids_pin + step_id_off,
++                                            bs, k_cand, j, ran_mask, target_k, local_scores,
++                                            e.dspine2_step_scores_pin, greedy_plan, greedy_owner);
++            if (st != HM_ENGINE_OK) return st;
++            if (greedy_owner != (e.cfg.rank == 0u)) return HM_ENGINE_E_PROTOCOL;
++        } else {
++            st = score_red.finish(e, e.dspine2_cand_vals, e.dspine2_step_scores_pin);
++            if (st != HM_ENGINE_OK) return st;
++        }
+ 
+         const uint32_t ran_mask = active_mask;
+         local_agree = {};
+         hm_engine_status_t sel_st = HM_ENGINE_OK;
++        // Only the owner holds the gathered scores, so only the owner decides; the rest adopt
++        // the owner payload through the existing agreement below.
++        const bool owner_decides = !greedy_gather || e.cfg.rank == 0u;
++        local_agree.greedy_digest =
++            greedy_gather ? dspine2_greedy_layout_digest(greedy_plan, greedy_head) : 0u;
+         for (uint32_t b = 0; b < bs; ++b) {
+             if (j >= target_k[b] || !(ran_mask & (1u << b))) continue;
+             auto &seq = *e.slot_seq[batch.slots[b].slot];
+-            uint32_t tok = 0;
+-            double pj = 1.0;
+-            st = dspine2_select_token(e, seq, e.dspine2_step_ids_pin + step_id_off + size_t(b) * k_cand,
+-                                      e.dspine2_step_scores_pin + size_t(b) * k_cand, k_cand,
+-                                      greedy, step, j, greedy ? nullptr : &seq.pending_q_sparse[j],
+-                                      &tok, (greedy && min_cum_prob > 0.0) ? &pj : nullptr);
+-            if (st != HM_ENGINE_OK) {
+-                sel_st = st;
+-                break;
+-            }
+-            local_agree.toks[b] = tok;
++            if (owner_decides) {
++                uint32_t tok = 0;
++                double pj = 1.0;
++                st = dspine2_select_token(
++                    e, seq, e.dspine2_step_ids_pin + step_id_off + size_t(b) * k_cand,
++                    e.dspine2_step_scores_pin + size_t(b) * k_cand, k_cand, greedy, step, j,
++                    greedy ? nullptr : &seq.pending_q_sparse[j], &tok,
++                    (greedy && min_cum_prob > 0.0) ? &pj : nullptr);
++                if (st != HM_ENGINE_OK) {
++                    sel_st = st;
++                    break;
++                }
++                local_agree.toks[b] = tok;
++                step_probs[b] = pj;
++                if (!greedy && j + 1u >= target_k[b]) active_mask &= ~(1u << b);
++            }
+             seq.pending_draft_count = j + 1u;
+             seq.pending_q_deterministic = greedy;
+-            step_probs[b] = pj;
+-            if (!greedy && j + 1u >= target_k[b]) active_mask &= ~(1u << b);
+-        }
+-        if (greedy && sel_st == HM_ENGINE_OK) {
++        }
++        if (greedy && sel_st == HM_ENGINE_OK && owner_decides) {
+             if (min_cum_prob > 0.0) {
+                 dspine2_update_greedy_active(bs, batch, j, step_probs, min_cum_prob, cum_prob,
+                                              active_mask);
+@@ -2067,6 +2101,10 @@
+         for (uint32_t b = 0; b < bs; ++b)
+             if ((ran_mask & (1u << b)) && j + 1u < target_k[b]) allowed |= (1u << b);
+         if (agreed.active_mask & ~allowed) return HM_ENGINE_E_PROTOCOL;
++        // Free cross-check: a rank whose derived layout differs from the owner's would have
++        // gathered a different table, so fail fast before committing any token.
++        if (greedy_gather && agreed.greedy_digest != local_agree.greedy_digest)
++            return HM_ENGINE_E_PROTOCOL;
+         for (uint32_t b = 0; b < bs; ++b) {
+             if (j >= target_k[b] || !(ran_mask & (1u << b))) continue;
+             if (agreed.toks[b] >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -1273,6 +1273,7 @@
+                 const std::atomic<bool> *abort2 = nullptr);
+ 
+ struct AttentionBatch;
++#include "dspine2_greedy_tail.hpp"
+ struct Engine {
+     hm_engine_config_t cfg{};
+     std::string index_path_str;
+@@ -1403,6 +1404,8 @@
+     uint32_t *dspine2_step_ids_pin = nullptr;
+     uint32_t *dspine2_compact_ids_pin = nullptr;
+     float *dspine2_step_scores_pin = nullptr;
++    /* Once-per-engine agreed head shard bounds for the greedy tail gather. */
++    Dspine2GreedyHeadView dspine2_greedy_head;
+     uint16_t *h_bf16_b = nullptr;
+     uint16_t *kv_full = nullptr;
+     uint16_t *qr_full = nullptr;
+@@ -2551,6 +2554,10 @@
+                                       float *full);
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x);
++hm_engine_status_t dspine2_greedy_gather_bytes(Engine &e,
++                                               const size_t offsets[HM_RDMA_WORLD_SIZE],
++                                               const size_t bytes[HM_RDMA_WORLD_SIZE],
++                                               const void *local_src, void *full_dst);
+ hm_engine_status_t allgather_index_chunk(Engine &lane,
+                                          const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                          const size_t bytes[HM_RDMA_WORLD_SIZE],
+--- /dev/null
++++ b/kernels/runtime/src/dspine2_greedy_tail.hpp
+@@ -0,0 +1,211 @@
++// dspine2_greedy_tail.hpp - GREEDY DSpine2 tail: owner-only shortlist gather.
++//
++// Replaces the dense bs*k_cand FP32 score allreduce of the greedy DSpine2 tail with a
++// one-round byte-slice gather of only the candidate positions this rank owns, packed in
++// original (slot-major, candidate-minor) shortlist order, delivered to the owner rank, which
++// rebuilds the stock score vector bit-for-bit and then runs the EXISTING decision.
++//
++// The native sharded head kernel, the sampler, the weights and the precision are untouched.
++// No replica, no distributed exp estimate, no per-step re-decision.
++//
++// Requires, before inclusion: the scalar constants kVocab, kDspine2Slots, kDspine2Pass1TopK and
++// HM_RDMA_WORLD_SIZE, plus hm_engine_status_t.  No Engine dependency, so runtime_internal.hpp
++// may include this to declare the cached head view.  Host-only; no HIP symbols.
++#ifndef HM_RUNTIME_DSPINE2_GREEDY_TAIL_HPP
++#define HM_RUNTIME_DSPINE2_GREEDY_TAIL_HPP
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++namespace hmrt {
++
++// ---- exactness -----------------------------------------------------------------------------
++// transport/src/reduce3.hpp:20-22 pins this operand order so the first NaN wins and an sNaN is
++// quieted with sign and payload preserved; the AVX-512 path pins the same order with an
++// explicit vaddps operand list (reduce3.hpp:62-66).  hm_rdma_reduce3_fp32 documents the
++// canonical rank-major reduction ((p0 + p1) + p2) (halomesh_transport.h:255).
++inline float dspine2_rank_add(float a, float b) { return a != a ? a + a : a + b; }
++
++// Value of stock reduce3 at a position owned by exactly one rank: the two non-owners wrote
++// +0.0f (runtime_ops.hip:4541 for the dense kernel, dspine2.cpp:2004 memset for the compact
++// one), so the shipped sum is this exact expression.  Reproducing it keeps -0.0f -> +0.0f,
++// sNaN -> quieted NaN, and +-inf bit-identical to the allreduce result.
++inline float dspine2_greedy_canonical(float v, uint32_t owner) {
++    const float a = owner == 0u ? v : 0.0f;
++    const float b = owner == 1u ? v : 0.0f;
++    const float c = owner == 2u ? v : 0.0f;
++    return dspine2_rank_add(dspine2_rank_add(a, b), c);
++}
++
++// ---- agreed head view ----------------------------------------------------------------------
++// e.w.head_off / e.w.head_rows come from the model index (loader.cpp:1741-1742), so no rank can
++// derive another rank's bounds.  They are exchanged once per engine and cached here.
++struct Dspine2GreedyHeadView {
++    uint32_t off[HM_RDMA_WORLD_SIZE]{};
++    uint32_t rows[HM_RDMA_WORLD_SIZE]{};
++    bool agreed = false;  // all three shards present, in range, pairwise disjoint
++    bool capable = false; // all three ranks can carry a host-visible byte-slice gather
++    bool valid = false;   // cache populated
++};
++
++// ---- per-step layout -----------------------------------------------------------------------
++struct Dspine2GreedyTailPlan {
++    uint32_t count[HM_RDMA_WORLD_SIZE]{};
++    size_t offsets[HM_RDMA_WORLD_SIZE]{};
++    size_t bytes[HM_RDMA_WORLD_SIZE]{};
++    size_t total_bytes = 0;
++};
++
++inline bool dspine2_greedy_slot_active(uint32_t b, uint32_t j, uint32_t ran_mask,
++                                       const uint8_t *target_k) {
++    return ((ran_mask >> b) & 1u) != 0u && j < target_k[b];
++}
++
++// Disjoint shards, so at most one owner.  Returns -1 for an id no shard owns; stock leaves
++// those at +0.0f and so does the gather fill.
++inline int dspine2_greedy_owner_of(uint32_t id, const uint32_t off[HM_RDMA_WORLD_SIZE],
++                                   const uint32_t rows[HM_RDMA_WORLD_SIZE]) {
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r)
++        if (id >= off[r] && id - off[r] < rows[r]) return int(r);
++    return -1;
++}
++
++// Pure function of replicated state (ids, ran_mask, target_k, agreed shards), so every rank
++// derives the same table without extra communication.  Only slots the call site will read are
++// counted: dspine2.cpp:2033 skips every other slot.
++inline hm_engine_status_t dspine2_greedy_step_counts(const uint32_t *ids, uint32_t bs,
++                                                     uint32_t k_cand, uint32_t j,
++                                                     uint32_t ran_mask, const uint8_t *target_k,
++                                                     const uint32_t off[HM_RDMA_WORLD_SIZE],
++                                                     const uint32_t rows[HM_RDMA_WORLD_SIZE],
++                                                     uint32_t count[HM_RDMA_WORLD_SIZE]) {
++    if (!ids || !target_k || !bs || bs > kDspine2Slots || !k_cand || k_cand > kDspine2Pass1TopK)
++        return HM_ENGINE_E_INVALID;
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) count[r] = 0u;
++    for (uint32_t b = 0; b < bs; ++b) {
++        if (!dspine2_greedy_slot_active(b, j, ran_mask, target_k)) continue;
++        const uint32_t *row = ids + size_t(b) * k_cand;
++        for (uint32_t c = 0; c < k_cand; ++c) {
++            const uint32_t id = row[c];
++            if (id >= uint32_t(kVocab)) continue;
++            const int r = dspine2_greedy_owner_of(id, off, rows);
++            if (r >= 0) ++count[r];
++        }
++    }
++    return HM_ENGINE_OK;
++}
++
++inline void dspine2_greedy_step_offsets(const uint32_t count[HM_RDMA_WORLD_SIZE],
++                                        Dspine2GreedyTailPlan &plan) {
++    size_t cursor = 0;
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        plan.offsets[r] = cursor;
++        plan.bytes[r] = size_t(count[r]) * sizeof(float);
++        cursor += plan.bytes[r];
++    }
++    plan.total_bytes = cursor;
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) plan.count[r] = count[r];
++}
++
++// Pack this rank's owned values in original shortlist order.  Non-finite owned values are
++// carried, not rejected: the kernel wrapper only reports launch errors (runtime_ops.hip:4903),
++// so a non-finite dot reaches the host today and dspine2_select_token skips it (dspine2.cpp:331).
++inline hm_engine_status_t dspine2_greedy_pack(const uint32_t *ids, uint32_t bs, uint32_t k_cand,
++                                              uint32_t j, uint32_t ran_mask,
++                                              const uint8_t *target_k,
++                                              const uint32_t off[HM_RDMA_WORLD_SIZE],
++                                              const uint32_t rows[HM_RDMA_WORLD_SIZE], uint32_t me,
++                                              const float *local_dense, float *dst,
++                                              uint32_t expect_count) {
++    if (!ids || !target_k || !local_dense || (expect_count && !dst)) return HM_ENGINE_E_INVALID;
++    uint32_t n = 0;
++    for (uint32_t b = 0; b < bs; ++b) {
++        if (!dspine2_greedy_slot_active(b, j, ran_mask, target_k)) continue;
++        const uint32_t *row = ids + size_t(b) * k_cand;
++        const float *scores = local_dense + size_t(b) * k_cand;
++        for (uint32_t c = 0; c < k_cand; ++c) {
++            const uint32_t id = row[c];
++            if (id >= uint32_t(kVocab)) continue;
++            if (dspine2_greedy_owner_of(id, off, rows) != int(me)) continue;
++            dst[n++] = scores[c];
++        }
++    }
++    // The plan and the pack traverse identical replicated state; a disagreement means the
++    // replicated view is not replicated.
++    return n == expect_count ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;
++}
++
++// Owner-side rebuild of the stock score vector.  Rows of slots the call site will not read are
++// defined as +0.0f: stock computes them and never uses them.
++inline hm_engine_status_t dspine2_greedy_reconstruct(const uint32_t *ids, uint32_t bs,
++                                                     uint32_t k_cand, uint32_t j,
++                                                     uint32_t ran_mask, const uint8_t *target_k,
++                                                     const uint32_t off[HM_RDMA_WORLD_SIZE],
++                                                     const uint32_t rows[HM_RDMA_WORLD_SIZE],
++                                                     const Dspine2GreedyTailPlan &plan,
++                                                     const void *full, float *out) {
++    if (!ids || !target_k || !out || (plan.total_bytes && !full)) return HM_ENGINE_E_INVALID;
++    const uint8_t *base = static_cast<const uint8_t *>(full);
++    const float *slice[HM_RDMA_WORLD_SIZE];
++    uint32_t used[HM_RDMA_WORLD_SIZE]{};
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r)
++        slice[r] = reinterpret_cast<const float *>(base + plan.offsets[r]);
++    for (uint32_t b = 0; b < bs; ++b) {
++        const bool active = dspine2_greedy_slot_active(b, j, ran_mask, target_k);
++        const uint32_t *row = ids + size_t(b) * k_cand;
++        float *orow = out + size_t(b) * k_cand;
++        for (uint32_t c = 0; c < k_cand; ++c) {
++            const uint32_t id = row[c];
++            if (!active) {
++                orow[c] = 0.0f;
++                continue;
++            }
++            if (id >= uint32_t(kVocab)) {
++                orow[c] = -INFINITY;
++                continue;
++            }
++            const int r = dspine2_greedy_owner_of(id, off, rows);
++            if (r < 0) {
++                orow[c] = 0.0f;
++                continue;
++            }
++            if (used[r] >= plan.count[r]) return HM_ENGINE_E_PROTOCOL;
++            orow[c] = dspine2_greedy_canonical(slice[r][used[r]++], uint32_t(r));
++        }
++    }
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r)
++        if (used[r] != plan.count[r]) return HM_ENGINE_E_PROTOCOL;
++    return HM_ENGINE_OK;
++}
++
++// Layout fingerprint carried in the existing per-step owner agreement payload, so every rank can
++// confirm it derived the same table.  Costs no extra phase: it rides in the 96-byte inline
++// message that already carries the owner's decision (dspine2.cpp:2064).
++// The shard bounds are part of the fingerprint on purpose: two ranks that disagree about which
++// positions a shard owns can still agree on every slice length, and only the mapping separates
++// them.  Without it a permuted ownership would gather silently into the wrong positions.
++inline uint32_t dspine2_greedy_layout_digest(const Dspine2GreedyTailPlan &plan,
++                                             const Dspine2GreedyHeadView &view) {
++    uint32_t h = 2166136261u;
++    auto mix = [&h](uint32_t v) {
++        h ^= v;
++        h *= 16777619u;
++    };
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        mix(plan.count[r]);
++        mix(uint32_t(plan.offsets[r]));
++        mix(view.off[r]);
++        mix(view.rows[r]);
++    }
++    mix(uint32_t(plan.total_bytes));
++    return h;
++}
++
++}  // namespace hmrt
++
++#endif  // HM_RUNTIME_DSPINE2_GREEDY_TAIL_HPP
+--- /dev/null
++++ b/kernels/runtime/src/dspine2_greedy_tail_engine.hpp
+@@ -0,0 +1,165 @@
++#ifndef HM_RUNTIME_DSPINE2_GREEDY_TAIL_ENGINE_HPP
++#define HM_RUNTIME_DSPINE2_GREEDY_TAIL_ENGINE_HPP
++
++// dspine2_greedy_tail_engine.hpp - Engine-coupled half of the greedy DSpine2 tail gather.
++// Requires runtime_internal.hpp (Engine, exchange_inline, kRdmaMaxPayload, kDspine2MaxScores)
++// and the declaration of dspine2_greedy_gather_bytes().  Host-only; no HIP symbols.
++
++#include "dspine2_greedy_tail.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace hmrt {
++// ---- once-per-engine agreement ---------------------------------------------------------------
++// The head shard bounds are per-rank model-index data, so they are exchanged exactly once and
++// cached.  A rank whose capability later disagrees with the cached vote would desynchronise the
++// collective choice, so that is a hard protocol error rather than a silent fallback.
++constexpr uint32_t kDspine2GreedyTag = 0x59474d31u;
++
++struct Dspine2GreedyVote {
++    uint32_t tag;
++    uint32_t status;
++    uint32_t vote;
++    uint32_t head_off;
++    uint32_t head_rows;
++};
++static_assert(sizeof(Dspine2GreedyVote) == 20u &&
++              sizeof(Dspine2GreedyVote) <= HM_RDMA_INLINE_MAX_BYTES);
++
++inline bool dspine2_greedy_capable(const Engine &e) {
++    return e.fabric.connected && e.rdma_zero_copy && !e.pipe && e.dspine2_step_scores_pin &&
++           e.w.head_rows > 0u && e.cfg.rank < HM_RDMA_WORLD_SIZE;
++}
++
++inline bool dspine2_greedy_partition_ok(const uint32_t off[HM_RDMA_WORLD_SIZE],
++                                        const uint32_t rows[HM_RDMA_WORLD_SIZE]) {
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        if (!rows[r] || off[r] > uint32_t(kVocab) || rows[r] > uint32_t(kVocab) - off[r])
++            return false;
++        for (uint32_t s = r + 1u; s < HM_RDMA_WORLD_SIZE; ++s) {
++            const uint64_t a0 = off[r], a1 = uint64_t(off[r]) + rows[r];
++            const uint64_t b0 = off[s], b1 = uint64_t(off[s]) + rows[s];
++            if (a0 < b1 && b0 < a1) return false; // overlap: stock would sum two contributions
++        }
++    }
++    return true;
++}
++
++inline hm_engine_status_t dspine2_greedy_agree_head(Engine &e) {
++    Dspine2GreedyHeadView &view = e.dspine2_greedy_head;
++    if (view.valid) {
++        if (view.capable != dspine2_greedy_capable(e)) return HM_ENGINE_E_PROTOCOL;
++        return HM_ENGINE_OK;
++    }
++    view = Dspine2GreedyHeadView{};
++    if (!e.fabric.connected) {
++        view.valid = true; // single rank: gather is impossible, stock path runs unchanged
++        return HM_ENGINE_OK;
++    }
++    if (e.cfg.rank >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_INVALID;
++    Dspine2GreedyVote local{kDspine2GreedyTag, uint32_t(HM_ENGINE_OK),
++                            dspine2_greedy_capable(e) ? 1u : 0u, e.w.head_off, e.w.head_rows};
++    hm_rdma_inline_exchange_t ex{};
++    ex.length = uint32_t(sizeof(local));
++    std::memcpy(ex.local, &local, sizeof(local));
++    const hm_engine_status_t st = exchange_inline(e, ex, 0);
++    if (st != HM_ENGINE_OK) return st;
++
++    Dspine2GreedyVote peers[HM_RDMA_WORLD_SIZE]{};
++    peers[e.cfg.rank] = local;
++    uint32_t links_seen = 0;
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        if (r == e.cfg.rank) continue;
++        const int link = e.fabric.peer_link[r];
++        if (link < 0 || unsigned(link) >= HM_RDMA_LINKS) return HM_ENGINE_E_PROTOCOL;
++        std::memcpy(&peers[r], ex.peer[link], sizeof(Dspine2GreedyVote));
++        if (peers[r].tag != kDspine2GreedyTag) return HM_ENGINE_E_PROTOCOL;
++        links_seen |= 1u << unsigned(link);
++    }
++    if (links_seen != ((1u << HM_RDMA_LINKS) - 1u)) return HM_ENGINE_E_PROTOCOL;
++
++    uint32_t statuses[HM_RDMA_WORLD_SIZE]{};
++    bool all_capable = true;
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        statuses[r] = peers[r].status;
++        view.off[r] = peers[r].head_off;
++        view.rows[r] = peers[r].head_rows;
++        if (!peers[r].vote) all_capable = false;
++    }
++    std::sort(statuses, statuses + HM_RDMA_WORLD_SIZE);
++    for (uint32_t s : statuses)
++        if (s != uint32_t(HM_ENGINE_OK)) return hm_engine_status_t(s);
++
++    view.agreed = dspine2_greedy_partition_ok(view.off, view.rows);
++    view.capable = all_capable;
++    view.valid = true;
++    return HM_ENGINE_OK;
++}
++
++// ---- step driver ---------------------------------------------------------------------------
++// Decided once per engine by dspine2_greedy_agree_head(); never re-decided per step.
++inline bool dspine2_greedy_gather_eligible(const Dspine2GreedyHeadView &view, const Engine &e,
++                                           uint32_t bs, uint32_t k_cand) {
++    if (!view.valid || !view.agreed || !view.capable) return false;
++    if (!e.fabric.connected || !e.rdma_zero_copy || e.pipe) return false;
++    if (!bs || bs > kDspine2Slots || !k_cand || k_cand > kDspine2Pass1TopK) return false;
++    if (!e.dspine2_step_scores_pin) return false;
++    return true;
++}
++
++// Gather capacity is a pure function of replicated state, so all ranks take the same branch.
++inline bool dspine2_greedy_gather_fits(const Dspine2GreedyTailPlan &plan, uint64_t max_payload) {
++    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r)
++        if (plan.bytes[r] > max_payload) return false;
++    return plan.total_bytes <= max_payload;
++}
++
++inline hm_engine_status_t dspine2_greedy_gather_step(Engine &e, const Dspine2GreedyHeadView &view,
++                                                     const uint32_t *ids, uint32_t bs,
++                                                     uint32_t k_cand, uint32_t j, uint32_t ran_mask,
++                                                     const uint8_t *target_k, float *local_dense,
++                                                     float *out_scores, Dspine2GreedyTailPlan &plan,
++                                                     bool &owner) {
++    owner = false;
++    // Shape first: a malformed call must report E_INVALID, not "not eligible".
++    if (!bs || bs > kDspine2Slots || !k_cand || k_cand > kDspine2Pass1TopK)
++        return HM_ENGINE_E_INVALID;
++    if (e.cfg.rank >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_INVALID;
++    // Defensive: the call site must not enter here when the run-level decision said stock.
++    if (!dspine2_greedy_gather_eligible(view, e, bs, k_cand)) return HM_ENGINE_E_PROTOCOL;
++
++    uint32_t count[HM_RDMA_WORLD_SIZE]{};
++    hm_engine_status_t st =
++        dspine2_greedy_step_counts(ids, bs, k_cand, j, ran_mask, target_k, view.off, view.rows, count);
++    if (st != HM_ENGINE_OK) return st;
++    dspine2_greedy_step_offsets(count, plan);
++    if (!dspine2_greedy_gather_fits(plan, uint64_t(kRdmaMaxPayload))) return HM_ENGINE_E_CAPACITY;
++
++    // Scratch is reused across steps and sized once; no allocation inside the tail loop.
++    static thread_local std::vector<float> full;
++    const size_t need = plan.total_bytes / sizeof(float);
++    if (full.capacity() < need) full.reserve(std::max<size_t>(need, kDspine2MaxScores));
++
++    const uint32_t me = e.cfg.rank;
++    float *mine = plan.bytes[me] ? full.data() + plan.offsets[me] / sizeof(float) : nullptr;
++    st = dspine2_greedy_pack(ids, bs, k_cand, j, ran_mask, target_k, view.off, view.rows, me,
++                             local_dense, mine, count[me]);
++    if (st != HM_ENGINE_OK) return st;
++
++    st = dspine2_greedy_gather_bytes(e, plan.offsets, plan.bytes, mine, full.data());
++    if (st != HM_ENGINE_OK) return st;
++
++    if (me != 0u) return HM_ENGINE_OK; // only the owner reads the scores
++    owner = true;
++    return dspine2_greedy_reconstruct(ids, bs, k_cand, j, ran_mask, target_k, view.off, view.rows,
++                                      plan, full.data(), out_scores);
++}
++
++}  // namespace hmrt
++
++#endif  // HM_RUNTIME_DSPINE2_GREEDY_TAIL_ENGINE_HPP

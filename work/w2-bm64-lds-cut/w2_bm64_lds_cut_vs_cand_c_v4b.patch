@@ -1,0 +1,163 @@
+--- a/kernels/hip/linear.hip
++++ b/kernels/hip/linear.hip
+@@ -1793,6 +1793,149 @@
+         }
+     }
+ }
++struct W2Stage {
++    BfTile<64> data;
++    float scale[64];
++};
++struct W2Act {
++    BfTile<64> data;
++    float scale[2][32];
++};
++static_assert(sizeof(W2Stage) == 64 * 68);
++static_assert(sizeof(W2Act) == 64 * 68);
++// XOR the low row/column bits by the stage index so three 4,352 B stages
++// keep the stock padding bank pattern with zero padding bytes.
++__device__ __forceinline__ unsigned w2_scale_row(unsigned c, unsigned b) {
++    return c ^ (8u * b);
++}
++__device__ __forceinline__ void w2_put(W2Stage &w, unsigned c, unsigned half, Fragment f, unsigned b) {
++    auto v = __builtin_bit_cast(BfTile<64>::Halves, f);
++    w.data.strip[2 * half][strip_row(c, 2 * half) ^ (2u * b)] = v.lo;
++    w.data.strip[2 * half + 1][strip_row(c, 2 * half + 1) ^ (2u * b)] = v.hi;
++}
++__device__ __forceinline__ void w2_put_act(W2Act &a, unsigned row, unsigned strip, Eight v,
++                                            unsigned b) {
++    a.data.strip[strip][strip_row(row, strip) ^ (2u * b)] = v;
++}
++__device__ __forceinline__ Fragment w2_get(const BfTile<64> &d, unsigned r, unsigned half,
++                                            unsigned b) {
++    unsigned j = 2 * half;
++    BfTile<64>::Halves v{d.strip[j][strip_row(r, j) ^ (2u * b)],
++                         d.strip[j + 1][strip_row(r, j + 1) ^ (2u * b)]};
++    return __builtin_bit_cast(Fragment, v);
++}
++// Routed W2 BM64: 3 K32 stages match K=768 (24 blocks) with 26,112 B LDS
++// (5 CTAs/WGP, 10 waves/SIMD) and only 15 vs 11 barriers per CTA.
++__device__ __forceinline__ void grouped_w2_cut(const auto &p, unsigned *err, unsigned index,
++                                               unsigned start) {
++    GroupedScratch s(p);
++    ExpertTile tile = s.tiles[index];
++    auto w = expert<false>(p, tile.id);
++    unsigned t = threadIdx.x;
++    unsigned lane = t % 16, half = t / 16 % 2, wave = t / 32;
++    unsigned row = t / 4, strip = t % 4;
++    unsigned base = (wave / 2) * 16, bc = (wave % 2) * 32, col = start + bc;
++    unsigned n = p.k, blocks = p.hidden / 32;
++    const hm_bf16 *input = s.mid;
++    const float *scales = s.mid_scale;
++    size_t src = tile.begin + row;
++    if (row < tile.rows) src = p.jobs[src] / 6;
++    constexpr unsigned depth = 3;
++    unsigned wc = t / 4, slot = t % 4;
++    __shared__ W2Act a[depth];
++    __shared__ W2Stage weights[depth];
++    Acc result[2]{};
++    WeightLoad next_w;
++    auto fetch = [&](unsigned z) {
++        if (slot < depth) next_w = fetch_weight<false, 4>(w.w2, start + wc, n, blocks, z);
++    };
++    fetch(0);
++    for (unsigned z = 0; z < blocks; z += depth) {
++        Eight next_x[depth];
++        float next_scale[depth];
++#pragma unroll
++        for (unsigned b = 0; b < depth; ++b) {
++            bool valid = row < tile.rows && z + b < blocks;
++            size_t i = src * blocks + z + b;
++            next_x[b] = valid ? load<Eight>(input + i * 32 + 8 * strip) : Eight{};
++            next_scale[b] = valid ? scales[i] : 0.f;
++        }
++        if (z) sync_lds();
++        if (slot < depth) {
++            auto v = next_w;
++            if constexpr (requires { w.w2.scales.codes; }) {
++                unsigned b = z + slot;
++                size_t i = size_t(start + wc) * blocks + b;
++                if (start + wc < n && b < blocks)
++                    v.code = unpack_scale2(w.w2.scales, i, v.code);
++            }
++            if (v.code == 255) reject(err);
++            weights[slot].scale[w2_scale_row(wc, slot)] = scale(v.code);
++            w2_put(weights[slot], wc, 0, decode_weight<false, true>({v.data.x, v.data.y}, err),
++                   slot);
++            w2_put(weights[slot], wc, 1, decode_weight<false, true>({v.data.z, v.data.w}, err),
++                   slot);
++        }
++        __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++        for (unsigned b = 0; b < depth; ++b) {
++            w2_put_act(a[b], row, strip, next_x[b], b);
++            if (!strip) a[b].scale[row & 1][row >> 1] = next_scale[b];
++        }
++        sync_lds();
++        if (z + depth < blocks) fetch(z + depth);
++        if (base >= tile.rows || col >= n) continue;
++#pragma unroll
++        for (unsigned b = 0; b < depth; ++b) {
++            if (z + b >= blocks) break;
++            auto lo = w2_get(a[b].data, base + lane, 0, b);
++            auto hi = w2_get(a[b].data, base + lane, 1, b);
++            const float *sp = &a[b].scale[half][base >> 1];
++            float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++            Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++            unsigned c0 = bc + lane, c1 = bc + 16 + lane;
++            Acc p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
++                lo, w2_get(weights[b].data, c0, 0, b), Acc{});
++            p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
++                hi, w2_get(weights[b].data, c0, 1, b), p0);
++            Acc p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
++                lo, w2_get(weights[b].data, c1, 0, b), Acc{});
++            p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
++                hi, w2_get(weights[b].data, c1, 1, b), p1);
++            float sw0 = weights[b].scale[w2_scale_row(c0, b)];
++            float sw1 = weights[b].scale[w2_scale_row(c1, b)];
++#pragma unroll
++            for (unsigned i = 0; i < 8; ++i) {
++                p0[i] = __builtin_rintf(p0[i]);
++                p1[i] = __builtin_rintf(p1[i]);
++            }
++            Acc s0, s1;
++#pragma unroll
++            for (unsigned i = 0; i < 8; ++i) {
++                s0[i] = p0[i] * sx[i];
++                s1[i] = p1[i] * sx[i];
++            }
++#pragma unroll
++            for (unsigned i = 0; i < 8; ++i) {
++                result[0][i] = fmaf(s0[i], sw0, result[0][i]);
++                result[1][i] = fmaf(s1[i], sw1, result[1][i]);
++            }
++        }
++    }
++    if (col >= n) return;
++#pragma unroll
++    for (unsigned d = 0; d < 8; ++d) {
++        unsigned r = base + 2 * d + half;
++        __builtin_amdgcn_sched_barrier(0);
++        if (r >= tile.rows) continue;
++        unsigned pos = tile.begin + r;
++        size_t row_base = size_t(p.jobs[pos]) * p.k + col + lane;
++#pragma unroll
++        for (unsigned j = 0; j < 2; ++j)
++            if (col + 16 * j + lane < n)
++                store(s.out, HM_BF16, row_base + 16 * j, result[j][d], err);
++    }
++}
+ template <bool First, bool Shared, unsigned Rows, Panel Layout>
+ __global__ __launch_bounds__((grouped_threads<Rows, Layout>))
+ void grouped_project(auto p, unsigned *err) {
+@@ -1800,7 +1943,9 @@
+     unsigned count = *s.count;
+     if (!count) return;
+     constexpr unsigned bn = grouped_bn<First, Shared, Rows, Layout>;
+-    if constexpr (Shared || Layout == Panel::padded) {
++    if constexpr (!First && !Shared && Rows == 64 && Layout == Panel::padded) {
++        if (blockIdx.y < count) grouped_w2_cut(p, err, blockIdx.y, bn * blockIdx.x);
++    } else if constexpr (Shared || Layout == Panel::padded) {
+         if (Shared || blockIdx.y < count)
+             grouped_tile<First, Shared, Rows, Layout>(p, err, blockIdx.y, bn * blockIdx.x);
+     } else {

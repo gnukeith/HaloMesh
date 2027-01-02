@@ -1,0 +1,393 @@
+--- a/kernels/runtime/src/runtime_internal.hpp	2026-12-30 10:49:29.346678185 +0000
++++ b/kernels/runtime/src/runtime_internal.hpp	2026-12-30 10:50:09.991781318 +0000
+@@ -818,6 +818,11 @@
+ struct Dspine2PrevToks {
+     uint32_t tok[kDspine2Slots]{};
+ };
++// Y09: dense d -> batch row b. Passed to the tail kernels by value so a live-row
++// step needs no staging copy and no new device allocation.
++struct Dspine2RowMap {
++    uint32_t row[kDspine2Slots]{};
++};
+ constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
+     return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
+ }
+@@ -2184,11 +2189,11 @@
+ void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
+                              uint16_t *hn_out, float *rms_base_out, uint32_t bs);
+ void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, Dspine2PrevToks prev_tokens,
+-                           const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
+-                           uint32_t local_inter, uint16_t *act_out, uint32_t bs);
++                           Dspine2RowMap rows, const uint16_t *gh_all, const uint16_t *uh_all,
++                           uint32_t slot, uint32_t local_inter, uint16_t *act_out, uint32_t bs);
+ void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+-                            float tail_scale1, const float *rms_all, uint32_t slot,
+-                            uint16_t *h_corr_out, uint32_t bs);
++                            float tail_scale1, const float *rms_all, Dspine2RowMap rows,
++                            uint32_t slot, uint16_t *h_corr_out, uint32_t bs);
+ void dspine2_gather_head_rows(const TensorRef &w, const uint32_t *global_ids, uint32_t count,
+                               uint32_t row_off, uint16_t *out);
+ void dspine2_unzip_cols(const TensorRef &w, uint32_t col_start, uint32_t cols_out, uint16_t *out);
+--- a/kernels/runtime/src/runtime_ops.hip	2026-12-30 10:49:29.347730896 +0000
++++ b/kernels/runtime/src/runtime_ops.hip	2026-12-30 10:50:24.574010853 +0000
+@@ -4351,10 +4351,14 @@
+ }
+ 
+ __global__ void k_dspine2_tail_step_act(const uint16_t *tail_gu_e_cache,
+-                                        Dspine2PrevToks prev_tokens, const uint16_t *gh_all,
+-                                        const uint16_t *uh_all, uint32_t slot,
+-                                        uint32_t local_inter, uint16_t *act_out, uint32_t *err) {
+-    const unsigned b = blockIdx.x;
++                                        Dspine2PrevToks prev_tokens, Dspine2RowMap rows,
++                                        const uint16_t *gh_all, const uint16_t *uh_all,
++                                        uint32_t slot, uint32_t local_inter,
++                                        uint16_t *act_out, uint32_t *err) {
++    // Y09: dense block index d, canonical batch row b. Inputs are read at b and
++    // the activation is written at d, so a live-row step needs no staging copy.
++    const unsigned d = blockIdx.x;
++    const unsigned b = rows.row[d];
+     const uint32_t tok = prev_tokens.tok[b];
+     if (tok >= uint32_t(kVocab)) {
+         if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
+@@ -4365,7 +4369,7 @@
+     const size_t h_off = (size_t(b) * (kDspine2Block - 1) + slot) * local_inter;
+     const uint16_t *gh = gh_all + h_off;
+     const uint16_t *uh = uh_all + h_off;
+-    uint16_t *dst = act_out + size_t(b) * local_inter;
++    uint16_t *dst = act_out + size_t(d) * local_inter;
+     for (unsigned c = threadIdx.x; c < local_inter; c += 256) {
+         float g = expand(bf16(expand(gh[c]) + expand(ge[c])));
+         float u = expand(bf16(expand(uh[c]) + expand(ue[c])));
+@@ -4374,13 +4378,17 @@
+ }
+ 
+ __global__ void k_dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+-                                         float tail_scale1, const float *rms_all, uint32_t slot,
++                                         float tail_scale1, const float *rms_all,
++                                         Dspine2RowMap rows, uint32_t slot,
+                                          uint16_t *h_corr_out) {
+     __shared__ float sums[8];
+-    const unsigned b = blockIdx.x, t = threadIdx.x;
++    // Y09: h_base and rms_all are read at the canonical row b, the reduced
++    // down_out and the corrected activation are written at the dense row r.
++    // (r, not d: d is the hidden-dimension loop index below.)
++    const unsigned r = blockIdx.x, b = rows.row[r], t = threadIdx.x;
+     const uint16_t *hb = h_base + (size_t(b) * kDspine2Block + slot) * kHidden;
+-    const uint16_t *dn = down_out + size_t(b) * kHidden;
+-    uint16_t *dst = h_corr_out + size_t(b) * kHidden;
++    const uint16_t *dn = down_out + size_t(r) * kHidden;
++    uint16_t *dst = h_corr_out + size_t(r) * kHidden;
+     float ss = 0.f;
+     for (unsigned d = t; d < kHidden; d += 256) {
+         uint16_t m = bf16(expand(hb[d]) + tail_scale1 * expand(dn[d]));
+@@ -4854,18 +4862,18 @@
+             h_base, tail_h_norm_w, hn_out, rms_base_out);
+ }
+ void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, Dspine2PrevToks prev_tokens,
+-                           const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
+-                           uint32_t local_inter, uint16_t *act_out, uint32_t bs) {
++                           Dspine2RowMap rows, const uint16_t *gh_all, const uint16_t *uh_all,
++                           uint32_t slot, uint32_t local_inter, uint16_t *act_out, uint32_t bs) {
+     if (bs && local_inter)
+         k_dspine2_tail_step_act<<<bs, 256, 0, g_stream>>>(
+-            tail_gu_e_cache, prev_tokens, gh_all, uh_all, slot, local_inter, act_out, g_err);
++            tail_gu_e_cache, prev_tokens, rows, gh_all, uh_all, slot, local_inter, act_out, g_err);
+ }
+ void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+-                            float tail_scale1, const float *rms_all, uint32_t slot,
+-                            uint16_t *h_corr_out, uint32_t bs) {
++                            float tail_scale1, const float *rms_all, Dspine2RowMap rows,
++                            uint32_t slot, uint16_t *h_corr_out, uint32_t bs) {
+     if (bs)
+         k_dspine2_tail_rms_align<<<bs, 256, 0, g_stream>>>(
+-            h_base, down_out, tail_scale1, rms_all, slot, h_corr_out);
++            h_base, down_out, tail_scale1, rms_all, rows, slot, h_corr_out);
+ }
+ void dspine2_gather_head_rows(const TensorRef &w, const uint32_t *global_ids, uint32_t count,
+                               uint32_t row_off, uint16_t *out) {
+--- a/kernels/runtime/src/dspine2.cpp	2026-12-30 10:49:29.345626105 +0000
++++ b/kernels/runtime/src/dspine2.cpp	2026-12-30 10:51:42.191328031 +0000
+@@ -1,5 +1,6 @@
+ #include "runtime_internal.hpp"
+ #include "dspine2_save_batch.hpp"
++#include "dspine2_tail_live.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+@@ -8,6 +9,17 @@
+ #include <vector>
+ 
+ namespace hmrt {
++// Y09: the live-row plan header mirrors engine constants; bind them here so a
++// drift in either file fails the build instead of silently resizing a tail step.
++static_assert(dspine2_tail::kBlock == uint32_t(kDspine2Block));
++static_assert(dspine2_tail::kSlots == kDspine2Slots);
++static_assert(dspine2_tail::kPass1TopK == kDspine2Pass1TopK);
++static_assert(dspine2_tail::kHidden == uint32_t(kHidden));
++static_assert(dspine2_tail::kVocab == uint32_t(kVocab));
++static_assert(dspine2_tail::kInlineMax == HM_RDMA_INLINE_MAX_BYTES);
++static_assert(dspine2_tail::kScoreStageFloats == kDspine2MaxScores);
++static_assert(dspine2_tail::kSlots * dspine2_tail::kPass1TopK == kDspine2MaxScores);
++
+ namespace {
+ 
+ constexpr uint32_t kDraftRopeLayer = 28;
+@@ -1831,8 +1843,14 @@
+         if (1u < target_k[b]) active_mask |= (1u << b);
+     }
+ 
++    // Y09: plan_digest pins (bs, target_k), the only inputs every live-row plan
++    // is derived from. A rank whose locally derived plan disagrees with the
++    // owner's returns HM_ENGINE_E_PROTOCOL instead of posting a differently
++    // sized collective. It rides the existing inline exchange: no extra round.
++    const uint32_t plan_digest = dspine2_tail::plan_digest(bs, target_k);
+     struct StepAgree {
+         uint32_t active_mask;
++        uint32_t plan_digest;
+         uint32_t toks[kDspine2Slots];
+     };
+     static_assert(sizeof(uint32_t) + sizeof(StepAgree) <= 96u);
+@@ -1864,9 +1882,13 @@
+         dspine2_update_greedy_active(bs, batch, 0u, step_probs, min_cum_prob, cum_prob,
+                                      active_mask);
+     local_agree.active_mask = active_mask;
++    local_agree.plan_digest = plan_digest;
+     StepAgree agreed = local_agree;
+     st = dspine2_agree_error_and_payload(e, sel0_st, &local_agree, sizeof(local_agree), &agreed);
+     if (st != HM_ENGINE_OK) return st;
++    // Every peer must have derived the same live-row plans before any tail
++    // collective is sized from them. Cheap, exact, and no extra round.
++    if (agreed.plan_digest != plan_digest) return HM_ENGINE_E_PROTOCOL;
+     {
+         uint32_t allowed = 0;
+         for (uint32_t b = 0; b < bs; ++b)
+@@ -1928,23 +1950,40 @@
+         e.w.head_rows <= uint32_t(kVocab) - e.w.head_off;
+     std::array<uint32_t, kDspine2Block> step_compact_off{}, step_compact_cnt{};
+     std::array<bool, kDspine2Block> step_has_invalid{};
++    // Y09: per-step dense live-row plan. It is a pure function of (bs, target_k),
++    // both of which every rank already agrees on, so m and every row index are
++    // identical on every peer. Rows whose planned depth has ended are dropped from
++    // the GEMM, both AllReduces, both per-row kernels and the id staging.
++    // compact_cand == false keeps the original full-bs tail untouched.
++    const bool live_rows = compact_cand && dspine2_tail::kLiveRows;
++    std::array<dspine2_tail::RowPlan, kDspine2Block> step_plan{};
++    for (uint32_t j = 1u; j < eff_max_count; ++j)
++        step_plan[j - 1u] = dspine2_tail::make_plan(
++            bs, live_rows ? dspine2_tail::target_mask(bs, j, target_k)
++                          : dspine2_tail::full_mask(bs));
+     uint32_t compact_total = 0;
+     // Bulk-upload active tail candidate-ID rows once from pinned coherent staging.
+     for (uint32_t j = 1u; j < eff_max_count; ++j) {
+         step_compact_off[j - 1u] = compact_total;
++        const auto &plan = step_plan[j - 1u];
+         for (uint32_t b = 0; b < bs; ++b) {
+             const size_t src_off = (size_t(b) * kDspine2Block + j) * k_cand;
+             const size_t dst_off = (size_t(j - 1u) * bs + b) * k_cand;
+             const uint32_t *ids = e.dspine2_merged_ids_pin + src_off;
+-            std::memcpy(e.dspine2_step_ids_pin + dst_off, ids, k_cand * sizeof(uint32_t));
++            // On the compact path a row with j >= target_k[b] is never read again
++            // (selection, the -inf fixup and the score shard all skip it), so its
++            // staging row may keep stale content from an earlier step.
++            if (!live_rows || j < target_k[b])
++                std::memcpy(e.dspine2_step_ids_pin + dst_off, ids, k_cand * sizeof(uint32_t));
+             if (compact_cand && j < target_k[b]) {
++                const uint32_t row = live_rows ? plan.dense[b] : b;
+                 for (uint32_t c = 0; c < k_cand; ++c) {
+                     const uint32_t gid = ids[c];
+                     if (gid >= uint32_t(kVocab)) {
+                         step_has_invalid[j - 1u] = true;
+                     } else if (gid >= e.w.head_off && gid < e.w.head_off + e.w.head_rows) {
+                         e.dspine2_compact_ids_pin[compact_total++] =
+-                            (gid - e.w.head_off) | (c << 16) | (b << 26);
++                            (gid - e.w.head_off) | (c << 16) | (row << 26);
+                     }
+                 }
+             }
+@@ -1970,44 +2009,53 @@
+ 
+         const size_t step_id_off = size_t(j - 1u) * bs * k_cand;
+ 
++        // Y09: this step's dense live rows. The plan is static in j and was agreed
++        // before the loop through plan_digest, so m and every row index match on
++        // every peer. Rows outside the plan are dead for this and all later steps.
++        const auto &plan = step_plan[j - 1u];
++        const uint32_t m = plan.count;
++        if (!m) return HM_ENGINE_E_PROTOCOL;
++        Dspine2RowMap row_map{};
++        for (uint32_t r = 0; r < m; ++r) row_map.row[r] = plan.row[r];
++
+         // 1. Lookup precomputed GU_e[prev_tok] + add hoisted GU_h + unclipped SwiGLU (by-value toks).
+-        ops::dspine2_tail_step_act(d.tail_gu_e_cache, prev_toks, e.dspine2_tail_gh,
+-                                   e.dspine2_tail_uh, j - 1u, local_inter, act_buf, bs);
++        ops::dspine2_tail_step_act(d.tail_gu_e_cache, prev_toks, row_map, e.dspine2_tail_gh,
++                                   e.dspine2_tail_uh, j - 1u, local_inter, act_buf, m);
+ 
+         // 2. Column-sharded tail_down_proj (MALL-cached normal loads) + 1 FP32 AllReduce.
+         const uint16_t *down_out = nullptr;
+         {
+             OutputReduction reduction;
+-            st = reduction.begin(e, bs * kHidden, true);
++            st = reduction.begin(e, m * kHidden, true);
+             if (st != HM_ENGINE_OK) return st;
+             float *local = reduction.dest(e.tmp_f32);
+-            st = linear_bf16_to_f32_cached(e, act_buf, d.tail_down_proj, bs, local);
++            st = linear_bf16_to_f32_cached(e, act_buf, d.tail_down_proj, m, local);
+             if (st != HM_ENGINE_OK) return st;
+             st = reduction.finish(e, local, e.attn_out_x, &down_out);
+             if (st != HM_ENGINE_OK) return st;
+         }
+ 
+         // 3. Residual + exact FP32 RMS alignment.
+-        ops::dspine2_tail_rms_align(e.x_norm, down_out, d.ctrl_tail_scale1, e.dspine2_tail_rms, j,
+-                                    h_corr, bs);
++        ops::dspine2_tail_rms_align(e.x_norm, down_out, d.ctrl_tail_scale1, e.dspine2_tail_rms,
++                                    row_map, j, h_corr, m);
+         if (down_out != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
+ 
+         // 4. Score locally owned Top-1024 candidates directly into mapped RDMA FP32 buffer
+         //    (zero global atomics, zero D2H copies) and select y_j on host.
+         F32HostReduction score_red;
+-        st = score_red.begin(e, bs * k_cand);
++        st = score_red.begin(e, m * k_cand);
+         if (st != HM_ENGINE_OK) return st;
+         if (compact_cand) {
+             if (!score_red.slot.tx) return HM_ENGINE_E_PROTOCOL;
+             float *tx = static_cast<float *>(score_red.slot.tx);
+-            std::memset(tx, 0, size_t(bs) * k_cand * sizeof(float));
++            std::memset(tx, 0, size_t(m) * k_cand * sizeof(float));
+             if (step_has_invalid[j - 1u]) {
+                 const uint32_t *sids = e.dspine2_step_ids_pin + step_id_off;
+-                for (uint32_t b = 0; b < bs; ++b) {
+-                    if (j >= target_k[b]) continue;
++                for (uint32_t r = 0; r < m; ++r) {
++                    const uint32_t b = row_map.row[r];
+                     for (uint32_t c = 0; c < k_cand; ++c) {
+                         if (sids[size_t(b) * k_cand + c] >= uint32_t(kVocab))
+-                            tx[size_t(b) * k_cand + c] = -INFINITY;
++                            tx[size_t(r) * k_cand + c] = -INFINITY;
+                     }
+                 }
+             }
+@@ -2027,13 +2075,16 @@
+         const uint32_t ran_mask = active_mask;
+         local_agree = {};
+         hm_engine_status_t sel_st = HM_ENGINE_OK;
+-        for (uint32_t b = 0; b < bs; ++b) {
++        // Y09: iterate dense rows. plan.row is ascending in b, so the visit order,
++        // the first-error break and every RNG draw sequence are the original ones.
++        for (uint32_t r = 0; r < m; ++r) {
++            const uint32_t b = row_map.row[r];
+             if (j >= target_k[b] || !(ran_mask & (1u << b))) continue;
+             auto &seq = *e.slot_seq[batch.slots[b].slot];
+             uint32_t tok = 0;
+             double pj = 1.0;
+             st = dspine2_select_token(e, seq, e.dspine2_step_ids_pin + step_id_off + size_t(b) * k_cand,
+-                                      e.dspine2_step_scores_pin + size_t(b) * k_cand, k_cand,
++                                      e.dspine2_step_scores_pin + size_t(r) * k_cand, k_cand,
+                                       greedy, step, j, greedy ? nullptr : &seq.pending_q_sparse[j],
+                                       &tok, (greedy && min_cum_prob > 0.0) ? &pj : nullptr);
+             if (st != HM_ENGINE_OK) {
+@@ -2056,6 +2107,7 @@
+             }
+         }
+         local_agree.active_mask = active_mask;
++        local_agree.plan_digest = plan_digest;
+         agreed = local_agree;
+         // In sampled mode, rank (j % 3) owns both sampling draft j and verifying row j
+         // in cyclic_verify_exchange so the verifier always uses the exact same sparse Q.
+@@ -2063,6 +2115,7 @@
+         st = dspine2_agree_error_and_payload(e, sel_st, &local_agree, sizeof(local_agree), &agreed,
+                                              step_owner);
+         if (st != HM_ENGINE_OK) return st;
++        if (agreed.plan_digest != plan_digest) return HM_ENGINE_E_PROTOCOL;
+         uint32_t allowed = 0;
+         for (uint32_t b = 0; b < bs; ++b)
+             if ((ran_mask & (1u << b)) && j + 1u < target_k[b]) allowed |= (1u << b);
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ b/kernels/runtime/src/dspine2_tail_live.hpp	2026-12-30 11:07:47.444654924 +0000
+@@ -0,0 +1,84 @@
++// dspine2_tail_live.hpp -- Y09: exact live-row plan for the DSpine2 serial tail.
++//
++// Pure host C++ (no HIP, no RDMA, no allocation, no I/O, no synchronization).
++// Every constant is mirrored from reference-v8 and static_asserted at the include
++// site in dspine2.cpp, so this header cannot drift from the engine.
++//
++// The plan is a pure function of (bs, target_k). It never inspects a token, a
++// score or a random draw; it only says which batch rows a tail step still needs.
++// Ordering is ascending in b, so every loop order, tie-break and RNG draw
++// sequence of the original loop is preserved exactly.
++#ifndef HM_DSPINE2_TAIL_LIVE_HPP
++#define HM_DSPINE2_TAIL_LIVE_HPP
++
++#include <cstdint>
++
++namespace hmrt {
++namespace dspine2_tail {
++
++// ---------------------------------------------------------------- constants
++// runtime_internal.hpp:36,71,83,85,90 ; collectives.cpp:16 ; halomesh_transport.h
++constexpr uint32_t kBlock = 8u;          // kDspine2Block
++constexpr uint32_t kSlots = 16u;         // kDspine2Slots
++constexpr uint32_t kPass1TopK = 1024u;   // kDspine2Pass1TopK
++constexpr uint32_t kHidden = 5120u;      // kHidden
++constexpr uint32_t kVocab = 129280u;     // kVocab
++constexpr uint32_t kInlineMax = 96u;     // HM_RDMA_INLINE_MAX_BYTES
++constexpr uint32_t kScoreStageFloats = 16384u;  // kDspine2MaxScores
++
++// Compile-time A/B switch. false restores the original full-bs tail exactly:
++// every plan becomes the identity over all bs rows and every dense index is b.
++constexpr bool kLiveRows = true;
++
++struct RowPlan {
++    uint32_t row[kSlots];    // dense d -> batch row b
++    uint32_t dense[kSlots];  // batch row b -> dense d, UINT32_MAX when not live
++    uint32_t count;
++    uint32_t mask;
++};
++
++inline uint32_t full_mask(uint32_t bs) {
++    return bs >= 32u ? ~0u : ((1u << bs) - 1u);
++}
++
++// Rows whose planned depth still exceeds step j. target_k is the agreed
++// Pass-1 prefix length (sampled) or the batch draft count (greedy).
++inline uint32_t target_mask(uint32_t bs, uint32_t j, const uint8_t *target_k) {
++    uint32_t m = 0;
++    for (uint32_t b = 0; b < bs; ++b)
++        if (j < target_k[b]) m |= (1u << b);
++    return m;
++}
++
++inline RowPlan make_plan(uint32_t bs, uint32_t mask) {
++    RowPlan p{};
++    p.count = 0;
++    p.mask = mask;
++    for (uint32_t b = 0; b < kSlots; ++b) p.dense[b] = UINT32_MAX;
++    for (uint32_t b = 0; b < bs && b < kSlots; ++b) {
++        if (!(mask & (1u << b))) continue;
++        p.dense[b] = p.count;
++        p.row[p.count++] = b;
++    }
++    return p;
++}
++
++// FNV-1a over exactly the inputs that determine every plan: bs and target_k.
++// Equal digests therefore prove equal membership on every peer for every step.
++inline uint32_t plan_digest(uint32_t bs, const uint8_t *target_k) {
++    uint32_t h = 2166136261u;
++    auto mix = [&](uint32_t v) {
++        for (int s = 0; s < 32; s += 8) {
++            h ^= (v >> s) & 0xffu;
++            h *= 16777619u;
++        }
++    };
++    mix(bs);
++    for (uint32_t b = 0; b < kSlots; ++b) mix(b < bs ? uint32_t(target_k[b]) : 0u);
++    return h;
++}
++
++}  // namespace dspine2_tail
++}  // namespace hmrt
++
++#endif  // HM_DSPINE2_TAIL_LIVE_HPP

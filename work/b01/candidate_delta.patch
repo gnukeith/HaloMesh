@@ -1,0 +1,58 @@
+--- a/control-plane/src/ffi.rs
++++ b/control-plane/src/ffi.rs
+@@ -3916,6 +3916,13 @@
+             }
+         };
+         let n_decodes = self.decode_indices.len();
++        // B01 A: a pure decode step must advance every decode window. Without
++        // this, a pure decode step that follows a mixed step carries a different
++        // step id from the last begin_step, so record_if_active is a no-op and
++        // the adaptive path cannot observe its own late replacements.
++        for &index in &self.decode_indices {
++            active[index].window.begin_step(step_id);
++        }
+         self.batch.reset(step_id, n_decodes, n_decodes);
+         self.batch.batch.n_slots = n_decodes as u32;
+         self.batch.batch.n_inline_tokens = n_decodes as u32;
+@@ -4231,6 +4238,11 @@
+                 (target, chunk)
+             }
+         } else {
++            // B01 A: advance the decode windows on every mixed step, not only
++            // when an adaptive primary exists.
++            for &i in &self.decode_indices {
++                active[i].window.begin_step(self.next_step_id);
++            }
+             let seq = &active[chosen];
+             let remaining = seq.total.saturating_sub(seq.prefill_offset);
+             // Keep ring room for every decode slot token in the same staging call.
+@@ -4399,7 +4411,8 @@
+                 true,
+             );
+             self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
+-            if cold.is_some() && active[seq_index].terminal.is_none() {
++            // B01 A: record regardless of whether an adaptive primary exists.
++            if active[seq_index].terminal.is_none() {
+                 active[seq_index].window.record(Instant::now(), step_tokens);
+             }
+         }
+@@ -4434,7 +4447,10 @@
+         // to the decode-mixed latency budget. Enable YOCO late-layer skip for
+         // solo prompts (including when only deferred same-scope waiters are
+         // queued behind this prefill) or when the prompt finishes in one step.
+-        let full_chunk = !has_decode && !active[chosen].prefill_mixed && use_ring;
++        // B01 C (optional): a sequence that entered mixed mode may return to
++        // large solo chunks once no decoder is active. The latch existed to
++        // protect YOCO, so YOCO is additionally gated on prefill_offset == 0.
++        let full_chunk = !has_decode && use_ring;
+         if has_decode {
+             active[chosen].prefill_mixed = true;
+         }
+@@ -4443,6 +4459,7 @@
+             .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
+         let can_yoco = active[chosen].prefill_yoco
+             || (full_chunk
++                && active[chosen].prefill_offset == 0
+                 && active[chosen].job.request.images.is_empty()
+                 && pending_cancels.is_empty()
+                 && active[chosen].terminal.is_none()

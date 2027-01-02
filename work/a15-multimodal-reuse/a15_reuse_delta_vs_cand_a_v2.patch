@@ -1,0 +1,2810 @@
+diff --git a/control-plane/src/ffi.rs b/control-plane/src/ffi.rs
+index f6848c8df4a911acfaa5ef984c6d5b9c9e24752c..d8067d7999e3a57440e21f276377c90e724a5f35 100644
+--- a/control-plane/src/ffi.rs
++++ b/control-plane/src/ffi.rs
+@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
+ use tokio::sync::Notify;
+ 
+ use crate::keys::{AuthContext, KeyStore};
++use crate::prefix::IMAGE_TOKEN_ID;
+ use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+ use crate::session::{
+     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
+@@ -94,6 +95,12 @@ pub const MAX_PREFILL_RING_CHUNK: usize = HM_STEP_PREFILL_RING_TOKENS;
+ /// Live cross-request prefix reuse granularity and minimum prompt length.
+ pub const HM_LIVE_PREFIX_GRANULARITY: u32 = 128;
+ pub const HM_LIVE_PREFIX_MIN_TOKENS: usize = 129;
++pub const HM_CONTEXT_MAX: usize = 1_048_576;
++pub const HM_MAX_REQUEST_IMAGES: usize = 32;
++pub const HM_VISION_MAX_EXPANDED_ROWS: usize = 1024;
++pub const HM_PARKED_FLAG_HAS_IMAGES: u32 = 1;
++pub const HM_PARKED_FLAG_PREFIX_END: u32 = 2;
++pub const HM_PARKED_FLAG_PRUNED_TARGET: u32 = 4;
+ const PREFIX_SCOPE_DOMAIN: &[u8] = b"halomesh-prefix-v1";
+ pub const HM_RUNTIME_ABI_VERSION: u32 = 3;
+ pub const HM_DRAFT_SOURCE_SUFFIX: u32 = 1;
+@@ -353,6 +360,35 @@ pub struct HmRuntimeSampleParams {
+     pub flags: u32,
+ }
+ 
++/// C ABI: `hm_runtime_parked_image_t`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct HmRuntimeParkedImage {
++    pub scope_hash: u64,
++    pub image_index: u32,
++    pub n_llm_h: i32,
++    pub n_llm_w: i32,
++    pub policy: u32,
++    pub encoded: u32,
++    pub reserved0: u32,
++    pub vision_key: [u8; 32],
++}
++
++/// C ABI: `hm_runtime_parked_state_t`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct HmRuntimeParkedState {
++    pub scope_hash: u64,
++    pub processed: u32,
++    pub history_end: u32,
++    pub emitted: u32,
++    pub image_count: u32,
++    pub next_image: u32,
++    pub last_token_id: u32,
++    pub flags: u32,
++    pub reserved0: u32,
++}
++
+ /// C ABI: `hm_engine_config_t`.
+ #[repr(C)]
+ pub struct HmEngineConfig {
+@@ -453,6 +489,8 @@ const _: () = assert!(size_of::<HmRuntimeLinkCfg>() == 40);
+ const _: () = assert!(size_of::<HmRuntimeFabricConfig>() == 136);
+ const _: () = assert!(size_of::<HmRuntimeImage>() == 32);
+ const _: () = assert!(size_of::<HmRuntimeSampleParams>() == 40);
++const _: () = assert!(size_of::<HmRuntimeParkedImage>() == 64);
++const _: () = assert!(size_of::<HmRuntimeParkedState>() == 40);
+ const _: () = assert!(size_of::<HmEngineConfig>() == 56);
+ const _: () = assert!(size_of::<HmLoadShardsReq>() == 64);
+ const _: () = assert!(size_of::<HmLoadShardsOut>() == 88);
+@@ -518,6 +556,13 @@ pub type AttachPrefixExFn = unsafe extern "C" fn(
+     out_first_diff_page: *mut u32,
+     out_system_tools_page: *mut u32,
+ ) -> c_int;
++pub type HmGetParkedStateFn = unsafe extern "C" fn(
++    engine: *mut c_void,
++    seq_id: u32,
++    out_state: *mut HmRuntimeParkedState,
++    out_images: *mut HmRuntimeParkedImage,
++    image_cap: u32,
++) -> c_int;
+ pub type HmSeedDraftsFn = unsafe extern "C" fn(
+     engine: *mut c_void,
+     seq_id: u32,
+@@ -1323,6 +1368,10 @@ pub trait Backend: Send + Sync {
+     ) -> Result<usize, BackendError> {
+         self.try_purge_sessions(user_id, canonical_scope)
+     }
++
++    /// Best-effort discard of one parked session entry (e.g. after Armor denial
++    /// or post-completion output rejection). Never blocks unrelated tenants.
++    fn discard_parked_session(&self, _key: SessionKey) {}
+ }
+ 
+ struct Job {
+@@ -1341,6 +1390,10 @@ impl Job {
+             .as_ref()
+             .is_none_or(|gate| gate.keys.dispatch_gate(&gate.auth, self.request.user_id))
+     }
++
++    fn owner_key_id(&self) -> Option<u64> {
++        self.gate.as_ref().map(|gate| gate.auth.key_id)
++    }
+ }
+ 
+ fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked: bool) {
+@@ -1363,6 +1416,9 @@ enum QueueControl {
+         token: u64,
+         ack: std::sync::mpsc::Sender<Result<usize, (usize, BackendError)>>,
+     },
++    DiscardSession {
++        key: SessionKey,
++    },
+ }
+ 
+ static LIVE_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+@@ -1485,9 +1541,10 @@ impl JobQueue {
+         let Some(seq) = next_live_event_seq() else {
+             return Err(control);
+         };
+-        let QueueControl::PurgeUser { user_id, token, .. } = &mut control;
+-        *token = state.assign_token(*user_id, *token);
+-        *state.blocked_users.entry(*user_id).or_insert(0) += 1;
++        if let QueueControl::PurgeUser { user_id, token, .. } = &mut control {
++            *token = state.assign_token(*user_id, *token);
++            *state.blocked_users.entry(*user_id).or_insert(0) += 1;
++        }
+         state.controls.push_back((control, seq));
+         self.cv.notify_one();
+         Ok(())
+@@ -1522,6 +1579,9 @@ impl JobQueue {
+         F: FnMut(&Job) -> bool,
+     {
+         let mut state = self.lock();
++        if !state.controls.is_empty() {
++            return None;
++        }
+         let idx = state
+             .pending
+             .iter()
+@@ -1559,6 +1619,7 @@ impl JobQueue {
+                     state.finish_purge(user_id, token, false);
+                     let _ = ack.send(Err((0, BackendError::Unavailable)));
+                 }
++                QueueControl::DiscardSession { .. } => {}
+             }
+         }
+         jobs
+@@ -1589,6 +1650,7 @@ impl JobQueue {
+                 QueueControl::PurgeUser { ack, .. } => {
+                     let _ = ack.send(Err((0, BackendError::Unavailable)));
+                 }
++                QueueControl::DiscardSession { .. } => {}
+             }
+         }
+         state.blocked_users.clear();
+@@ -1817,6 +1879,7 @@ pub struct FfiBackend {
+     ext: FfiExtensions,
+     attach_prefix_ex: Option<AttachPrefixExFn>,
+     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
++    get_parked_state: Option<HmGetParkedStateFn>,
+     purge_scope: Option<HmPurgeScopeFn>,
+     engine_health: Option<HmEngineHealthFn>,
+     destroy: Option<HmEngineDestroyFn>,
+@@ -1899,6 +1962,7 @@ impl FfiBackend {
+             ext: FfiExtensions::default(),
+             attach_prefix_ex: None,
+             set_seq_images_scoped: None,
++            get_parked_state: None,
+             purge_scope: None,
+             engine_health: None,
+             destroy: None,
+@@ -1954,6 +2018,12 @@ impl FfiBackend {
+         self
+     }
+ 
++    /// Register the optional parked-state query required for multimodal parked reuse.
++    pub fn with_get_parked_state(mut self, get_parked_state: HmGetParkedStateFn) -> Self {
++        self.get_parked_state = Some(get_parked_state);
++        self
++    }
++
+     /// Register the mandatory admin revoke-scope callback (cancels + scrubs all ranks).
+     pub fn with_revoke_scope(mut self, revoke_scope: HmRevokeScopeFn) -> Self {
+         self.purge_scope = Some(revoke_scope);
+@@ -2061,6 +2131,7 @@ impl FfiBackend {
+             ext: self.ext,
+             attach_prefix_ex: self.attach_prefix_ex,
+             set_seq_images_scoped: self.set_seq_images_scoped,
++            get_parked_state: self.get_parked_state,
+             purge_scope: self.purge_scope,
+             engine_health: self.engine_health,
+             eos_token_id: self.eos_token_id,
+@@ -2167,6 +2238,7 @@ struct WorkerConfig {
+     ext: FfiExtensions,
+     attach_prefix_ex: Option<AttachPrefixExFn>,
+     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
++    get_parked_state: Option<HmGetParkedStateFn>,
+     purge_scope: Option<HmPurgeScopeFn>,
+     engine_health: Option<HmEngineHealthFn>,
+     eos_token_id: u32,
+@@ -2202,6 +2274,7 @@ struct ActiveSeq {
+     emitted_base: u64,
+     cancel: Arc<AtomicBool>,
+     prefix_tokens: usize,
++    expanded_extra: usize,
+     total: usize,
+     gen_start: u32,
+     input_len: usize,
+@@ -2290,17 +2363,135 @@ impl PendingCancel {
+     }
+ }
+ 
++fn zeroize_bytes(buf: &mut [u8]) {
++    for byte in buf {
++        // SAFETY: `byte` is a valid exclusive mutable reference to an initialized byte.
++        unsafe { std::ptr::write_volatile(byte, 0) };
++    }
++    std::sync::atomic::compiler_fence(Ordering::SeqCst);
++}
++
++fn sha256_bytes(data: &[u8]) -> [u8; 32] {
++    let mut hasher = Sha256::new();
++    hasher.update(data);
++    hasher.finalize().into()
++}
++
++fn image_meta_digest(media_type: &str, detail: Option<&str>) -> [u8; 32] {
++    let mut hasher = blake3::Hasher::new();
++    hasher.update(b"hm-parked-image-meta-v1");
++    hasher.update(&(media_type.len() as u64).to_le_bytes());
++    hasher.update(media_type.as_bytes());
++    match detail {
++        Some(value) => {
++            hasher.update(&[1u8]);
++            hasher.update(&(value.len() as u64).to_le_bytes());
++            hasher.update(value.as_bytes());
++        }
++        None => {
++            hasher.update(&[0u8]);
++        }
++    }
++    *hasher.finalize().as_bytes()
++}
++
++fn expanded_rows_for(n_llm_h: i32, n_llm_w: i32) -> Option<usize> {
++    if n_llm_h <= 0 || n_llm_w <= 0 {
++        return None;
++    }
++    let h = usize::try_from(n_llm_h).ok()?;
++    let w = usize::try_from(n_llm_w).ok()?;
++    let rows = h.checked_mul(w)?.checked_add(h)?.checked_add(2)?;
++    (rows <= HM_VISION_MAX_EXPANDED_ROWS).then_some(rows)
++}
++
++fn sum_expanded_extra(images: &[ParkedImageMeta]) -> Option<usize> {
++    let mut total = 0usize;
++    for image in images {
++        let rows = expanded_rows_for(image.n_llm_h, image.n_llm_w)?;
++        total = total.checked_add(rows.checked_sub(1)?)?;
++    }
++    Some(total)
++}
++
++struct ParkedImageMeta {
++    token_pos: usize,
++    byte_len: usize,
++    blake3_digest: [u8; 32],
++    sha256_digest: [u8; 32],
++    meta_digest: [u8; 32],
++    vision_key: [u8; 32],
++    image_index: u32,
++    vision_policy: u32,
++    n_llm_h: i32,
++    n_llm_w: i32,
++}
++
++impl ParkedImageMeta {
++    fn scrub(&mut self) {
++        zeroize_bytes(&mut self.blake3_digest);
++        zeroize_bytes(&mut self.sha256_digest);
++        zeroize_bytes(&mut self.meta_digest);
++        zeroize_bytes(&mut self.vision_key);
++        // SAFETY: plain integer fields cleared via write_volatile on eviction/purge/drop.
++        unsafe {
++            std::ptr::write_volatile(&mut self.token_pos, 0);
++            std::ptr::write_volatile(&mut self.byte_len, 0);
++            std::ptr::write_volatile(&mut self.image_index, 0);
++            std::ptr::write_volatile(&mut self.vision_policy, 0);
++            std::ptr::write_volatile(&mut self.n_llm_h, 0);
++            std::ptr::write_volatile(&mut self.n_llm_w, 0);
++        }
++        std::sync::atomic::compiler_fence(Ordering::SeqCst);
++    }
++}
++
++impl Drop for ParkedImageMeta {
++    fn drop(&mut self) {
++        self.scrub();
++    }
++}
++
+ struct ParkedSeq {
+     scope_hash: u64,
++    owner_key_id: Option<u64>,
++    armor_enabled: bool,
+     seq_id: u32,
+     last_pos: u32,
+     total_len: usize,
++    expanded_extra: usize,
++    history_end: usize,
+     emitted_total: u64,
+     state_hash: [u8; 32],
++    images: Vec<ParkedImageMeta>,
+     lease: Option<Arc<AdmissionLease>>,
+     last_used: Instant,
+ }
+ 
++impl ParkedSeq {
++    fn scrub(&mut self) {
++        zeroize_bytes(&mut self.state_hash);
++        self.images.clear();
++        // SAFETY: plain scalar metadata cleared via write_volatile on eviction/purge/drop.
++        unsafe {
++            std::ptr::write_volatile(&mut self.scope_hash, 0);
++            std::ptr::write_volatile(&mut self.owner_key_id, None);
++            std::ptr::write_volatile(&mut self.armor_enabled, false);
++            std::ptr::write_volatile(&mut self.total_len, 0);
++            std::ptr::write_volatile(&mut self.expanded_extra, 0);
++            std::ptr::write_volatile(&mut self.history_end, 0);
++            std::ptr::write_volatile(&mut self.emitted_total, 0);
++        }
++        std::sync::atomic::compiler_fence(Ordering::SeqCst);
++    }
++}
++
++impl Drop for ParkedSeq {
++    fn drop(&mut self) {
++        self.scrub();
++    }
++}
++
+ #[derive(Clone, Copy)]
+ enum StepTiming {
+     None,
+@@ -2381,6 +2572,7 @@ struct EngineWorker {
+     ext: FfiExtensions,
+     attach_prefix_ex: Option<AttachPrefixExFn>,
+     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
++    get_parked_state: Option<HmGetParkedStateFn>,
+     purge_scope: Option<HmPurgeScopeFn>,
+     engine_health: Option<HmEngineHealthFn>,
+     eos_token_id: u32,
+@@ -2417,6 +2609,7 @@ impl EngineWorker {
+             ext: config.ext,
+             attach_prefix_ex: config.attach_prefix_ex,
+             set_seq_images_scoped: config.set_seq_images_scoped,
++            get_parked_state: config.get_parked_state,
+             purge_scope: config.purge_scope,
+             engine_health: config.engine_health,
+             eos_token_id: config.eos_token_id,
+@@ -2650,7 +2843,7 @@ impl EngineWorker {
+         for key in expired {
+             if let Some(entry) = self.parked.remove(&key) {
+                 self.orphan_cancels.push((entry.seq_id, entry.last_pos));
+-                drop(entry.lease);
++                drop(entry);
+             }
+         }
+     }
+@@ -2666,19 +2859,289 @@ impl EngineWorker {
+         for key in keys {
+             if let Some(entry) = self.parked.remove(&key) {
+                 self.orphan_cancels.push((entry.seq_id, entry.last_pos));
+-                drop(entry.lease);
++                drop(entry);
+                 removed += 1;
+             }
+         }
+         removed
+     }
+ 
+-    fn park_seq(&mut self, seq: ActiveSeq, result: BatchResult) {
++    fn discard_parked_key(&mut self, key: &SessionKey) -> bool {
++        if let Some(entry) = self.parked.remove(key) {
++            self.orphan_cancels.push((entry.seq_id, entry.last_pos));
++            drop(entry);
++            true
++        } else {
++            false
++        }
++    }
++
++    fn capture_parked_multimodal(
++        &mut self,
++        seq: &ActiveSeq,
++    ) -> Option<(u32, usize, usize, Vec<ParkedImageMeta>)> {
++        let get_state = self.get_parked_state?;
++        let request = &seq.job.request;
++        if request.scope_hash == 0
++            || request.images.is_empty()
++            || request.images.len() > HM_MAX_REQUEST_IMAGES
++            || seq.session_hasher.is_none()
++        {
++            return None;
++        }
++        let image_count = u32::try_from(request.images.len()).ok()?;
++        let mut token_positions = Vec::with_capacity(request.images.len());
++        for (pos, &token) in request.input_tokens.iter().enumerate() {
++            if token == IMAGE_TOKEN_ID {
++                token_positions.push(pos);
++            }
++        }
++        if token_positions.len() != request.images.len() {
++            return None;
++        }
++        let mut state = HmRuntimeParkedState::default();
++        let mut raw_images = vec![HmRuntimeParkedImage::default(); request.images.len()];
++        // SAFETY: `self.engine.ctx` is owned by this worker thread and both output
++        // buffers live for the duration of this synchronous call.
++        let status = unsafe {
++            get_state(
++                self.engine.ctx,
++                seq.seq_id,
++                &mut state,
++                raw_images.as_mut_ptr(),
++                image_count,
++            )
++        };
++        if status != 0 {
++            if status_is_fatal(status) {
++                self.broken.store(true, Ordering::Release);
++            }
++            return None;
++        }
++        if state.scope_hash != request.scope_hash
++            || (state.flags & HM_PARKED_FLAG_HAS_IMAGES) == 0
++            || (state.flags & (HM_PARKED_FLAG_PREFIX_END | HM_PARKED_FLAG_PRUNED_TARGET)) != 0
++            || state.image_count != image_count
++            || state.next_image != state.image_count
++            || state.emitted == 0
++            || u64::from(state.emitted) != seq.emitted_base.saturating_add(seq.count)
++            || state.processed.checked_add(1) != Some(state.history_end)
++            || state.last_token_id != seq.last_token_id
++            || (state.history_end as usize) > HM_CONTEXT_MAX
++        {
++            return None;
++        }
++        let mut images = Vec::with_capacity(request.images.len());
++        let mut expanded_extra = 0usize;
++        for (index, (req_img, raw)) in request.images.iter().zip(raw_images.iter()).enumerate() {
++            if raw.encoded != 1
++                || raw.scope_hash != request.scope_hash
++                || raw.image_index != index as u32
++                || raw.vision_key == [0u8; 32]
++            {
++                return None;
++            }
++            let rows = expanded_rows_for(raw.n_llm_h, raw.n_llm_w)?;
++            expanded_extra = expanded_extra.checked_add(rows.checked_sub(1)?)?;
++            let blake3_digest = *blake3::hash(&req_img.data).as_bytes();
++            if blake3_digest != req_img.digest {
++                return None;
++            }
++            images.push(ParkedImageMeta {
++                token_pos: token_positions[index],
++                byte_len: req_img.data.len(),
++                blake3_digest,
++                sha256_digest: sha256_bytes(&req_img.data),
++                meta_digest: image_meta_digest(&req_img.media_type, req_img.detail.as_deref()),
++                vision_key: raw.vision_key,
++                image_index: raw.image_index,
++                vision_policy: raw.policy,
++                n_llm_h: raw.n_llm_h,
++                n_llm_w: raw.n_llm_w,
++            });
++        }
++        let total_len = seq
++            .input_len
++            .checked_add(usize::try_from(seq.count).ok()?)?;
++        if total_len.checked_add(expanded_extra) != Some(state.history_end as usize) {
++            return None;
++        }
++        Some((
++            state.processed,
++            state.history_end as usize,
++            expanded_extra,
++            images,
++        ))
++    }
++
++    fn verify_parked_multimodal_runtime(
++        &mut self,
++        parked: &ParkedSeq,
++        request: &BatchRequest,
++    ) -> bool {
++        let Some(get_state) = self.get_parked_state else {
++            return false;
++        };
++        let Ok(image_count) = u32::try_from(parked.images.len()) else {
++            return false;
++        };
++        if image_count == 0 || parked.images.len() > HM_MAX_REQUEST_IMAGES {
++            return false;
++        }
++        let mut state = HmRuntimeParkedState::default();
++        let mut raw_images = vec![HmRuntimeParkedImage::default(); parked.images.len()];
++        // SAFETY: `self.engine.ctx` is owned by this worker thread and both output
++        // buffers live for the duration of this synchronous call.
++        let status = unsafe {
++            get_state(
++                self.engine.ctx,
++                parked.seq_id,
++                &mut state,
++                raw_images.as_mut_ptr(),
++                image_count,
++            )
++        };
++        if status != 0 {
++            if status_is_fatal(status) {
++                self.broken.store(true, Ordering::Release);
++            }
++            return false;
++        }
++        if state.scope_hash != request.scope_hash
++            || (state.flags & HM_PARKED_FLAG_HAS_IMAGES) == 0
++            || (state.flags & (HM_PARKED_FLAG_PREFIX_END | HM_PARKED_FLAG_PRUNED_TARGET)) != 0
++            || state.image_count != image_count
++            || state.next_image != state.image_count
++            || state.processed.checked_add(1) != Some(state.history_end)
++            || state.history_end as usize != parked.history_end
++            || u64::from(state.emitted) != parked.emitted_total
++            || state.last_token_id != request.input_tokens[parked.total_len - 1]
++        {
++            return false;
++        }
++        for (expected, raw) in parked.images.iter().zip(raw_images.iter()) {
++            if raw.encoded != 1
++                || raw.scope_hash != request.scope_hash
++                || raw.image_index != expected.image_index
++                || raw.n_llm_h != expected.n_llm_h
++                || raw.n_llm_w != expected.n_llm_w
++                || raw.policy != expected.vision_policy
++                || raw.vision_key != expected.vision_key
++            {
++                return false;
++            }
++        }
++        true
++    }
++
++    fn parked_matches(
++        &mut self,
++        parked: &ParkedSeq,
++        request: &BatchRequest,
++        owner_key_id: Option<u64>,
++    ) -> bool {
++        let prefix_len = parked.total_len;
++        if parked.scope_hash == 0
++            || parked.scope_hash != request.scope_hash
++            || parked.owner_key_id != owner_key_id
++            || parked.armor_enabled != request.armor_enabled
++            || prefix_len == 0
++            || prefix_len >= request.input_tokens.len()
++        {
++            return false;
++        }
++        if session_state_hash(request.scope_hash, &request.input_tokens[..prefix_len])
++            != parked.state_hash
++        {
++            return false;
++        }
++        if parked.images.is_empty() {
++            return request.images.is_empty()
++                && parked.expanded_extra == 0
++                && !request.input_tokens.contains(&IMAGE_TOKEN_ID);
++        }
++        if request.images.len() != parked.images.len()
++            || request.input_tokens[prefix_len..].contains(&IMAGE_TOKEN_ID)
++        {
++            return false;
++        }
++        let mut seen = 0usize;
++        for (pos, &token) in request.input_tokens[..prefix_len].iter().enumerate() {
++            if token == IMAGE_TOKEN_ID {
++                if seen >= parked.images.len() || parked.images[seen].token_pos != pos {
++                    return false;
++                }
++                seen += 1;
++            }
++        }
++        if seen != parked.images.len() {
++            return false;
++        }
++        for (expected, img) in parked.images.iter().zip(request.images.iter()) {
++            if img.data.len() != expected.byte_len {
++                return false;
++            }
++            let blake3_digest = *blake3::hash(&img.data).as_bytes();
++            if blake3_digest != expected.blake3_digest || img.digest != expected.blake3_digest {
++                return false;
++            }
++            if sha256_bytes(&img.data) != expected.sha256_digest {
++                return false;
++            }
++            if image_meta_digest(&img.media_type, img.detail.as_deref()) != expected.meta_digest {
++                return false;
++            }
++        }
++        let Some(sum_extra) = sum_expanded_extra(&parked.images) else {
++            return false;
++        };
++        if sum_extra != parked.expanded_extra
++            || prefix_len.checked_add(sum_extra) != Some(parked.history_end)
++        {
++            return false;
++        }
++        let Some(expanded_input_len) = request.input_tokens.len().checked_add(sum_extra) else {
++            return false;
++        };
++        if expanded_input_len > HM_CONTEXT_MAX
++            || u32::try_from(expanded_input_len).is_err()
++            || expanded_input_len
++                .checked_add(request.max_tokens as usize)
++                .is_none_or(|total| total > HM_CONTEXT_MAX)
++        {
++            return false;
++        }
++        self.verify_parked_multimodal_runtime(parked, request)
++    }
++
++    fn park_seq(&mut self, mut seq: ActiveSeq, result: BatchResult) -> Option<PendingCancel> {
+         let Some(key) = seq.session_key else {
+             Self::complete(seq.job, Ok(result));
+-            return;
++            return None;
+         };
+         let scope_hash = seq.job.request.scope_hash;
++        let has_images = !seq.job.request.images.is_empty();
++        let (last_pos, history_end, expanded_extra, images) = if has_images {
++            let Some(captured) = self.capture_parked_multimodal(&seq) else {
++                if self.broken.load(Ordering::Acquire) {
++                    Self::complete(seq.job, Ok(result));
++                    return None;
++                }
++                let completion = seq.job.completion.take();
++                let item = PendingCancel {
++                    seq_id: seq.seq_id,
++                    pos: seq.last_pos,
++                    completion,
++                    result: Ok(result),
++                };
++                drop(seq.job);
++                return Some(item);
++            };
++            captured
++        } else {
++            let total_len = seq.input_len.saturating_add(seq.count as usize);
++            (seq.last_pos, total_len, 0usize, Vec::new())
++        };
+         let state_hash = seq
+             .session_hasher
+             .as_ref()
+@@ -2686,13 +3149,14 @@ impl EngineWorker {
+             .unwrap_or([0u8; 32]);
+         let total_len = seq.input_len.saturating_add(seq.count as usize);
+         let emitted_total = seq.emitted_base.saturating_add(seq.count);
+-        let last_pos = seq.last_pos;
++        let owner_key_id = seq.job.owner_key_id();
++        let armor_enabled = seq.job.request.armor_enabled;
+         let lease = seq.job.lease.clone();
+         let job = seq.job;
+         complete_job(job, Ok(result), true);
+         if let Some(old) = self.parked.remove(&key) {
+             self.orphan_cancels.push((old.seq_id, old.last_pos));
+-            drop(old.lease);
++            drop(old);
+         }
+         self.expire_parked();
+         while self.parked.len() >= self.session_max_parked {
+@@ -2706,22 +3170,28 @@ impl EngineWorker {
+             };
+             if let Some(old) = self.parked.remove(&old_key) {
+                 self.orphan_cancels.push((old.seq_id, old.last_pos));
+-                drop(old.lease);
++                drop(old);
+             }
+         }
+         self.parked.insert(
+             key,
+             ParkedSeq {
+                 scope_hash,
++                owner_key_id,
++                armor_enabled,
+                 seq_id: seq.seq_id,
+                 last_pos,
+                 total_len,
++                expanded_extra,
++                history_end,
+                 emitted_total,
+                 state_hash,
++                images,
+                 lease,
+                 last_used: Instant::now(),
+             },
+         );
++        None
+     }
+ 
+     fn drain_terminals(
+@@ -2740,10 +3210,13 @@ impl EngineWorker {
+             let should_park = !self.broken.load(Ordering::Acquire)
+                 && seq.touched_engine
+                 && seq.park_on_finish
+-                && seq.session_key.is_some();
++                && seq.session_key.is_some()
++                && seq.job.authorized();
+             let result = match result {
+                 Ok(outcome) if should_park => {
+-                    self.park_seq(seq, outcome);
++                    if let Some(cancel) = self.park_seq(seq, outcome) {
++                        pending_cancels.push(cancel);
++                    }
+                     continue;
+                 }
+                 other => other,
+@@ -3002,29 +3475,31 @@ impl EngineWorker {
+                 continue;
+             }
+             let session = request.session.clone();
++            let owner_key_id = job.owner_key_id();
+             let mut resumed_seq_id: Option<u32> = None;
+             let mut matched_prefix: Option<usize> = None;
++            let mut expanded_extra = 0usize;
+             let mut emitted_base = 0u64;
+             if let Some(sreq) = &session
+                 && let Some(parked) = self.parked.remove(&sreq.key)
+             {
+-                let prefix_len = parked.total_len;
+-                let matches = parked.scope_hash == request.scope_hash
+-                    && request.images.is_empty()
+-                    && prefix_len < request.input_tokens.len()
+-                    && session_state_hash(request.scope_hash, &request.input_tokens[..prefix_len])
+-                        == parked.state_hash;
++                let matches = self.parked_matches(&parked, &request, owner_key_id);
+                 if matches {
+                     if let Some(new_lease) = job.lease.take() {
+                         new_lease.release();
+                     }
+-                    job.lease = parked.lease;
++                    job.lease = parked.lease.clone();
+                     resumed_seq_id = Some(parked.seq_id);
+-                    matched_prefix = Some(prefix_len);
++                    matched_prefix = Some(parked.total_len);
++                    expanded_extra = parked.expanded_extra;
+                     emitted_base = parked.emitted_total;
+                 } else {
+                     self.orphan_cancels.push((parked.seq_id, parked.last_pos));
+-                    drop(parked.lease);
++                    drop(parked);
++                    if self.broken.load(Ordering::Acquire) {
++                        Self::complete(job, Err(BackendError::Unavailable));
++                        continue;
++                    }
+                 }
+             }
+             let resumed = resumed_seq_id.is_some();
+@@ -3056,7 +3531,10 @@ impl EngineWorker {
+             if let Err(err) = self.apply_sampling(seq_id, &request, emitted_base) {
+                 if touched_engine && !self.broken.load(Ordering::Acquire) {
+                     let pos = if resumed {
+-                        matched_prefix.unwrap_or(0).saturating_sub(1) as u32
++                        matched_prefix
++                            .unwrap_or(0)
++                            .saturating_add(expanded_extra)
++                            .saturating_sub(1) as u32
+                     } else {
+                         0
+                     };
+@@ -3077,15 +3555,35 @@ impl EngineWorker {
+                 touched_engine = true;
+             }
+             let input_len = request.input_tokens.len();
+-            let gen_start = match u32::try_from(input_len) {
+-                Ok(value) => value,
+-                Err(_) => {
+-                    Self::complete(
+-                        job,
+-                        Err(BackendError::Rejected(
+-                            "prompt position exceeds ABI range".to_owned(),
+-                        )),
+-                    );
++            let gen_start = match input_len
++                .checked_add(expanded_extra)
++                .and_then(|expanded| u32::try_from(expanded).ok())
++            {
++                Some(value) => value,
++                None => {
++                    if touched_engine && !self.broken.load(Ordering::Acquire) {
++                        let pos = matched_prefix
++                            .unwrap_or(0)
++                            .saturating_add(expanded_extra)
++                            .saturating_sub(1) as u32;
++                        let item = PendingCancel {
++                            seq_id,
++                            pos,
++                            completion: job.completion.take(),
++                            result: Err(BackendError::Rejected(
++                                "prompt position exceeds ABI range".to_owned(),
++                            )),
++                        };
++                        drop(job);
++                        pending_cancels.push(item);
++                    } else {
++                        Self::complete(
++                            job,
++                            Err(BackendError::Rejected(
++                                "prompt position exceeds ABI range".to_owned(),
++                            )),
++                        );
++                    }
+                     continue;
+                 }
+             };
+@@ -3203,7 +3701,9 @@ impl EngineWorker {
+             };
+             let cohort = cohort_key(request.scope_hash, &request.input_tokens);
+             let last_pos = if resumed {
+-                prefix_tokens.saturating_sub(1) as u32
++                prefix_tokens
++                    .saturating_add(expanded_extra)
++                    .saturating_sub(1) as u32
+             } else {
+                 gen_start.saturating_sub(1)
+             };
+@@ -3215,6 +3715,7 @@ impl EngineWorker {
+                 emitted_base,
+                 cancel,
+                 prefix_tokens,
++                expanded_extra,
+                 total,
+                 gen_start,
+                 input_len,
+@@ -3520,8 +4021,21 @@ impl EngineWorker {
+             let slot = &mut self.batch.batch.slots[0];
+             *slot = HmStepSlot::empty();
+             slot.seq_id = seq_id;
+-            // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
+-            slot.pos = (prefix_tokens + offset) as u32;
++            let slot_pos = match prefix_tokens
++                .checked_add(active[chosen].expanded_extra)
++                .and_then(|base| base.checked_add(offset))
++                .and_then(|pos| u32::try_from(pos).ok())
++            {
++                Some(pos) => pos,
++                None => {
++                    active[chosen].terminal = Some(Err(BackendError::Rejected(
++                        "prefill position exceeds ABI range".to_owned(),
++                    )));
++                    self.decode_indices.clear();
++                    return;
++                }
++            };
++            slot.pos = slot_pos;
+             slot.token_offset = 0;
+             slot.token_count = chunk as u16;
+             slot.kind = HM_STEP_KIND_PREFILL;
+@@ -3700,8 +4214,20 @@ impl EngineWorker {
+             let slot = &mut self.batch.batch.slots[0];
+             *slot = HmStepSlot::empty();
+             slot.seq_id = seq_id;
+-            // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
+-            slot.pos = (prefix_tokens + offset) as u32;
++            let slot_pos = match prefix_tokens
++                .checked_add(active[chosen].expanded_extra)
++                .and_then(|base| base.checked_add(offset))
++                .and_then(|pos| u32::try_from(pos).ok())
++            {
++                Some(pos) => pos,
++                None => {
++                    active[chosen].terminal = Some(Err(BackendError::Rejected(
++                        "prefill position exceeds ABI range".to_owned(),
++                    )));
++                    return;
++                }
++            };
++            slot.pos = slot_pos;
+             slot.token_offset = 0;
+             slot.token_count = chunk as u16;
+             slot.kind = HM_STEP_KIND_PREFILL;
+@@ -3882,6 +4408,9 @@ impl EngineWorker {
+         loop {
+             while let Some((control, control_seq)) = self.queue.pop_control() {
+                 match control {
++                    QueueControl::DiscardSession { key } => {
++                        self.discard_parked_key(&key);
++                    }
+                     QueueControl::PurgeUser {
+                         user_id,
+                         canonical_scope,
+@@ -4203,6 +4732,12 @@ impl Backend for FfiBackend {
+             .map_err(|(_, err)| err)
+     }
+ 
++    fn discard_parked_session(&self, key: SessionKey) {
++        let _ = self
++            .queue
++            .push_control(QueueControl::DiscardSession { key });
++    }
++
+     fn submit_batch(
+         &self,
+         ticket: &DispatchTicket,
+@@ -4473,6 +5008,8 @@ impl LiveRuntimeBackend {
+             lib.optional_symbol(c"hm_engine_attach_prefix_ex")?;
+         let set_seq_images_scoped: Option<HmSetSeqImagesScopedFn> =
+             lib.optional_symbol(c"hm_engine_set_seq_images_scoped")?;
++        let get_parked_state: Option<HmGetParkedStateFn> =
++            lib.optional_symbol(c"hm_engine_get_parked_state")?;
+         let revoke_scope = load_revoke_scope_symbol(&lib)?;
+         let engine_health: Option<HmEngineHealthFn> = lib.optional_symbol(c"hm_engine_health")?;
+         let prefix_cache_enabled = ext.attach_prefix.is_some() || attach_prefix_ex.is_some();
+@@ -4638,6 +5175,9 @@ impl LiveRuntimeBackend {
+         if let Some(set_seq_images_scoped) = set_seq_images_scoped {
+             inner = inner.with_set_seq_images_scoped(set_seq_images_scoped);
+         }
++        if let Some(get_parked_state) = get_parked_state {
++            inner = inner.with_get_parked_state(get_parked_state);
++        }
+         inner = inner.with_revoke_scope(revoke_scope);
+         if let Some(engine_health) = engine_health {
+             inner = inner.with_engine_health(engine_health);
+@@ -4709,6 +5249,10 @@ impl Backend for LiveRuntimeBackend {
+             .try_purge_sessions_for(user_id, canonical_scope, token)
+     }
+ 
++    fn discard_parked_session(&self, key: SessionKey) {
++        self.inner.discard_parked_session(key);
++    }
++
+     fn submit_batch(
+         &self,
+         ticket: &DispatchTicket,
+@@ -7824,6 +8368,7 @@ mod tests {
+         let (control, _seq) = q.pop_control().expect("control");
+         let legacy_token = match control {
+             QueueControl::PurgeUser { token, .. } => token,
++            QueueControl::DiscardSession { .. } => panic!("expected purge control"),
+         };
+         assert!(legacy_token > 0);
+         assert_ne!(
+@@ -8074,4 +8619,1404 @@ mod tests {
+         assert!(state.events.iter().any(|event| event == "cancel:1"));
+         assert!(state.events.iter().any(|event| event.starts_with("purge:")));
+     }
++
++    struct MmSeqSim {
++        scope_hash: u64,
++        processed: u32,
++        history_end: u32,
++        emitted: u32,
++        next_image: u32,
++        last_token_id: u32,
++        flags: u32,
++        images: Vec<HmRuntimeParkedImage>,
++        pending_dims: Vec<(i32, i32, u32, [u8; 32])>,
++    }
++
++    struct MmEngineMock {
++        seqs: HashMap<u32, MmSeqSim>,
++        pending_images: HashMap<u32, Vec<(u64, u32, [u8; 32])>>,
++        staged: Vec<u32>,
++        next_emit_plan: Vec<u32>,
++        emit_cursor: usize,
++        resumed_turn: bool,
++        step_log: Vec<(u32, u32, u16, u8, u32)>,
++        forward_rows_per_seq: Vec<(u32, usize)>,
++        image_bind_calls: Vec<(u32, u64, usize)>,
++        cancels: Vec<u32>,
++        purged_scopes: Vec<u64>,
++        default_dims: Vec<(i32, i32, u32)>,
++        manifest: [u8; 32],
++    }
++
++    impl MmEngineMock {
++        fn new(default_dims: Vec<(i32, i32, u32)>) -> Box<Self> {
++            Box::new(Self {
++                seqs: HashMap::new(),
++                pending_images: HashMap::new(),
++                staged: Vec::new(),
++                next_emit_plan: vec![900],
++                emit_cursor: 0,
++                resumed_turn: false,
++                step_log: Vec::new(),
++                forward_rows_per_seq: Vec::new(),
++                image_bind_calls: Vec::new(),
++                cancels: Vec::new(),
++                purged_scopes: Vec::new(),
++                default_dims,
++                manifest: [0x5Au8; 32],
++            })
++        }
++
++        fn vision_key(
++            &self,
++            scope_hash: u64,
++            policy: u32,
++            media_type: &[u8],
++            data: &[u8],
++        ) -> [u8; 32] {
++            let raw = sha256_bytes(data);
++            let mut hasher = Sha256::new();
++            hasher.update(b"hm/vision/embed/v3");
++            hasher.update(scope_hash.to_le_bytes());
++            hasher.update(self.manifest);
++            hasher.update(policy.to_le_bytes());
++            hasher.update((media_type.len() as u64).to_le_bytes());
++            hasher.update(media_type);
++            hasher.update((data.len() as u64).to_le_bytes());
++            hasher.update(raw);
++            hasher.finalize().into()
++        }
++    }
++
++    #[test]
++    fn multimodal_parked_session_reuse_409600_and_invariants() {
++        assert_eq!(size_of::<HmRuntimeParkedImage>(), 64);
++        assert_eq!(size_of::<HmRuntimeParkedState>(), 40);
++        assert_eq!(expanded_rows_for(16, 16), Some(274));
++        assert_eq!(expanded_rows_for(0, 16), None);
++        assert_eq!(expanded_rows_for(32, 32), None);
++        assert_eq!(expanded_rows_for(i32::MAX, 2), None);
++
++        // Verify explicit scrubbing zeros every stored digest and scalar.
++        let mut meta = ParkedImageMeta {
++            token_pos: 500,
++            byte_len: 123,
++            blake3_digest: [0xAA; 32],
++            sha256_digest: [0xBB; 32],
++            meta_digest: [0xCC; 32],
++            vision_key: [0xDD; 32],
++            image_index: 1,
++            vision_policy: 7,
++            n_llm_h: 16,
++            n_llm_w: 16,
++        };
++        meta.scrub();
++        assert_eq!(meta.token_pos, 0);
++        assert_eq!(meta.byte_len, 0);
++        assert_eq!(meta.blake3_digest, [0u8; 32]);
++        assert_eq!(meta.sha256_digest, [0u8; 32]);
++        assert_eq!(meta.meta_digest, [0u8; 32]);
++        assert_eq!(meta.vision_key, [0u8; 32]);
++        assert_eq!(meta.image_index, 0);
++        assert_eq!(meta.vision_policy, 0);
++        assert_eq!(meta.n_llm_h, 0);
++        assert_eq!(meta.n_llm_w, 0);
++
++        let mut parked_check = ParkedSeq {
++            scope_hash: 0x1234,
++            owner_key_id: Some(9),
++            armor_enabled: true,
++            seq_id: 3,
++            last_pos: 409_567,
++            total_len: 409_295,
++            expanded_extra: 273,
++            history_end: 409_568,
++            emitted_total: 119,
++            state_hash: [0xEE; 32],
++            images: vec![meta],
++            lease: None,
++            last_used: Instant::now(),
++        };
++        parked_check.scrub();
++        assert_eq!(parked_check.state_hash, [0u8; 32]);
++        assert!(parked_check.images.is_empty());
++        assert_eq!(parked_check.scope_hash, 0);
++        assert_eq!(parked_check.owner_key_id, None);
++        assert!(!parked_check.armor_enabled);
++        assert_eq!(parked_check.total_len, 0);
++        assert_eq!(parked_check.expanded_extra, 0);
++        assert_eq!(parked_check.history_end, 0);
++        assert_eq!(parked_check.emitted_total, 0);
++
++        unsafe extern "C" fn mm_set_images(
++            ctx: *mut c_void,
++            seq_id: u32,
++            scope_hash: u64,
++            images: *const HmRuntimeImage,
++            n_images: u32,
++        ) -> c_int {
++            let mock = unsafe { &mut *ctx.cast::<MmEngineMock>() };
++            let slice = unsafe { std::slice::from_raw_parts(images, n_images as usize) };
++            mock.image_bind_calls
++                .push((seq_id, scope_hash, n_images as usize));
++            let mut list = Vec::with_capacity(slice.len());
++            for (i, img) in slice.iter().enumerate() {
++                let bytes = unsafe { std::slice::from_raw_parts(img.bytes, img.byte_len as usize) };
++                let media = unsafe { CStr::from_ptr(img.media_type) }.to_bytes();
++                let policy = mock.default_dims.get(i).map_or(0, |d| d.2);
++                let key = mock.vision_key(scope_hash, policy, media, bytes);
++                list.push((scope_hash, img.image_index, key));
++            }
++            mock.pending_images.insert(seq_id, list);
++            0
++        }
++        unsafe extern "C" fn mm_stage(
++            ctx: *mut c_void,
++            _ring_slot: u32,
++            tokens: *const u32,
++            count: u32,
++        ) -> c_int {
++            let mock = unsafe { &mut *ctx.cast::<MmEngineMock>() };
++            let slice = unsafe { std::slice::from_raw_parts(tokens, count as usize) };
++            mock.staged.clear();
++            mock.staged.extend_from_slice(slice);
++            0
++        }
++        unsafe extern "C" fn mm_get_parked_state(
++            ctx: *mut c_void,
++            seq_id: u32,
++            out_state: *mut HmRuntimeParkedState,
++            out_images: *mut HmRuntimeParkedImage,
++            image_cap: u32,
++        ) -> c_int {
++            let mock = unsafe { &mut *ctx.cast::<MmEngineMock>() };
++            let Some(seq) = mock.seqs.get(&seq_id) else {
++                return 1;
++            };
++            unsafe {
++                *out_state = HmRuntimeParkedState {
++                    scope_hash: seq.scope_hash,
++                    processed: seq.processed,
++                    history_end: seq.history_end,
++                    emitted: seq.emitted,
++                    image_count: seq.images.len() as u32,
++                    next_image: seq.next_image,
++                    last_token_id: seq.last_token_id,
++                    flags: seq.flags,
++                    reserved0: 0,
++                };
++            }
++            if seq.images.len() > image_cap as usize {
++                return 7;
++            }
++            if !seq.images.is_empty() {
++                let dst = unsafe { std::slice::from_raw_parts_mut(out_images, seq.images.len()) };
++                dst.copy_from_slice(&seq.images);
++            }
++            0
++        }
++        unsafe extern "C" fn mm_purge_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
++            let mock = unsafe { &mut *ctx.cast::<MmEngineMock>() };
++            mock.purged_scopes.push(scope_hash);
++            for seq in mock.seqs.values_mut() {
++                if seq.scope_hash == scope_hash {
++                    seq.images.clear();
++                    seq.next_image = 0;
++                    seq.scope_hash = 0;
++                }
++            }
++            0
++        }
++        unsafe extern "C" fn mm_step(
++            ctx: *mut c_void,
++            batch: *const HmStepBatch,
++            cb: HmTokenCb,
++            cb_ctx: *mut c_void,
++        ) -> c_int {
++            let mock = unsafe { &mut *ctx.cast::<MmEngineMock>() };
++            let batch = unsafe { &*batch };
++            for i in 0..batch.n_slots as usize {
++                let slot = &batch.slots[i];
++                if slot.kind == HM_STEP_KIND_CANCEL {
++                    mock.cancels.push(slot.seq_id);
++                    mock.seqs.remove(&slot.seq_id);
++                    mock.pending_images.remove(&slot.seq_id);
++                    continue;
++                }
++                let seq = mock.seqs.entry(slot.seq_id).or_insert_with(|| {
++                    let pending = mock.pending_images.remove(&slot.seq_id).unwrap_or_default();
++                    let dims: Vec<(i32, i32, u32, [u8; 32])> = pending
++                        .iter()
++                        .enumerate()
++                        .map(|(idx, (_, _, key))| {
++                            let (h, w, pol) = mock.default_dims[idx];
++                            (h, w, pol, *key)
++                        })
++                        .collect();
++                    let scope = pending.first().map_or(0, |p| p.0);
++                    let images = pending
++                        .iter()
++                        .enumerate()
++                        .map(|(idx, (sc, img_idx, key))| {
++                            let (h, w, pol) = mock.default_dims[idx];
++                            HmRuntimeParkedImage {
++                                scope_hash: *sc,
++                                image_index: *img_idx,
++                                n_llm_h: h,
++                                n_llm_w: w,
++                                policy: pol,
++                                encoded: 0,
++                                reserved0: 0,
++                                vision_key: *key,
++                            }
++                        })
++                        .collect();
++                    let flags = if pending.is_empty() {
++                        0
++                    } else {
++                        HM_PARKED_FLAG_HAS_IMAGES
++                    };
++                    MmSeqSim {
++                        scope_hash: scope,
++                        processed: 0,
++                        history_end: 0,
++                        emitted: 0,
++                        next_image: 0,
++                        last_token_id: 0,
++                        flags,
++                        images,
++                        pending_dims: dims,
++                    }
++                });
++                let tokens = if batch.flags & HM_BATCH_FLAG_PREFILL_RING != 0 {
++                    &mock.staged[slot.token_offset as usize
++                        ..slot.token_offset as usize + slot.token_count as usize]
++                } else {
++                    &batch.inline_tokens[slot.token_offset as usize
++                        ..slot.token_offset as usize + slot.token_count as usize]
++                };
++                mock.step_log.push((
++                    slot.seq_id,
++                    slot.pos,
++                    slot.token_count,
++                    slot.kind,
++                    slot.flags.into(),
++                ));
++                if slot.kind == HM_STEP_KIND_PREFILL {
++                    let parked = seq.emitted > 0 && seq.history_end == seq.processed + 1;
++                    let replay = parked && slot.pos == seq.history_end;
++                    if parked && !replay {
++                        return 9;
++                    }
++                    if !parked
++                        && (slot.flags & HM_STEP_FLAG_FIRST_PREFILL != 0 || mock.resumed_turn)
++                        && slot.pos != seq.processed
++                    {
++                        return 9;
++                    }
++                    let mut expanded = usize::from(replay);
++                    for &tok in tokens {
++                        if tok == IMAGE_TOKEN_ID {
++                            let idx = seq.next_image as usize;
++                            if idx >= seq.images.len() {
++                                return 1;
++                            }
++                            let (h, w, _, _) = seq.pending_dims[idx];
++                            seq.images[idx].encoded = 1;
++                            seq.next_image += 1;
++                            expanded += (h * w + h + 2) as usize;
++                        } else {
++                            expanded += 1;
++                        }
++                    }
++                    seq.processed += expanded as u32;
++                    seq.history_end = seq.processed;
++                    if let Some(&last_tok) = tokens.last() {
++                        seq.last_token_id = last_tok;
++                    }
++                    mock.forward_rows_per_seq.push((slot.seq_id, expanded));
++                    if slot.flags & HM_STEP_FLAG_EMIT != 0 {
++                        let emit_len = mock.next_emit_plan.len();
++                        let emit_idx = mock.emit_cursor.min(emit_len - 1);
++                        let tok = mock.next_emit_plan[emit_idx];
++                        let is_last = emit_idx + 1 == emit_len;
++                        let event = HmTokenEvent {
++                            seq_id: slot.seq_id,
++                            token_id: tok,
++                            index: seq.emitted,
++                            flags: if is_last { HM_TOKEN_FLAG_FINAL } else { 1 },
++                            step_id: batch.step_id,
++                            text: std::ptr::null(),
++                            text_len: 0,
++                            slot_index: i as u32,
++                        };
++                        if unsafe { cb(cb_ctx, &event) } != 0 {
++                            return -1;
++                        }
++                        mock.emit_cursor += 1;
++                        seq.emitted += 1;
++                        seq.history_end += 1;
++                        seq.last_token_id = tok;
++                    }
++                } else if slot.kind == HM_STEP_KIND_DECODE {
++                    if mock.resumed_turn {
++                        assert_eq!(
++                            slot.pos, seq.processed,
++                            "resumed multimodal decode pos must equal processed"
++                        );
++                    }
++                    let emit_idx = mock.emit_cursor.min(mock.next_emit_plan.len() - 1);
++                    let tok = mock.next_emit_plan[emit_idx];
++                    let is_last = emit_idx + 1 == mock.next_emit_plan.len();
++                    seq.processed += 1;
++                    let event = HmTokenEvent {
++                        seq_id: slot.seq_id,
++                        token_id: tok,
++                        index: seq.emitted,
++                        flags: if is_last { HM_TOKEN_FLAG_FINAL } else { 0 },
++                        step_id: batch.step_id,
++                        text: std::ptr::null(),
++                        text_len: 0,
++                        slot_index: i as u32,
++                    };
++                    if unsafe { cb(cb_ctx, &event) } != 0 {
++                        return -1;
++                    }
++                    mock.emit_cursor += 1;
++                    seq.emitted += 1;
++                    seq.history_end += 1;
++                    seq.last_token_id = tok;
++                }
++            }
++            0
++        }
++
++        struct NoopSink;
++        impl TokenSink for NoopSink {
++            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
++                true
++            }
++        }
++        let mk_img = |bytes: Vec<u8>, media: &str, detail: Option<&str>| ImageRecord {
++            digest: *blake3::hash(&bytes).as_bytes(),
++            media_type: media.to_owned(),
++            data: bytes,
++            detail: detail.map(str::to_owned),
++        };
++        let mk_req = |user_id: u32,
++                      scope_hash: u64,
++                      tokens: Vec<u32>,
++                      images: Vec<ImageRecord>,
++                      session_id: [u8; 16],
++                      armor_enabled: bool,
++                      max_tokens: u32,
++                      prefill_chunk: u32| BatchRequest {
++            user_id,
++            scope_hash,
++            model: "test".to_owned(),
++            model_id: 42,
++            tokenizer_hash: [0u8; 32],
++            input_tokens: tokens,
++            max_tokens,
++            sampling: SamplingParams::default(),
++            armor_enabled,
++            prefix: None,
++            seed: None,
++            cancel: Arc::new(AtomicBool::new(false)),
++            prefill_chunk,
++            images,
++            session: Some(SessionRequest {
++                key: SessionKey::new(user_id, 42, [0u8; 32], session_id),
++                park_on_finish: true,
++            }),
++            template: None,
++            prefix_boundaries: Vec::new(),
++            system_tools_page: None,
++        };
++        let make_backend = |mock: &mut MmEngineMock| {
++            let ctx = (mock as *mut MmEngineMock).cast::<c_void>();
++            unsafe { FfiBackend::new(ctx, mm_step) }
++                .with_extensions(FfiExtensions {
++                    stage_prefill_tokens: Some(mm_stage),
++                    ..FfiExtensions::default()
++                })
++                .with_set_seq_images_scoped(mm_set_images)
++                .with_get_parked_state(mm_get_parked_state)
++                .with_purge_scope(mm_purge_scope)
++                .with_solo_prefill_chunk(8192)
++        };
++        let ticket = DispatchTicket {
++            _private: (),
++            gate: None,
++        };
++
++        // (a) 409,600-scale multimodal tool-return hits with 33 forward rows (not 409,600).
++        let img_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 42];
++        let img = mk_img(img_bytes.clone(), "image/png", Some("auto"));
++        let p_len = 409_176usize;
++        let mut turn1_tokens = vec![10u32; p_len];
++        turn1_tokens[500] = IMAGE_TOKEN_ID;
++        let emitted_g: Vec<u32> = (0..119u32).map(|i| 50_000 + i).collect();
++        let suffix_s: Vec<u32> = (0..32u32).map(|i| 60_000 + i).collect();
++        let mut turn2_tokens = turn1_tokens.clone();
++        turn2_tokens.extend_from_slice(&emitted_g);
++        turn2_tokens.extend_from_slice(&suffix_s);
++        assert_eq!(turn2_tokens.len() + 273, 409_600);
++
++        let mut mock = MmEngineMock::new(vec![(16, 16, 0)]);
++        mock.next_emit_plan = emitted_g.clone();
++        let backend = make_backend(&mut mock);
++        let r1 = backend
++            .submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0xABCD,
++                    turn1_tokens.clone(),
++                    vec![img.clone()],
++                    [1; 16],
++                    true,
++                    256,
++                    8192,
++                ),
++                &NoopSink,
++            )
++            .expect("turn 1");
++        assert_eq!(r1.output_tokens, 119);
++        assert_eq!(mock.image_bind_calls.len(), 1);
++        assert_eq!(mock.seqs.get(&1).expect("parked").processed, 409_567);
++        assert_eq!(mock.seqs.get(&1).expect("parked").history_end, 409_568);
++        mock.step_log.clear();
++        mock.forward_rows_per_seq.clear();
++        mock.next_emit_plan = vec![70_001, 70_002, 70_003, 70_004, 70_005];
++        mock.emit_cursor = 0;
++        mock.resumed_turn = true;
++        let r2 = backend
++            .submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0xABCD,
++                    turn2_tokens.clone(),
++                    vec![img.clone()],
++                    [1; 16],
++                    true,
++                    128,
++                    8192,
++                ),
++                &NoopSink,
++            )
++            .expect("turn 2");
++        assert_eq!(r2.cache_hit_tokens, 409_295);
++        assert_eq!(mock.image_bind_calls.len(), 1, "must not re-bind images");
++        assert!(mock.cancels.is_empty(), "parked seq must be reused");
++        let turn2_rows: usize = mock
++            .forward_rows_per_seq
++            .iter()
++            .filter(|(sid, _)| *sid == 1)
++            .map(|(_, rows)| *rows)
++            .sum();
++        assert_eq!(turn2_rows, 33, "must run 1 pending + 32 suffix rows only");
++        assert_eq!(mock.step_log[0].0, 1, "must reuse seq_id 1");
++        assert_eq!(
++            mock.step_log[0].1, 409_568,
++            "slot.pos must equal expanded H"
++        );
++        assert_eq!(mock.step_log[0].2, 32, "token_count must equal S");
++
++        // Turn 3 multi-turn continuation after Turn 2 re-parked.
++        let mut turn3_tokens = turn2_tokens.clone();
++        turn3_tokens.extend_from_slice(&[70_001, 70_002, 70_003, 70_004, 70_005]);
++        turn3_tokens.extend((0..10u32).map(|i| 80_000 + i));
++        mock.step_log.clear();
++        mock.forward_rows_per_seq.clear();
++        mock.next_emit_plan = vec![90_001];
++        mock.emit_cursor = 0;
++        let r3 = backend
++            .submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0xABCD,
++                    turn3_tokens,
++                    vec![img.clone()],
++                    [1; 16],
++                    true,
++                    128,
++                    8192,
++                ),
++                &NoopSink,
++            )
++            .expect("turn 3");
++        assert_eq!(r3.cache_hit_tokens, 409_332);
++        let turn3_rows: usize = mock
++            .forward_rows_per_seq
++            .iter()
++            .filter(|(sid, _)| *sid == 1)
++            .map(|(_, rows)| *rows)
++            .sum();
++        assert_eq!(turn3_rows, 11, "must run 1 pending + 10 suffix rows");
++        assert_eq!(mock.step_log[0].1, 409_605, "turn 3 H must stay aligned");
++        drop(backend);
++
++        // (a2) Two images with distinct grids (16x16 + 8x12 => extra 273 + 105 = 378).
++        let img2 = mk_img(vec![0x89, b'P', b'N', b'G', 9, 8, 7, 6], "image/png", None);
++        let mut two_img_t1 = vec![20u32; 1024];
++        two_img_t1[10] = IMAGE_TOKEN_ID;
++        two_img_t1[500] = IMAGE_TOKEN_ID;
++        let mut two_img_t2 = two_img_t1.clone();
++        two_img_t2.extend_from_slice(&[5000, 5001]);
++        two_img_t2.extend_from_slice(&[6000, 6001, 6002, 6003]);
++        let mut mock2 = MmEngineMock::new(vec![(16, 16, 0), (8, 12, 0)]);
++        mock2.next_emit_plan = vec![5000, 5001];
++        let b2 = make_backend(&mut mock2);
++        b2.submit_batch(
++            &ticket,
++            &mk_req(
++                7,
++                0xABCD,
++                two_img_t1,
++                vec![img.clone(), img2],
++                [2; 16],
++                true,
++                16,
++                512,
++            ),
++            &NoopSink,
++        )
++        .expect("two-image t1");
++        mock2.step_log.clear();
++        mock2.forward_rows_per_seq.clear();
++        mock2.next_emit_plan = vec![7777];
++        mock2.emit_cursor = 0;
++        mock2.resumed_turn = true;
++        b2.submit_batch(
++            &ticket,
++            &mk_req(
++                7,
++                0xABCD,
++                two_img_t2,
++                vec![
++                    img.clone(),
++                    mk_img(vec![0x89, b'P', b'N', b'G', 9, 8, 7, 6], "image/png", None),
++                ],
++                [2; 16],
++                true,
++                16,
++                512,
++            ),
++            &NoopSink,
++        )
++        .expect("two-image t2");
++        assert_eq!(mock2.step_log[0].1, (1024 + 2 + 273 + 105) as u32);
++        assert_eq!(mock2.forward_rows_per_seq[0].1, 5);
++        drop(b2);
++
++        // Helper for negative scenarios on a small multimodal turn.
++        let run_small_t1 = |mock: &mut MmEngineMock,
++                            user_id: u32,
++                            scope: u64,
++                            armor: bool,
++                            sid: [u8; 16]|
++         -> (FfiBackend, Vec<u32>, Vec<u32>) {
++            mock.next_emit_plan = vec![1001, 1002];
++            mock.emit_cursor = 0;
++            mock.resumed_turn = false;
++            let b = make_backend(mock);
++            let mut t1 = vec![30u32; 64];
++            t1[12] = IMAGE_TOKEN_ID;
++            b.submit_batch(
++                &ticket,
++                &mk_req(
++                    user_id,
++                    scope,
++                    t1.clone(),
++                    vec![img.clone()],
++                    sid,
++                    armor,
++                    16,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("small t1");
++            let mut t2 = t1.clone();
++            t2.extend_from_slice(&[1001, 1002, 2001, 2002]);
++            mock.step_log.clear();
++            mock.image_bind_calls.clear();
++            mock.cancels.clear();
++            mock.emit_cursor = 0;
++            (b, t1, t2)
++        };
++
++        // (b) Changed image bytes, tampered digest, media_type, detail, new image, moved token.
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [10; 16]);
++            let changed = mk_img(
++                vec![0x89, b'P', b'N', b'G', 1, 2, 3, 43],
++                "image/png",
++                Some("auto"),
++            );
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![changed], [10; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("changed bytes cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.image_bind_calls.len(), 1);
++            assert_eq!(m.step_log[0].0, 2);
++            assert_eq!(m.step_log[0].1, 0);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [11; 16]);
++            let mut tampered = img.clone();
++            tampered.digest[0] ^= 0xFF;
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![tampered], [11; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("tampered digest cold");
++            drop(b);
++            assert_eq!(m.cancels, vec![1, 2]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [12; 16]);
++            let diff_mime = mk_img(img_bytes.clone(), "image/jpeg", Some("auto"));
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![diff_mime], [12; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("diff mime cold");
++            drop(b);
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [13; 16]);
++            let diff_detail = mk_img(img_bytes.clone(), "image/png", Some("high"));
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![diff_detail], [13; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("diff detail cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0), (16, 16, 0)]);
++            let (b, _, mut t2) = run_small_t1(&mut m, 7, 0x1111, true, [14; 16]);
++            t2.push(IMAGE_TOKEN_ID);
++            b.submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    t2,
++                    vec![img.clone(), img.clone()],
++                    [14; 16],
++                    true,
++                    16,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("new image in suffix cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, mut t2) = run_small_t1(&mut m, 7, 0x1111, true, [15; 16]);
++            t2.swap(12, 13);
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![img.clone()], [15; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("moved image token cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++
++        // (c) Cross-tenant, different key_id, revoked key, post-purge, TTL expiry.
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [20; 16]);
++            b.submit_batch(
++                &ticket,
++                &mk_req(8, 0x2222, t2, vec![img.clone()], [20; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("cross-tenant cold");
++            assert_eq!(m.step_log[0].0, 2);
++            assert_eq!(m.step_log[0].1, 0);
++        }
++        {
++            let dir = std::env::temp_dir().join(format!("hm-a15-keys-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            let mut db_builder = std::fs::DirBuilder::new();
++            std::os::unix::fs::DirBuilderExt::mode(&mut db_builder, 0o700);
++            db_builder.recursive(true).create(&dir).expect("key dir");
++            let ks = Arc::new(
++                KeyStore::open(dir.join("keys.db"), dir.join("pepper"), None).expect("keystore"),
++            );
++            let k1 = ks.add_key(Some(7), true, false).expect("k1");
++            let k2 = ks.add_key(Some(7), true, false).expect("k2");
++            let auth1 = ks.verify(&k1.raw_key).expect("auth1");
++            let auth2 = ks.verify(&k2.raw_key).expect("auth2");
++            let t1_ticket = DispatchTicket {
++                _private: (),
++                gate: Some(DispatchGate {
++                    keys: ks.clone(),
++                    auth: auth1.clone(),
++                }),
++            };
++            let t2_ticket = DispatchTicket {
++                _private: (),
++                gate: Some(DispatchGate {
++                    keys: ks.clone(),
++                    auth: auth2,
++                }),
++            };
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            m.next_emit_plan = vec![1001, 1002];
++            let b = make_backend(&mut m);
++            let mut t1 = vec![30u32; 64];
++            t1[12] = IMAGE_TOKEN_ID;
++            b.submit_batch(
++                &t1_ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    t1.clone(),
++                    vec![img.clone()],
++                    [21; 16],
++                    true,
++                    16,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("k1 t1");
++            let mut t2 = t1;
++            t2.extend_from_slice(&[1001, 1002, 2001, 2002]);
++            m.step_log.clear();
++            b.submit_batch(
++                &t2_ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    t2.clone(),
++                    vec![img.clone()],
++                    [21; 16],
++                    true,
++                    16,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("k2 must miss k1 park");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++
++            ks.revoke(k1.info.id).expect("revoke k1");
++            let err = b
++                .submit_batch(
++                    &t1_ticket,
++                    &mk_req(7, 0x1111, t2, vec![img.clone()], [21; 16], true, 16, 512),
++                    &NoopSink,
++                )
++                .expect_err("revoked key rejected");
++            assert_eq!(err, BackendError::KeyRevoked);
++            drop(b);
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [22; 16]);
++            assert_eq!(b.try_purge_sessions(7, 0x1111), Ok(1));
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.purged_scopes, vec![0x1111]);
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![img.clone()], [22; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("post-purge cold");
++            assert_eq!(m.step_log[0].0, 2);
++            assert_eq!(m.step_log[0].1, 0);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            m.next_emit_plan = vec![1001, 1002];
++            let b = make_backend(&mut m).with_session_config(4, Duration::from_millis(20));
++            let mut t1 = vec![30u32; 64];
++            t1[12] = IMAGE_TOKEN_ID;
++            b.submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    t1.clone(),
++                    vec![img.clone()],
++                    [23; 16],
++                    true,
++                    16,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("ttl t1");
++            std::thread::sleep(Duration::from_millis(40));
++            let mut t2 = t1;
++            t2.extend_from_slice(&[1001, 1002, 2001, 2002]);
++            m.step_log.clear();
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![img.clone()], [23; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("ttl expired cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++
++        // (d) Approval vs denial divergence (armor_enabled mismatch, rewritten branch, discard).
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [30; 16]);
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![img.clone()], [30; 16], false, 16, 512),
++                &NoopSink,
++            )
++            .expect("armor mismatch cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, t1, _) = run_small_t1(&mut m, 7, 0x1111, true, [31; 16]);
++            let mut rewritten = t1;
++            rewritten.extend_from_slice(&[9999, 1002, 2001, 2002]);
++            b.submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    rewritten,
++                    vec![img.clone()],
++                    [31; 16],
++                    true,
++                    16,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("rewritten turn cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [32; 16]);
++            let key = SessionKey::new(7, 42, [0u8; 32], [32; 16]);
++            b.discard_parked_session(key);
++            assert!(!b.queue.is_blocked(7), "discard must not block user queue");
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![img.clone()], [32; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("discarded denied turn cold");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++
++        // (e) Expanded-coordinate boundary (H = processed + 1) and fail-closed guards.
++        for case in [
++            "bad_processed",
++            "bad_history_end",
++            "bad_last_token",
++            "unconsumed_image",
++            "prefix_flag",
++            "yoco_flag",
++            "vision_key_drift",
++        ] {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0x1111, true, [40; 16]);
++            let seq = m.seqs.get_mut(&1).expect("seq 1");
++            match case {
++                "bad_processed" => seq.processed -= 1,
++                "bad_history_end" => seq.history_end += 1,
++                "bad_last_token" => seq.last_token_id = 4242,
++                "unconsumed_image" => seq.next_image = 0,
++                "prefix_flag" => seq.flags |= HM_PARKED_FLAG_PREFIX_END,
++                "yoco_flag" => seq.flags |= HM_PARKED_FLAG_PRUNED_TARGET,
++                "vision_key_drift" => seq.images[0].vision_key[0] ^= 1,
++                _ => unreachable!(),
++            }
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t2, vec![img.clone()], [40; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect(case);
++            assert_eq!(m.cancels, vec![1], "case {case} must cancel parked seq");
++            assert_eq!(m.step_log[0].0, 2, "case {case} must run cold");
++            assert_eq!(m.step_log[0].1, 0, "case {case} must start at pos 0");
++        }
++        // Missing optional get_parked_state symbol -> must not park multimodal turns.
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            m.next_emit_plan = vec![1001, 1002];
++            let ctx = (&mut *m as *mut MmEngineMock).cast::<c_void>();
++            let b = unsafe { FfiBackend::new(ctx, mm_step) }
++                .with_extensions(FfiExtensions {
++                    stage_prefill_tokens: Some(mm_stage),
++                    ..FfiExtensions::default()
++                })
++                .with_set_seq_images_scoped(mm_set_images);
++            let mut t1 = vec![30u32; 64];
++            t1[12] = IMAGE_TOKEN_ID;
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0x1111, t1, vec![img.clone()], [41; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("no get_parked_state still succeeds");
++            drop(b);
++            assert_eq!(m.cancels, vec![1], "unverified multimodal turn must cancel");
++        }
++        // scope_hash == 0 -> must not park multimodal turns.
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, t2) = run_small_t1(&mut m, 7, 0, true, [42; 16]);
++            b.submit_batch(
++                &ticket,
++                &mk_req(7, 0, t2, vec![img.clone()], [42; 16], true, 16, 512),
++                &NoopSink,
++            )
++            .expect("zero scope runs cold");
++            drop(b);
++            assert_eq!(m.cancels, vec![2]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++        // HM_CONTEXT_MAX overflow -> must miss and run cold (or reject on runtime).
++        {
++            let mut m = MmEngineMock::new(vec![(16, 16, 0)]);
++            let (b, _, mut t2) = run_small_t1(&mut m, 7, 0x1111, true, [43; 16]);
++            // Pad max_tokens to exceed HM_CONTEXT_MAX after expanded_extra.
++            b.submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    t2.split_off(0),
++                    vec![img.clone()],
++                    [43; 16],
++                    true,
++                    HM_CONTEXT_MAX as u32,
++                    512,
++                ),
++                &NoopSink,
++            )
++            .expect("over-context misses park");
++            assert_eq!(m.cancels, vec![1]);
++            assert_eq!(m.step_log[0].0, 2);
++        }
++
++        // Mixed-batch chunked multimodal resume (two 16-token chunks => 17 + 16 = 33 rows).
++        {
++            struct MixedMock {
++                seqs: HashMap<u32, MmSeqSim>,
++                pending_images: HashMap<u32, Vec<(u64, u32, [u8; 32])>>,
++                staged: Vec<u32>,
++                mm_steps: Vec<(u32, u16)>,
++                mm_rows: usize,
++                bg_sync: Arc<(Mutex<(bool, bool)>, Condvar)>,
++                manifest: [u8; 32],
++                mm_t1_emits: usize,
++                mm_done: bool,
++                bg_emits: u32,
++            }
++            unsafe extern "C" fn mix_images(
++                ctx: *mut c_void,
++                seq_id: u32,
++                scope_hash: u64,
++                images: *const HmRuntimeImage,
++                n_images: u32,
++            ) -> c_int {
++                let mock = unsafe { &mut *ctx.cast::<MixedMock>() };
++                let slice = unsafe { std::slice::from_raw_parts(images, n_images as usize) };
++                let mut list = Vec::new();
++                for img in slice {
++                    let bytes =
++                        unsafe { std::slice::from_raw_parts(img.bytes, img.byte_len as usize) };
++                    let media = unsafe { CStr::from_ptr(img.media_type) }.to_bytes();
++                    let raw = sha256_bytes(bytes);
++                    let mut hasher = Sha256::new();
++                    hasher.update(b"hm/vision/embed/v3");
++                    hasher.update(scope_hash.to_le_bytes());
++                    hasher.update(mock.manifest);
++                    hasher.update(0u32.to_le_bytes());
++                    hasher.update((media.len() as u64).to_le_bytes());
++                    hasher.update(media);
++                    hasher.update((bytes.len() as u64).to_le_bytes());
++                    hasher.update(raw);
++                    list.push((scope_hash, img.image_index, hasher.finalize().into()));
++                }
++                mock.pending_images.insert(seq_id, list);
++                0
++            }
++            unsafe extern "C" fn mix_stage(
++                ctx: *mut c_void,
++                _ring_slot: u32,
++                tokens: *const u32,
++                count: u32,
++            ) -> c_int {
++                let mock = unsafe { &mut *ctx.cast::<MixedMock>() };
++                let slice = unsafe { std::slice::from_raw_parts(tokens, count as usize) };
++                mock.staged.clear();
++                mock.staged.extend_from_slice(slice);
++                0
++            }
++            unsafe extern "C" fn mix_state(
++                ctx: *mut c_void,
++                seq_id: u32,
++                out_state: *mut HmRuntimeParkedState,
++                out_images: *mut HmRuntimeParkedImage,
++                image_cap: u32,
++            ) -> c_int {
++                let mock = unsafe { &mut *ctx.cast::<MixedMock>() };
++                let Some(seq) = mock.seqs.get(&seq_id) else {
++                    return 1;
++                };
++                unsafe {
++                    *out_state = HmRuntimeParkedState {
++                        scope_hash: seq.scope_hash,
++                        processed: seq.processed,
++                        history_end: seq.history_end,
++                        emitted: seq.emitted,
++                        image_count: seq.images.len() as u32,
++                        next_image: seq.next_image,
++                        last_token_id: seq.last_token_id,
++                        flags: seq.flags,
++                        reserved0: 0,
++                    };
++                }
++                if seq.images.len() > image_cap as usize {
++                    return 7;
++                }
++                if !seq.images.is_empty() {
++                    let dst =
++                        unsafe { std::slice::from_raw_parts_mut(out_images, seq.images.len()) };
++                    dst.copy_from_slice(&seq.images);
++                }
++                0
++            }
++            unsafe extern "C" fn mix_step(
++                ctx: *mut c_void,
++                batch: *const HmStepBatch,
++                cb: HmTokenCb,
++                cb_ctx: *mut c_void,
++            ) -> c_int {
++                let mock = unsafe { &mut *ctx.cast::<MixedMock>() };
++                let batch = unsafe { &*batch };
++                for i in 0..batch.n_slots as usize {
++                    let slot = &batch.slots[i];
++                    if slot.kind == HM_STEP_KIND_CANCEL {
++                        mock.seqs.remove(&slot.seq_id);
++                        mock.pending_images.remove(&slot.seq_id);
++                        continue;
++                    }
++                    let seq = mock.seqs.entry(slot.seq_id).or_insert_with(|| {
++                        let pending = mock.pending_images.remove(&slot.seq_id).unwrap_or_default();
++                        let scope = pending.first().map_or(0, |p| p.0);
++                        let images = pending
++                            .iter()
++                            .map(|(sc, idx, key)| HmRuntimeParkedImage {
++                                scope_hash: *sc,
++                                image_index: *idx,
++                                n_llm_h: 16,
++                                n_llm_w: 16,
++                                policy: 0,
++                                encoded: 0,
++                                reserved0: 0,
++                                vision_key: *key,
++                            })
++                            .collect();
++                        let flags = if pending.is_empty() {
++                            0
++                        } else {
++                            HM_PARKED_FLAG_HAS_IMAGES
++                        };
++                        MmSeqSim {
++                            scope_hash: scope,
++                            processed: 0,
++                            history_end: 0,
++                            emitted: 0,
++                            next_image: 0,
++                            last_token_id: 0,
++                            flags,
++                            images,
++                            pending_dims: Vec::new(),
++                        }
++                    });
++                    if slot.seq_id == 1 && slot.kind == HM_STEP_KIND_PREFILL {
++                        let parked = seq.emitted > 0 && seq.history_end == seq.processed + 1;
++                        let replay = parked && slot.pos == seq.history_end;
++                        if parked && !replay {
++                            return 9;
++                        }
++                        if !parked && slot.pos != seq.processed {
++                            return 9;
++                        }
++                        let tokens = if batch.flags & HM_BATCH_FLAG_PREFILL_RING != 0 {
++                            &mock.staged[slot.token_offset as usize
++                                ..slot.token_offset as usize + slot.token_count as usize]
++                        } else {
++                            &batch.inline_tokens[slot.token_offset as usize
++                                ..slot.token_offset as usize + slot.token_count as usize]
++                        };
++                        let mut expanded = usize::from(replay);
++                        for &tok in tokens {
++                            if tok == IMAGE_TOKEN_ID {
++                                seq.images[seq.next_image as usize].encoded = 1;
++                                seq.next_image += 1;
++                                expanded += 274;
++                            } else {
++                                expanded += 1;
++                            }
++                        }
++                        seq.processed += expanded as u32;
++                        seq.history_end = seq.processed;
++                        if mock.mm_t1_emits >= 2 {
++                            mock.mm_steps.push((slot.pos, slot.token_count));
++                            mock.mm_rows += expanded;
++                        }
++                        if slot.flags & HM_STEP_FLAG_EMIT != 0 {
++                            let (tok, is_last) = if mock.mm_t1_emits >= 2 {
++                                mock.mm_done = true;
++                                (8001, true)
++                            } else {
++                                mock.mm_t1_emits += 1;
++                                (5001, false)
++                            };
++                            let event = HmTokenEvent {
++                                seq_id: slot.seq_id,
++                                token_id: tok,
++                                index: seq.emitted,
++                                flags: if is_last { HM_TOKEN_FLAG_FINAL } else { 1 },
++                                step_id: batch.step_id,
++                                text: std::ptr::null(),
++                                text_len: 0,
++                                slot_index: i as u32,
++                            };
++                            if unsafe { cb(cb_ctx, &event) } != 0 {
++                                return -1;
++                            }
++                            seq.emitted += 1;
++                            seq.history_end += 1;
++                            seq.last_token_id = tok;
++                        }
++                    } else if slot.seq_id == 1 && slot.kind == HM_STEP_KIND_DECODE {
++                        seq.processed += 1;
++                        let event = HmTokenEvent {
++                            seq_id: slot.seq_id,
++                            token_id: 5002,
++                            index: seq.emitted,
++                            flags: HM_TOKEN_FLAG_FINAL,
++                            step_id: batch.step_id,
++                            text: std::ptr::null(),
++                            text_len: 0,
++                            slot_index: i as u32,
++                        };
++                        if unsafe { cb(cb_ctx, &event) } != 0 {
++                            return -1;
++                        }
++                        mock.mm_t1_emits += 1;
++                        seq.emitted += 1;
++                        seq.history_end += 1;
++                        seq.last_token_id = 5002;
++                    } else if slot.kind == HM_STEP_KIND_PREFILL {
++                        seq.processed += u32::from(slot.token_count);
++                        seq.history_end = seq.processed;
++                        let event = HmTokenEvent {
++                            seq_id: slot.seq_id,
++                            token_id: 42,
++                            index: seq.emitted,
++                            flags: 1,
++                            step_id: batch.step_id,
++                            text: std::ptr::null(),
++                            text_len: 0,
++                            slot_index: i as u32,
++                        };
++                        if unsafe { cb(cb_ctx, &event) } != 0 {
++                            return -1;
++                        }
++                        seq.emitted += 1;
++                        seq.history_end += 1;
++                        seq.last_token_id = 42;
++                        mock.bg_emits += 1;
++                    } else {
++                        if mock.bg_emits == 1 {
++                            let (mu, cv) = mock.bg_sync.as_ref();
++                            let mut st = mu.lock().unwrap_or_else(|p| p.into_inner());
++                            st.0 = true;
++                            cv.notify_all();
++                            while !st.1 {
++                                st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
++                            }
++                        }
++                        let done = mock.mm_done;
++                        seq.processed += 1;
++                        let event = HmTokenEvent {
++                            seq_id: slot.seq_id,
++                            token_id: 42,
++                            index: seq.emitted,
++                            flags: if done { HM_TOKEN_FLAG_FINAL } else { 0 },
++                            step_id: batch.step_id,
++                            text: std::ptr::null(),
++                            text_len: 0,
++                            slot_index: i as u32,
++                        };
++                        if unsafe { cb(cb_ctx, &event) } != 0 {
++                            return -1;
++                        }
++                        seq.emitted += 1;
++                        seq.history_end += 1;
++                        seq.last_token_id = 42;
++                        mock.bg_emits += 1;
++                    }
++                }
++                0
++            }
++
++            let bg_sync = Arc::new((Mutex::new((false, false)), Condvar::new()));
++            let mut m = Box::new(MixedMock {
++                seqs: HashMap::new(),
++                pending_images: HashMap::new(),
++                staged: Vec::new(),
++                mm_steps: Vec::new(),
++                mm_rows: 0,
++                bg_sync: bg_sync.clone(),
++                manifest: [0x5Au8; 32],
++                mm_t1_emits: 0,
++                mm_done: false,
++                bg_emits: 0,
++            });
++            let ctx = (&mut *m as *mut MixedMock).cast::<c_void>();
++            let b = Arc::new(
++                unsafe { FfiBackend::new(ctx, mix_step) }
++                    .with_extensions(FfiExtensions {
++                        stage_prefill_tokens: Some(mix_stage),
++                        ..FfiExtensions::default()
++                    })
++                    .with_set_seq_images_scoped(mix_images)
++                    .with_get_parked_state(mix_state)
++                    .with_mixed_batch(true)
++                    .with_solo_prefill_chunk(512),
++            );
++            let mut t1 = vec![30u32; 64];
++            t1[12] = IMAGE_TOKEN_ID;
++            b.submit_batch(
++                &ticket,
++                &mk_req(
++                    7,
++                    0x1111,
++                    t1.clone(),
++                    vec![img.clone()],
++                    [50; 16],
++                    true,
++                    16,
++                    16,
++                ),
++                &NoopSink,
++            )
++            .expect("mixed t1");
++            let mut t2 = t1;
++            t2.extend_from_slice(&[5001, 5002]);
++            t2.extend((0..32u32).map(|i| 7000 + i));
++
++            let bg_req = Arc::new(BatchRequest {
++                user_id: 9,
++                scope_hash: 0x9999,
++                model: "test".to_owned(),
++                model_id: 42,
++                tokenizer_hash: [0u8; 32],
++                input_tokens: vec![5u32; 8],
++                max_tokens: 1_000_000,
++                sampling: SamplingParams::default(),
++                armor_enabled: false,
++                prefix: None,
++                seed: None,
++                cancel: Arc::new(AtomicBool::new(false)),
++                prefill_chunk: 16,
++                images: Vec::new(),
++                session: None,
++                template: None,
++                prefix_boundaries: Vec::new(),
++                system_tools_page: None,
++            });
++            let (bg_tx, bg_rx) = std::sync::mpsc::channel();
++            b.clone()
++                .submit_async(
++                    ticket.clone(),
++                    bg_req,
++                    Arc::new(NoopSink),
++                    None,
++                    Box::new(move |out| {
++                        let _ = bg_tx.send(out.result);
++                    }),
++                )
++                .expect("bg submit");
++            {
++                let (mu, cv) = bg_sync.as_ref();
++                let mut st = mu.lock().unwrap_or_else(|p| p.into_inner());
++                while !st.0 {
++                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
++                }
++            }
++            let (t2_tx, t2_rx) = std::sync::mpsc::channel();
++            b.clone()
++                .submit_async(
++                    ticket.clone(),
++                    Arc::new(mk_req(7, 0x1111, t2, vec![img], [50; 16], true, 16, 16)),
++                    Arc::new(NoopSink),
++                    None,
++                    Box::new(move |out| {
++                        let _ = t2_tx.send(out.result);
++                    }),
++                )
++                .expect("mixed t2 submit");
++            {
++                let (mu, cv) = bg_sync.as_ref();
++                let mut st = mu.lock().unwrap_or_else(|p| p.into_inner());
++                st.1 = true;
++                cv.notify_all();
++            }
++            t2_rx
++                .recv_timeout(Duration::from_secs(5))
++                .expect("mixed t2 recv")
++                .expect("mixed t2 ok");
++            bg_rx
++                .recv_timeout(Duration::from_secs(5))
++                .expect("bg recv")
++                .expect("bg ok");
++            drop(b);
++            let h = (64 + 2 + 273) as u32;
++            assert_eq!(m.mm_steps, vec![(h, 16), (h + 16, 16)]);
++            assert_eq!(m.mm_rows, 33);
++        }
++    }
+ }
+diff --git a/control-plane/src/http.rs b/control-plane/src/http.rs
+index 50cfe6fc1bffd91576c3f29c2ddcd3a589eef3fe..ec1dc7a50f76e287c617427d01a7cd6efc61092a 100644
+--- a/control-plane/src/http.rs
++++ b/control-plane/src/http.rs
+@@ -1126,6 +1126,7 @@ async fn chat_completions(
+         divergence.hit_ratio_milli,
+     );
+     let session_request = parse_session_request(&headers, &auth, model_id, tok_hash)?;
++    let session_key = session_request.as_ref().map(|sreq| sreq.key);
+     let template_plan = if state.scheduler.supports_seed_drafts() {
+         DsmlTemplatePlan::build(&request, &state.tokenizer).map(Arc::new)
+     } else {
+@@ -1295,17 +1296,26 @@ async fn chat_completions(
+         } else {
+             text
+         };
++        let discard_session = || {
++            if let Some(key) = session_key {
++                state.scheduler.discard_parked_session(key);
++            }
++        };
+         let mut parser =
+             OutputParser::new_for_prompt(plan.thinking_enabled, plan.prompt_opens_think);
+-        parser
+-            .push(&output_text)
+-            .map_err(|err| ApiError::internal(format!("malformed model output: {err}")))?;
+-        parser
+-            .finish()
+-            .map_err(|err| ApiError::internal(format!("malformed model output: {err}")))?;
++        parser.push(&output_text).map_err(|err| {
++            discard_session();
++            ApiError::internal(format!("malformed model output: {err}"))
++        })?;
++        parser.finish().map_err(|err| {
++            discard_session();
++            ApiError::internal(format!("malformed model output: {err}"))
++        })?;
+         let parsed = parser.parsed();
+-        validate_parsed_calls(&request, &parsed)
+-            .map_err(|err| ApiError::internal(format!("invalid model tool call: {err}")))?;
++        validate_parsed_calls(&request, &parsed).map_err(|err| {
++            discard_session();
++            ApiError::internal(format!("invalid model tool call: {err}"))
++        })?;
+         armor_gate(
+             state.armor.clone(),
+             state.scheduler.fabric_gate_arc(),
+@@ -1316,7 +1326,10 @@ async fn chat_completions(
+             state.config.armor_gate_timeout,
+         )
+         .await
+-        .map_err(ArmorGateFailure::api_error)?;
++        .map_err(|failure| {
++            discard_session();
++            failure.api_error()
++        })?;
+         let cached_tokens = if live_prefix_cache {
+             // The engine owns the KV pages; its hit count is ground truth even
+             // when the software checkpoint matched more or less.
+@@ -1498,6 +1511,7 @@ async fn chat_completions(
+             state.config.stream_keepalive,
+             use_engine_text,
+             trace_capture,
++            session_key.map(|key| (key, state.scheduler.clone())),
+         );
+         let byte_stream = stream::unfold(sse, |mut sse| async move {
+             sse.next_bytes().await.map(|bytes| (bytes, sse))
+@@ -1558,6 +1572,7 @@ struct SseState {
+     keepalive: Duration,
+     trace_capture: Option<TraceCapture>,
+     completion_token_ids: Vec<u32>,
++    session_discard: Option<(SessionKey, Arc<Scheduler>)>,
+ }
+ 
+ impl Drop for SseState {
+@@ -1594,6 +1609,7 @@ impl SseState {
+         keepalive: Duration,
+         use_engine_text: bool,
+         trace_capture: Option<TraceCapture>,
++        session_discard: Option<(SessionKey, Arc<Scheduler>)>,
+     ) -> Self {
+         let mut queue = VecDeque::new();
+         queue.push_back(Bytes::from(sse_frame(&role_chunk(&meta))));
+@@ -1636,6 +1652,13 @@ impl SseState {
+             keepalive,
+             trace_capture,
+             completion_token_ids: Vec::new(),
++            session_discard,
++        }
++    }
++
++    fn discard_session(&self) {
++        if let Some((key, scheduler)) = &self.session_discard {
++            scheduler.discard_parked_session(*key);
+         }
+     }
+ 
+@@ -1756,11 +1779,14 @@ impl SseState {
+         }
+         match self.parser.push(&rendered) {
+             Ok(events) => self.process_events(events),
+-            Err(err) => self.fail(
+-                &format!("malformed model output: {err}"),
+-                "server_error",
+-                500,
+-            ),
++            Err(err) => {
++                self.discard_session();
++                self.fail(
++                    &format!("malformed model output: {err}"),
++                    "server_error",
++                    500,
++                );
++            }
+         }
+     }
+ 
+@@ -1829,6 +1855,7 @@ impl SseState {
+             match self.parser.push(&tail) {
+                 Ok(events) => self.process_events(events),
+                 Err(err) => {
++                    self.discard_session();
+                     self.fail(
+                         &format!("malformed model output: {err}"),
+                         "server_error",
+@@ -1841,6 +1868,7 @@ impl SseState {
+         match self.parser.finish() {
+             Ok(events) => self.process_events(events),
+             Err(err) => {
++                self.discard_session();
+                 self.fail(
+                     &format!("malformed model output: {err}"),
+                     "server_error",
+@@ -1851,6 +1879,7 @@ impl SseState {
+         }
+         let parsed = self.parser.parsed();
+         if let Err(err) = validate_parsed_calls(&self.request, &parsed) {
++            self.discard_session();
+             self.fail(
+                 &format!("invalid model tool call: {err}"),
+                 "server_error",
+@@ -1859,6 +1888,7 @@ impl SseState {
+             return;
+         }
+         if self.abort_if_failed() {
++            self.discard_session();
+             return;
+         }
+         let armor_authority = self.armor_authority.clone();
+@@ -1874,11 +1904,13 @@ impl SseState {
+         )
+         .await
+         {
++            self.discard_session();
+             let message = failure.message();
+             self.fail(&message, failure.kind(), failure.status().as_u16());
+             return;
+         }
+         if self.abort_if_failed() {
++            self.discard_session();
+             return;
+         }
+         let pending = std::mem::take(&mut self.pending_tool_events);
+@@ -3855,6 +3887,7 @@ mod tests {
+             keepalive,
+             use_engine_text,
+             None,
++            None,
+         );
+         (dir, sse)
+     }
+diff --git a/control-plane/src/scheduler.rs b/control-plane/src/scheduler.rs
+index a1b50718aff2008d08453e5feb5f24607cd6c874..54ff66283ddcac1249d088412649303b9994e5a0 100644
+--- a/control-plane/src/scheduler.rs
++++ b/control-plane/src/scheduler.rs
+@@ -836,6 +836,10 @@ impl Scheduler {
+         self.fabric_gate.clone()
+     }
+ 
++    pub fn discard_parked_session(&self, key: crate::session::SessionKey) {
++        self.backend.discard_parked_session(key);
++    }
++
+     pub fn speculator(&self) -> &Mutex<SuffixSpeculator> {
+         self.speculator.as_ref()
+     }
+diff --git a/kernels/runtime/include/halomesh_runtime.h b/kernels/runtime/include/halomesh_runtime.h
+index b580b035122e3e3ddece71983d94653267fbd833..021c4fc66852d16812fabeb65c6de634e32e5352 100644
+--- a/kernels/runtime/include/halomesh_runtime.h
++++ b/kernels/runtime/include/halomesh_runtime.h
+@@ -24,6 +24,10 @@
+ #define HM_DRAFT_SOURCE_SUFFIX 1u
+ #define HM_DRAFT_SOURCE_TEMPLATE 2u
+ #define HM_DRAFT_SOURCE_POOL 3u
++#define HM_PARKED_FLAG_HAS_IMAGES 1u
++#define HM_PARKED_FLAG_PREFIX_END 2u
++#define HM_PARKED_FLAG_PRUNED_TARGET 4u
++#define HM_PARKED_FLAG_FINISHED 8u
+ 
+ typedef struct {
+     const char *dev_name;
+@@ -68,10 +72,35 @@ typedef struct {
+     uint32_t flags; /* bit0: enable_speculation */
+ } hm_runtime_sample_params_t;
+ 
++typedef struct {
++    uint64_t scope_hash;
++    uint32_t image_index;
++    int32_t n_llm_h;
++    int32_t n_llm_w;
++    uint32_t policy;
++    uint32_t encoded;
++    uint32_t reserved0;
++    uint8_t vision_key[32];
++} hm_runtime_parked_image_t;
++
++typedef struct {
++    uint64_t scope_hash;
++    uint32_t processed;      /* KV rows computed (H - 1) */
++    uint32_t history_end;    /* expanded history end (H) */
++    uint32_t emitted;        /* cumulative emitted tokens */
++    uint32_t image_count;    /* total bound images */
++    uint32_t next_image;     /* consumed images (must equal image_count) */
++    uint32_t last_token_id;  /* pending token at history.end - 1 */
++    uint32_t flags;          /* HM_PARKED_FLAG_* */
++    uint32_t reserved0;
++} hm_runtime_parked_state_t;
++
+ HM_RUNTIME_ASSERT(sizeof(hm_runtime_link_cfg_t) == 40, "link cfg");
+ HM_RUNTIME_ASSERT(sizeof(hm_runtime_fabric_config_t) == 136, "fabric cfg");
+ HM_RUNTIME_ASSERT(sizeof(hm_runtime_image_t) == 32, "image");
+ HM_RUNTIME_ASSERT(sizeof(hm_runtime_sample_params_t) == 40, "sample params");
++HM_RUNTIME_ASSERT(sizeof(hm_runtime_parked_image_t) == 64, "parked image");
++HM_RUNTIME_ASSERT(sizeof(hm_runtime_parked_state_t) == 40, "parked state");
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -128,6 +157,12 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_revoke_scope(
+     hm_engine_t *eng, uint64_t scope_hash);
+ HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
+     hm_engine_t *eng, const hm_runtime_sample_params_t *params);
++/* Optional, rank zero. Read expanded history/image coordinates for a live
++ * sequence before parking or resuming a multimodal parked session. Never
++ * called on the decode hot path. */
++HM_RUNTIME_API hm_engine_status_t hm_engine_get_parked_state(
++    hm_engine_t *eng, uint32_t seq_id, hm_runtime_parked_state_t *out_state,
++    hm_runtime_parked_image_t *out_images, uint32_t image_cap);
+ /* Optional, rank zero. Seed external speculative draft tokens (suffix/template/pool)
+  * for a sequence before its next decode step. Overwrites any unconsumed seed for seq_id.
+  * Pass count == 0 to clear. */
+diff --git a/kernels/runtime/runtime.map b/kernels/runtime/runtime.map
+index e89b8b9b8cba539999718afd11ad3dc85fdb9127..fdddaf61130a4af38d42345fb09f4e7705f08629 100644
+--- a/kernels/runtime/runtime.map
++++ b/kernels/runtime/runtime.map
+@@ -7,6 +7,7 @@
+         hm_engine_create;
+         hm_engine_destroy;
+         hm_engine_free;
++        hm_engine_get_parked_state;
+         hm_engine_health;
+         hm_engine_load_shards;
+         hm_engine_purge_scope;
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 02f7f0491ac9693bdb36dc66755d9bce3ca835b5..8a27dbef19a8c15423202a28707ec6ecea8696e1 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -128,6 +128,13 @@ static void wipe_images_vec(std::vector<ImageStore> &images) {
+     for (auto &img : images) {
+         scrub_host_vec(img.bytes, false);
+         scrub_host_string(img.media_type);
++        explicit_bzero(img.vision_key.data(), img.vision_key.size());
++        img.scope_hash = 0;
++        img.vision_policy = 0;
++        img.has_vision_key = false;
++        img.encoded = false;
++        img.n_llm_h = img.n_llm_w = img.n_vit_h = img.n_vit_w = 0;
++        img.n_llm = 0;
+     }
+     images.clear();
+ }
+@@ -2564,6 +2571,71 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
+     }
+ }
+ 
++extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_get_parked_state(
++    hm_engine_t *eng, uint32_t seq_id, hm_runtime_parked_state_t *out_state,
++    hm_runtime_parked_image_t *out_images, uint32_t image_cap) {
++    if (!out_state) return HM_ENGINE_E_INVALID;
++    *out_state = {};
++    try {
++        if (!eng || eng->cfg.rank) return HM_ENGINE_E_INVALID;
++        std::lock_guard<std::mutex> lk(eng->step_mu);
++        if (!eng->fabric_ready || eng->fabric_fatal.load(std::memory_order_acquire))
++            return HM_ENGINE_E_RDMA;
++        const SeqState *s = seq_lookup(*eng, seq_id, false);
++        if (!s) return HM_ENGINE_E_INVALID;
++        if (s->images.size() > 32u) return HM_ENGINE_E_PROTOCOL;
++        const uint32_t image_count = uint32_t(s->images.size());
++        uint64_t scope = s->prefix.scope;
++        if (image_count) {
++            scope = s->images[0].scope_hash;
++            for (const auto &img : s->images) {
++                if (!img.scope_hash || img.scope_hash != scope) {
++                    scope = 0;
++                    break;
++                }
++            }
++        }
++        uint32_t flags = 0;
++        if (image_count) flags |= HM_PARKED_FLAG_HAS_IMAGES;
++        if (s->prefix_end) flags |= HM_PARKED_FLAG_PREFIX_END;
++        if (s->pruned_target) flags |= HM_PARKED_FLAG_PRUNED_TARGET;
++        if (s->finished) flags |= HM_PARKED_FLAG_FINISHED;
++        const uint32_t last_token =
++            (s->history.end > s->history.begin &&
++             ((s->history.end - 1u) % TokenHistory::capacity) < s->history.tokens.size())
++                ? s->history.at(s->history.end - 1u)
++                : 0u;
++        out_state->scope_hash = scope;
++        out_state->processed = s->processed;
++        out_state->history_end = s->history.end;
++        out_state->emitted = s->emitted;
++        out_state->image_count = image_count;
++        out_state->next_image = s->next_image;
++        out_state->last_token_id = last_token;
++        out_state->flags = flags;
++        if (image_count > image_cap || (image_count && !out_images))
++            return HM_ENGINE_E_CAPACITY;
++        for (uint32_t i = 0; i < image_count; ++i) {
++            const ImageStore &img = s->images[i];
++            const bool dims_ok = img.n_llm_h > 0 && img.n_llm_w > 0 &&
++                uint64_t(img.n_llm_h) * uint64_t(img.n_llm_w) + uint64_t(img.n_llm_h) + 2u <= 1024u &&
++                img.n_llm == img.n_llm_h * img.n_llm_w;
++            hm_runtime_parked_image_t &dst = out_images[i];
++            dst = {};
++            dst.scope_hash = img.scope_hash;
++            dst.image_index = img.image_index;
++            dst.n_llm_h = img.n_llm_h;
++            dst.n_llm_w = img.n_llm_w;
++            dst.policy = img.vision_policy;
++            dst.encoded = (img.encoded && img.has_vision_key && dims_ok) ? 1u : 0u;
++            std::memcpy(dst.vision_key, img.vision_key.data(), sizeof(dst.vision_key));
++        }
++        return HM_ENGINE_OK;
++    } catch (...) {
++        return HM_ENGINE_E_CAPACITY;
++    }
++}
++
+ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
+     hm_engine_t *eng, uint32_t seq_id, const uint32_t *tokens, uint32_t count, uint32_t source) {
+     try {
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index be7324487c58ff7d50bf31063129593380a76251..619ac322811559538a56781559a934f57f603dcc 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -390,6 +390,13 @@ struct ImageStore {
+     ~ImageStore() {
+         scrub_host_vec(bytes, false);
+         scrub_host_string(media_type);
++        explicit_bzero(vision_key.data(), vision_key.size());
++        scope_hash = 0;
++        vision_policy = 0;
++        has_vision_key = false;
++        encoded = false;
++        n_llm_h = n_llm_w = n_vit_h = n_vit_w = 0;
++        n_llm = 0;
+     }
+ 
+     uint64_t scope_hash = 0;
+@@ -397,6 +404,9 @@ struct ImageStore {
+     std::string media_type;
+     uint32_t seq_id = 0, image_index = 0;
+     bool encoded = false;
++    bool has_vision_key = false;
++    uint32_t vision_policy = 0;
++    std::array<uint8_t, 32> vision_key{};
+     int n_llm_h = 0, n_llm_w = 0, n_vit_h = 0, n_vit_w = 0;
+     uint32_t embed_row_base = 0;
+     int n_llm = 0;
+@@ -464,6 +474,7 @@ struct VisionStage {
+     uint64_t cursor = 0;
+     uint32_t seq_id = 0, next = 0, policy = 0;
+     int h = 0, w = 0, vh = 0, vw = 0;
++    bool has_key = false;
+     PrefixDigest key{};
+ };
+ struct VisionCache {
+diff --git a/kernels/runtime/src/vision.cpp b/kernels/runtime/src/vision.cpp
+index 0a98db00018901c8d2dbf6d68b498115d6000d6b..e8b3f6dff1b382e7fcb7b0d1dff7fcd1cc7f4f43 100644
+--- a/kernels/runtime/src/vision.cpp
++++ b/kernels/runtime/src/vision.cpp
+@@ -907,6 +907,13 @@ hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, uns
+         h = active.h;
+         w = active.w;
+         if (unsigned(h*w+h+2) > remaining) return HM_ENGINE_E_CAPACITY;
++        img.n_llm_h = h;
++        img.n_llm_w = w;
++        img.vision_policy = active.policy;
++        if (active.has_key) {
++            img.vision_key = active.key;
++            img.has_vision_key = true;
++        }
+         // The ordinary step broadcasts these rows directly from img_embed.
+         active = {};
+         return HM_ENGINE_OK;
+@@ -923,7 +930,10 @@ hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, uns
+     VisionCache::Entry *hit = nullptr;
+     if (!job.next) {
+         if (!vision_policy(e,job.policy)) return HM_ENGINE_E_INVALID;
+-        if (cacheable && !vision_key(img,e.manifest,job.policy,key)) return HM_ENGINE_E_LOAD;
++        if (img.scope_hash) {
++            if (!vision_key(img,e.manifest,job.policy,key)) return HM_ENGINE_E_LOAD;
++            job.has_key = true;
++        }
+         hit = cacheable ? cache.lookup(img.scope_hash,key) : nullptr;
+         if (hit) {
+             h = hit->h;
+@@ -956,6 +966,15 @@ hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, uns
+         if (!copy(out,cache.rows(hit))) return HM_ENGINE_E_HIP;
+         if (stage && finish_vision(e,0) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
+         job.next = kVisionLayers;
++        if (!stage) {
++            img.n_llm_h = h;
++            img.n_llm_w = w;
++            img.vision_policy = job.policy;
++            if (job.has_key) {
++                img.vision_key = key;
++                img.has_vision_key = true;
++            }
++        }
+         return HM_ENGINE_OK;
+     }
+     const unsigned end = stage ? job.next+1 : kVisionLayers;
+@@ -998,7 +1017,18 @@ hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, uns
+             return st == HM_ENGINE_OK ? HM_ENGINE_E_PROTOCOL : st;
+         }
+     }
+-    if (st == HM_ENGINE_OK) job.next = end;
++    if (st == HM_ENGINE_OK) {
++        job.next = end;
++        if (!stage) {
++            img.n_llm_h = h;
++            img.n_llm_w = w;
++            img.vision_policy = job.policy;
++            if (job.has_key) {
++                img.vision_key = key;
++                img.has_vision_key = true;
++            }
++        }
++    }
+     return st;
+ }
+ 

@@ -1,0 +1,69 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -3915,6 +3915,9 @@
+                 return;
+             }
+         };
++        for &index in &self.decode_indices {
++            active[index].window.begin_step(step_id);
++        }
+         let n_decodes = self.decode_indices.len();
+         self.batch.reset(step_id, n_decodes, n_decodes);
+         self.batch.batch.n_slots = n_decodes as u32;
+@@ -4169,6 +4172,9 @@
+             .sort_by_key(|&index| (active[index].cohort, index));
+         let n_decode = self.decode_indices.len();
+         let cold = cold.filter(|_| !active[chosen].prefill_yoco);
++        for &index in &self.decode_indices {
++            active[index].window.begin_step(self.next_step_id);
++        }
+         let (chosen, chunk) = if let Some(cold) = cold {
+             // Refresh the progress clock on first entry into mixed mode so queue
+             // waits or solo prefill time > 250 ms never appear stalled. Skip when
+@@ -4177,9 +4183,6 @@
+                 active[cold].progress_at = now;
+                 active[cold].prefill_mixed = true;
+             }
+-            for &i in &self.decode_indices {
+-                active[i].window.begin_step(self.next_step_id);
+-            }
+             let budget = MixedBudget {
+                 decode: Duration::from_micros(self.ema.decode_step_us),
+                 row: Duration::from_micros(self.ema.prefill_us_per_tok),
+@@ -4399,7 +4402,7 @@
+                 true,
+             );
+             self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
+-            if cold.is_some() && active[seq_index].terminal.is_none() {
++            if active[seq_index].terminal.is_none() {
+                 active[seq_index].window.record(Instant::now(), step_tokens);
+             }
+         }
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -657,12 +657,16 @@
+ #[derive(Default)]
+ pub(crate) struct DecodeWindow {
+     step: u64,
++    last_ok: u64,
+     times: VecDeque<Instant>,
+ }
+ 
+ impl DecodeWindow {
+     pub(crate) fn begin_step(&mut self, step: u64) {
+-        if self.step.checked_add(1) != Some(step) {
++        // Only a successful nonterminal record advances `last_ok`, so an
++        // abandoned preparation cannot hide a later successful step that this
++        // decoder missed. Preparing one id twice stays idempotent.
++        if self.last_ok.checked_add(1) != Some(step) {
+             self.times.clear();
+         }
+         if self.times.capacity() == 0 {
+@@ -681,6 +685,7 @@
+         let expired = (self.times.len() + count).saturating_sub(FLOOR);
+         self.times.drain(..expired);
+         self.times.extend(std::iter::repeat_n(at, count));
++        self.last_ok = self.step;
+         on_time
+     }
+ 

@@ -1,0 +1,235 @@
+--- a/kernels/hip/linear.hip
++++ b/kernels/hip/linear.hip
+@@ -1539,6 +1539,37 @@
+     for (unsigned i = 0; i < 8; ++i) total[i] = fmaf(scaled[i], sw, total[i]);
+ }
+ 
++// Keep the K32 rounding and scale order explicit for one 32-row column pair.
++template <bool Shared, class W>
++__device__ __forceinline__ void grouped_columns2(Acc &r0, Acc &r1, Fragment lo, Fragment hi,
++                                                 const Acc &sx, const W &w, unsigned c0,
++                                                 unsigned c1, unsigned slot) {
++    Acc p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, w.data.get(c0, 0), Acc{});
++    p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, w.data.get(c0, 1), p0);
++    Acc p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, w.data.get(c1, 0), Acc{});
++    p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, w.data.get(c1, 1), p1);
++    float sw0 = w.scale[W::scale_row(c0, slot)];
++    float sw1 = w.scale[W::scale_row(c1, slot)];
++    if constexpr (!Shared) {
++#pragma unroll
++        for (unsigned i = 0; i < 8; ++i) {
++            p0[i] = __builtin_rintf(p0[i]);
++            p1[i] = __builtin_rintf(p1[i]);
++        }
++    }
++    Acc s0, s1;
++#pragma unroll
++    for (unsigned i = 0; i < 8; ++i) {
++        s0[i] = p0[i] * sx[i];
++        s1[i] = p1[i] * sx[i];
++    }
++#pragma unroll
++    for (unsigned i = 0; i < 8; ++i) {
++        r0[i] = fmaf(s0[i], sw0, r0[i]);
++        r1[i] = fmaf(s1[i], sw1, r1[i]);
++    }
++}
++
+ template <unsigned Rows, Panel Layout>
+ constexpr unsigned grouped_threads = Rows <= 32 && Layout != Panel::padded ? 128 : 256;
+ 
+@@ -1597,22 +1628,56 @@
+     };
+     using A = ActTile;
+     using W = std::conditional_t<Layout == Panel::padded, Tile<bn>, CompactTile<bn, loaders>>;
++    // Routed BM64 cannot hold two depth-4 weight planes in three resident
++    // groups (128 KiB WGP LDS). Reuse one panel for W1 then W3 behind
++    // barriers that retire every read before the next write.
++    constexpr bool phased_weights = First && !Shared && Layout == Panel::padded && Rows == 64;
++    static_assert(!phased_weights || (columns == 2 && depth == 4 && projections == 2));
++    constexpr unsigned planes = phased_weights ? 1 : projections;
+     __shared__ A a[depth];
+-    __shared__ W weights[projections][depth];
++    __shared__ W weights[planes][depth];
+     Acc result[projections][columns]{};
+     WeightLoad next_w[projections][loads];
+-    auto fetch_panel = [&](unsigned z) {
++    auto fetch_plane = [&](unsigned q, unsigned z) {
+         if constexpr (workers > bn * loaders)
+             if (t >= bn * loaders) return;
++        auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
+ #pragma unroll
+-        for (unsigned q = 0; q < projections; ++q) {
+-            auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
++        for (unsigned i = 0; i < loads; ++i)
++            next_w[q][i] = fetch_weight<Shared, loaders>(
++                matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
++    };
++    auto fetch_panel = [&](unsigned z) {
+ #pragma unroll
+-            for (unsigned i = 0; i < loads; ++i)
+-                next_w[q][i] = fetch_weight<Shared, loaders>(
+-                    matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
++        for (unsigned q = 0; q < projections; ++q) fetch_plane(q, z);
++    };
++    auto stage_plane = [&](unsigned q, unsigned plane, unsigned z) {
++        if (workers <= bn * loaders || t < bn * loaders) {
++#pragma unroll
++            for (unsigned i = 0; i < loads; ++i) {
++                unsigned c = weight_row + i * (workers / loaders);
++                auto v = next_w[q][i];
++                if constexpr (requires { w.w1.scales.codes; }) {
++                    auto &matrix = q ? w.w3 : (First ? w.w1 : w.w2);
++                    unsigned b = z + WeightPanel<false, loaders>(t).block;
++                    size_t index = size_t(start + c) * blocks + b;
++                    if (start + c < n && b < blocks)
++                        v.code = unpack_scale2(matrix.scales, index, v.code);
++                }
++                stage_weight<Shared, !Shared>(weights[plane], c, v, err);
++            }
+         }
++        __builtin_amdgcn_sched_barrier(0);
+     };
++    auto stage_activations = [&](const Eight *next_x, const float *next_scale) {
++        if (row < Rows) {
++#pragma unroll
++            for (unsigned b = 0; b < depth; ++b) {
++                a[b].data.put_strip(row, strip, next_x[b]);
++                if (!strip) a[b].scale[row & 1][row >> 1] = next_scale[b];
++            }
++        }
++    };
+     fetch_panel(0);
+     for (unsigned z = 0; z < blocks; z += depth) {
+         // Issue activation loads while finishing the previous tile, then
+@@ -1627,86 +1692,60 @@
+             next_scale[b] = valid ? scales[i] : 0.f;
+         }
+         if (z) sync_lds();
++        if constexpr (phased_weights) {
++            auto phase = [&]<unsigned Q>() {
++                stage_plane(Q, 0, z);
++                if constexpr (!Q) stage_activations(next_x, next_scale);
++                sync_lds();
++                if (z + depth < blocks) fetch_plane(Q, z + depth);
++                if (active_wave && base < tile.rows && col < n) {
+ #pragma unroll
+-        for (unsigned q = 0; q < projections; ++q) {
+-            if (workers <= bn * loaders || t < bn * loaders) {
+-#pragma unroll
+-                for (unsigned i = 0; i < loads; ++i) {
+-                    unsigned c = weight_row + i * (workers / loaders);
+-                    auto v = next_w[q][i];
+-                    if constexpr (requires { w.w1.scales.codes; }) {
+-                        auto &matrix = q ? w.w3 : (First ? w.w1 : w.w2);
+-                        unsigned b = z + WeightPanel<false, loaders>(t).block;
+-                        size_t index = size_t(start + c) * blocks + b;
+-                        if (start + c < n && b < blocks)
+-                            v.code = unpack_scale2(matrix.scales, index, v.code);
++                    for (unsigned b = 0; b < depth; ++b) {
++                        if (z + b >= blocks) break;
++                        auto lo = a[b].data.get(base + lane, 0);
++                        auto hi = a[b].data.get(base + lane, 1);
++                        const float *sp = &a[b].scale[half][base >> 1];
++                        float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++                        Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++                        grouped_columns2<Shared>(result[Q][0], result[Q][1], lo, hi, sx,
++                                                 weights[0][b], bc + lane, bc + 16 + lane, b);
+                     }
+-                    stage_weight<Shared, !Shared>(weights[q], c, v, err);
+                 }
+-            }
+-            __builtin_amdgcn_sched_barrier(0);
+-        }
+-        if (row < Rows) {
++            };
++            phase.template operator()<0>();
++            sync_lds(); // retire every W1 read before W3 reuses the panel
++            phase.template operator()<1>();
++        } else {
+ #pragma unroll
++            for (unsigned q = 0; q < projections; ++q) stage_plane(q, q, z);
++            stage_activations(next_x, next_scale);
++            sync_lds();
++            if (z + depth < blocks) fetch_panel(z + depth);
++            if (!active_wave || base >= tile.rows || col >= n) continue;
++#pragma unroll
+             for (unsigned b = 0; b < depth; ++b) {
+-                a[b].data.put_strip(row, strip, next_x[b]);
+-                if (!strip) a[b].scale[row & 1][row >> 1] = next_scale[b];
+-            }
+-        }
+-        sync_lds();
+-        if (z + depth < blocks) fetch_panel(z + depth);
+-        if (!active_wave || base >= tile.rows || col >= n) continue;
++                if (z + b >= blocks) break;
++                auto lo = a[b].data.get(base + lane, 0);
++                auto hi = a[b].data.get(base + lane, 1);
++                const float *sp = &a[b].scale[half][base >> 1];
++                float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++                Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++                if constexpr (columns == 2) {
+ #pragma unroll
+-        for (unsigned b = 0; b < depth; ++b) {
+-            if (z + b >= blocks) break;
+-            auto lo = a[b].data.get(base + lane, 0);
+-            auto hi = a[b].data.get(base + lane, 1);
+-            const float *sp = &a[b].scale[half][base >> 1];
+-            float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+-            Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+-            if constexpr (columns == 2) {
++                    for (unsigned q = 0; q < projections; ++q)
++                        grouped_columns2<Shared>(result[q][0], result[q][1], lo, hi, sx,
++                                                 weights[q][b], bc + lane, bc + 16 + lane, b);
++                } else {
+ #pragma unroll
+-                for (unsigned q = 0; q < projections; ++q) {
+-                    unsigned c0 = bc + lane, c1 = bc + 16 + lane;
+-                    Acc p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        lo, weights[q][b].data.get(c0, 0), Acc{});
+-                    p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        hi, weights[q][b].data.get(c0, 1), p0);
+-                    Acc p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        lo, weights[q][b].data.get(c1, 0), Acc{});
+-                    p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        hi, weights[q][b].data.get(c1, 1), p1);
+-                    float sw0 = weights[q][b].scale[W::scale_row(c0, b)];
+-                    float sw1 = weights[q][b].scale[W::scale_row(c1, b)];
+-                    if constexpr (!Shared) {
++                    for (unsigned q = 0; q < projections; ++q)
+ #pragma unroll
+-                        for (unsigned i = 0; i < 8; ++i) {
+-                            p0[i] = __builtin_rintf(p0[i]);
+-                            p1[i] = __builtin_rintf(p1[i]);
++                        for (unsigned j = 0; j < columns; ++j) {
++                            if constexpr (wide_n && columns == 4)
++                                if (j == 2) __builtin_amdgcn_sched_barrier(0);
++                            grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
++                                                bc + 16 * j + lane, b);
+                         }
+-                    }
+-                    Acc s0, s1;
+-#pragma unroll
+-                    for (unsigned i = 0; i < 8; ++i) {
+-                        s0[i] = p0[i] * sx[i];
+-                        s1[i] = p1[i] * sx[i];
+-                    }
+-#pragma unroll
+-                    for (unsigned i = 0; i < 8; ++i) {
+-                        result[q][0][i] = fmaf(s0[i], sw0, result[q][0][i]);
+-                        result[q][1][i] = fmaf(s1[i], sw1, result[q][1][i]);
+-                    }
+                 }
+-            } else {
+-#pragma unroll
+-                for (unsigned q = 0; q < projections; ++q)
+-#pragma unroll
+-                    for (unsigned j = 0; j < columns; ++j) {
+-                        if constexpr (wide_n && columns == 4)
+-                            if (j == 2) __builtin_amdgcn_sched_barrier(0);
+-                        grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
+-                                            bc + 16 * j + lane, b);
+-                    }
+             }
+         }
+     }

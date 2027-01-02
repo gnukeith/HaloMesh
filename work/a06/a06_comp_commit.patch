@@ -1,0 +1,34 @@
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -3245,17 +3245,26 @@
+                 ops::window_restore_span(e.window_ring + size_t(s->slot) * kSpecSnapWinBytes,
+                                          e.spec_snap, p0, valid_rows, count - valid_rows,
+                                          run.row0);
+-                if (hipMemcpyAsync(e.comp_state + size_t(s->slot) * 3 * 4 * kKVDim,
++                /* k_compress_step leaves only the last two rows of a step in the two
++                 * parity slots, so the committed compressor state is a function of
++                 * rows valid_rows-2 and valid_rows-1 alone. Rewrite those two rows
++                 * instead of replaying every committed row. The snapshot restore is
++                 * only needed when one row is committed, because then one parity
++                 * slot must keep its pre-step value. */
++                if (valid_rows == 1 &&
++                    hipMemcpyAsync(e.comp_state + size_t(s->slot) * 3 * 4 * kKVDim,
+                                    e.spec_snap + kJournalBytes + run.slot_index*kSpecSnapCompBytes,
+                                    kSpecSnapCompBytes,
+                                    hipMemcpyDeviceToDevice, stream0) != hipSuccess)
+                     return HM_ENGINE_E_HIP;
++                const uint32_t comp_first = valid_rows > 1 ? valid_rows - 2 : 0;
+                 for (uint32_t cidx = 0; cidx < 3; ++cidx) {
+                     float *state = e.comp_state + ((size_t(s->slot) * 3 + cidx) * 4 * kKVDim);
+-                    ops::compression_step(spec_comp_save_kv(e.spec_snap, cidx) + size_t(run.row0)*kKVDim,
+-                                          spec_comp_save_gate(e.spec_snap, cidx) + size_t(run.row0)*kKVDim,
+-                                          valid_rows, p0, state, state + 2 * kKVDim, e.comp_kv_pairs,
+-                                          e.comp_gate_pairs);
++                    ops::compression_step(
++                        spec_comp_save_kv(e.spec_snap, cidx) + size_t(run.row0 + comp_first)*kKVDim,
++                        spec_comp_save_gate(e.spec_snap, cidx) + size_t(run.row0 + comp_first)*kKVDim,
++                        valid_rows - comp_first, p0 + comp_first, state, state + 2 * kKVDim,
++                        e.comp_kv_pairs, e.comp_gate_pairs);
+                 }
+                 if (snap.pages->rollback(s->pages, e, valid_rows)) {
+                     for (unsigned p = (p0+valid_rows-1)/kWindow+1; p <= snap.pages->last; ++p)

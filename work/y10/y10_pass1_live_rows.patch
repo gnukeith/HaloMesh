@@ -1,0 +1,163 @@
+--- a/kernels/runtime/src/dspine2.cpp
++++ b/kernels/runtime/src/dspine2.cpp
+@@ -33,7 +33,9 @@
+ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
+                                           const float *dev_vals, uint32_t rows, uint32_t k,
+                                           uint32_t *merged_ids, float *merged_vals,
+-                                          bool ordered = true, bool already_synced = false) {
++                                          bool ordered = true, bool already_synced = false,
++                                          uint32_t out_row_period = 0u,
++                                          uint32_t out_row_gap = 0u) {
+     const size_t n = size_t(rows) * k;
+     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
+     if (n > kDspine2MaxP1 || !e.dspine2_pkt_local_pin || !merged_ids || !merged_vals)
+@@ -62,7 +64,7 @@
+                     n * sizeof(float));
+     }
+     dspine2_merge_topk(e.dspine2_rank_ids.data(), e.dspine2_rank_vals.data(), rows, k, k,
+-                       merged_ids, merged_vals, ordered);
++                       merged_ids, merged_vals, ordered, out_row_period, out_row_gap);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -623,7 +625,7 @@
+ 
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+-                        bool ordered) {
++                        bool ordered, uint32_t out_row_period, uint32_t out_row_gap) {
+     const size_t stride = size_t(rows) * k_per_rank;
+     auto pack_key = [](float val, uint32_t id) -> uint64_t {
+         uint32_t raw = 0;
+@@ -655,6 +657,11 @@
+ 
+     uint32_t hist[2048];
+     for (uint32_t r = 0; r < rows; ++r) {
++        // Rows may arrive packed `out_row_period` per group while every consumer still
++        // indexes the original layout: spread each group by `out_row_gap` rows.
++        const size_t out_base =
++            (out_row_period ? size_t(r) + size_t(r / out_row_period) * out_row_gap : size_t(r)) *
++            k_out;
+         keys.clear();
+         bool high_id = false;
+         uint32_t or_id = 0u;
+@@ -695,12 +702,12 @@
+             if (keep < fb.size()) std::nth_element(fb.begin(), fb.begin() + keep, fb.end(), cmp);
+             if (ordered) std::sort(fb.begin(), fb.begin() + keep, cmp);
+             for (size_t i = 0; i < keep; ++i) {
+-                out_ids[size_t(r) * k_out + i] = fb[i].id;
+-                out_vals[size_t(r) * k_out + i] = fb[i].val;
++                out_ids[out_base + i] = fb[i].id;
++                out_vals[out_base + i] = fb[i].val;
+             }
+             for (size_t i = keep; i < k_out; ++i) {
+-                out_ids[size_t(r) * k_out + i] = UINT32_MAX;
+-                out_vals[size_t(r) * k_out + i] = -INFINITY;
++                out_ids[out_base + i] = UINT32_MAX;
++                out_vals[out_base + i] = -INFINITY;
+             }
+             continue;
+         }
+@@ -802,12 +809,12 @@
+             uint32_t id = 0;
+             float v = 0.f;
+             unpack_key(keep_buf[i], id, v);
+-            out_ids[size_t(r) * k_out + i] = id;
+-            out_vals[size_t(r) * k_out + i] = v;
++            out_ids[out_base + i] = id;
++            out_vals[out_base + i] = v;
+         }
+         for (size_t i = keep; i < k_out; ++i) {
+-            out_ids[size_t(r) * k_out + i] = UINT32_MAX;
+-            out_vals[size_t(r) * k_out + i] = -INFINITY;
++            out_ids[out_base + i] = UINT32_MAX;
++            out_vals[out_base + i] = -INFINITY;
+         }
+     }
+ }
+@@ -1755,12 +1762,41 @@
+ 
+     const size_t p1_n = size_t(rows) * k_cand;
+     if (p1_n > kDspine2MaxP1) return HM_ENGINE_E_CAPACITY;
+-    if (hipMemcpyAsync(e.dspine2_pkt_local_pin, e.dspine2_cand_ids, p1_n * sizeof(uint32_t),
+-                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.dspine2_pkt_local_pin + p1_n * sizeof(uint32_t), e.dspine2_cand_vals,
+-                       p1_n * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+-        !sync_producer(e, uint32_t(p1_n)))
+-        return HM_ENGINE_E_HIP;
++    // Only rows at depth j < max_count are ever consumed: slot-0 selection (j == 0),
++    // sampled prefix stopping (j < count[b]) and tail packing (j < eff_max_count, every b,
++    // and eff_max_count <= max_count). Rows at depth >= max_count are still GEMM'd and
++    // still pass through dspine2_topk_local with every validation, but they are never
++    // shipped or merged. Live rows travel packed as [b * max_count + j] and are merged
++    // back into their original [b * 8 + j] output slot, so no consumer index changes.
++    const bool live_trim = max_count && max_count < kDspine2Block;
++    const uint32_t live_rows = live_trim ? bs * max_count : rows;
++    const size_t live_n = size_t(live_rows) * k_cand;
++    const size_t trim_row_bytes = size_t(max_count) * k_cand * sizeof(uint32_t);
++    const size_t full_row_bytes = size_t(kDspine2Block) * k_cand * sizeof(uint32_t);
++    static_assert(sizeof(float) == sizeof(uint32_t));
++    {
++        bool staged_ok = false;
++        if (live_trim) {
++            staged_ok =
++                hipMemcpy2DAsync(e.dspine2_pkt_local_pin, trim_row_bytes, e.dspine2_cand_ids,
++                                 full_row_bytes, trim_row_bytes, bs, hipMemcpyDeviceToHost,
++                                 stream) == hipSuccess &&
++                hipMemcpy2DAsync(e.dspine2_pkt_local_pin + live_n * sizeof(uint32_t),
++                                 trim_row_bytes, e.dspine2_cand_vals, full_row_bytes,
++                                 trim_row_bytes, bs, hipMemcpyDeviceToHost,
++                                 stream) == hipSuccess;
++        } else {
++            staged_ok =
++                hipMemcpyAsync(e.dspine2_pkt_local_pin, e.dspine2_cand_ids,
++                               live_n * sizeof(uint32_t), hipMemcpyDeviceToHost,
++                               stream) == hipSuccess &&
++                hipMemcpyAsync(e.dspine2_pkt_local_pin + live_n * sizeof(uint32_t),
++                               e.dspine2_cand_vals, live_n * sizeof(float),
++                               hipMemcpyDeviceToHost, stream) == hipSuccess;
++        }
++        // Unchanged producer-sync policy: same call, same element count as before.
++        if (!staged_ok || !sync_producer(e, uint32_t(p1_n))) return HM_ENGINE_E_HIP;
++    }
+ 
+     // Overlap independent tail_h_norm + paired GU_h (35.4 MB) on GPU while CPU runs
+     // Pass-1 RDMA AllGather, radix merge, slot-0 selection, and candidate packing.
+@@ -1787,8 +1823,10 @@
+     // Pass-1 consumers (prefix length stopping, candidate packing, and slot-0 selection
+     // with Rank-0 agreement) do not require global sorted output; keep exact winner-set
+     // and (val desc, id asc) boundary tie-breaking inside dspine2_merge_topk(..., false).
+-    st = dspine2_allgather_topk(e, e.dspine2_cand_ids, e.dspine2_cand_vals, rows, k_cand,
+-                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true);
++    st = dspine2_allgather_topk(e, e.dspine2_cand_ids, e.dspine2_cand_vals, live_rows, k_cand,
++                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true,
++                                live_trim ? max_count : 0u,
++                                live_trim ? kDspine2Block - max_count : 0u);
+     if (st != HM_ENGINE_OK) return st;
+ 
+     // Slot 0 selection directly from Pass-1 (tail_protect_slot0 = true).
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -1223,6 +1223,10 @@
+     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
+            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
+            (uint32_t(e.engram_allgather_embed) << 3) |
++           (1u << 5) | /* reserved capability bit: Pass-1 ships and merges only rows at depth
++                          < max_count, so the Pass-1 AllGather packet length is revision
++                          specific. Bit 4 stays reserved for the dead-block-elision revision.
++                          Mixed revisions must fail here, before any drafter collective. */
+            (7u << 16); /* Stage-3 rev 7: versioned kCmdRevoke admin scrub protocol */
+ }
+ 
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -2087,7 +2087,8 @@
+                                                    uint32_t owner_rank = 0u);
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+-                        bool ordered = true);
++                        bool ordered = true, uint32_t out_row_period = 0u,
++                        uint32_t out_row_gap = 0u);
+ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
+                                  unsigned active, uint64_t step);
+ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);

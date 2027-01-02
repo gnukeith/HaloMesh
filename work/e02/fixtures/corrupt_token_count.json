@@ -1,0 +1,102 @@
+{
+  "identity": {
+    "architecture": "nemochonk",
+    "base_model": null,
+    "file_type": "MOSTLY_BF16",
+    "finetune": null,
+    "license": "other",
+    "name": "fixture-target",
+    "source": {}
+  },
+  "mtp": {
+    "block_size": 5,
+    "declared_depth": 3,
+    "declared_stages": 1,
+    "dspark_activated": 3,
+    "dspark_experts": 128,
+    "markov_rank": 256,
+    "mtp_namespace": "mtp_layers.<i>.*",
+    "noise_token_id": 128799,
+    "target_layer_ids": [
+      37,
+      38,
+      39
+    ],
+    "tensors_present": true,
+    "trunk_experts": 512
+  },
+  "positional": {
+    "beta_fast": 32,
+    "beta_slow": 1,
+    "head_dim": 256,
+    "max_position_embeddings": 1048576,
+    "n_heads": 32,
+    "original_max_position": 65536,
+    "rope_factor": 16,
+    "rope_head_dim": 64,
+    "rope_scaling_type": "yarn",
+    "rope_theta": 10000.0,
+    "window_size": 128
+  },
+  "provenance": {
+    "abliterated_tag": false,
+    "declared_dtype": "bf16",
+    "declared_expert_dtype": "mxfp4",
+    "declared_finetune": false,
+    "quantization": null,
+    "tags": []
+  },
+  "recurrence": {
+    "conv_kernel": 4,
+    "decay_min": -20.0,
+    "group_count": 40,
+    "hyper_connection_count": 3,
+    "inner_size": 2560,
+    "present": true,
+    "state_size": 128,
+    "time_step_rank": 40
+  },
+  "sampling": {
+    "mtp_dsa": null,
+    "mtp_is_moe": true,
+    "norm_strategy": "megatron",
+    "target_activation_layers": "-1"
+  },
+  "tensors": {
+    "count": 4,
+    "dtype_histogram": {
+      "BF16": 2,
+      "MXFP4": 2
+    },
+    "mtp_like_count": 1,
+    "mtp_like_sample": [],
+    "names_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "patterns": {
+      "blk.N.attn_q.weight": 2,
+      "mtp_layers.N.gate.weight": 1
+    }
+  },
+  "vocab": {
+    "add_bos": true,
+    "add_eos": false,
+    "bos_id": 1,
+    "eos_id": 2,
+    "id_shift_vs_tekken": 1000,
+    "merge_count": 532391,
+    "merges_fp": {
+      "count": 532391,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "pad_id": 11,
+    "pre": "tekken-num3",
+    "special_token_count": 1000,
+    "token_count": 262145,
+    "tokenizer_model": "gpt2",
+    "tokens_fp": {
+      "count": 262144,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "unk_id": 0,
+    "vocab_size": 262144
+  }
+}

@@ -1,0 +1,956 @@
+{
+  "baseline": {
+    "installed_tree": "e8c43d4220d1ea83fd6a71a505dfc9f10b7ea207",
+    "base": "db0143abed1c91c5c69f984f0cd69f7df934949d",
+    "live_e8_manifest": "224f1747",
+    "guard04_overlay": "9cbf2d9d",
+    "head_pruned": "b57436c52299ba973a1c7a84e73e5d15824e40fd",
+    "d461_patch_sha256": "8207ddce153eefd76a7407198d36c57e28aa6f8459181c6632d23640af1986ef"
+  },
+  "candidate_ladder_3600": [
+    {
+      "target_tokens": 131072,
+      "quota": {
+        "target_tokens": 131072,
+        "checkpointed_tokens": 131072,
+        "tail_tokens": 0,
+        "full_pages": 1024,
+        "page_payload_bytes": 113920,
+        "page_bytes": 116654080,
+        "checkpoint_bytes": 119383982,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 122113884,
+        "user_quota_bytes": 268424000,
+        "kv_limit_bytes": 1073696000,
+        "pool_bytes": 1073741824,
+        "pool_pages": 9425,
+        "pool_used_pages": 1024,
+        "pool_used_bytes": 116654080,
+        "pool_remaining_after_checkpoint_bytes": 954312018,
+        "pool_remaining_after_lease_bytes": 951582116,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 122113884,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 3600.0,
+        "stream_idle_timeout_secs": 3600.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 60.0,
+        "backend_configured_explicitly": true,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": true
+      },
+      "schedule": {
+        "target_tokens": 131072,
+        "chunk_tokens": 8192,
+        "chunks": 16,
+        "full_chunks": 16,
+        "tail_chunk_tokens": 0,
+        "microbatches": 32,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 2184.5333333333333,
+        "seconds_per_chunk_budget": 3.75,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 1019.9079645734911
+      }
+    },
+    {
+      "target_tokens": 262144,
+      "quota": {
+        "target_tokens": 262144,
+        "checkpointed_tokens": 262144,
+        "tail_tokens": 0,
+        "full_pages": 2048,
+        "page_payload_bytes": 113920,
+        "page_bytes": 233308160,
+        "checkpoint_bytes": 236038062,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 238767964,
+        "user_quota_bytes": 268424000,
+        "kv_limit_bytes": 1073696000,
+        "pool_bytes": 1073741824,
+        "pool_pages": 9425,
+        "pool_used_pages": 2048,
+        "pool_used_bytes": 233308160,
+        "pool_remaining_after_checkpoint_bytes": 837657938,
+        "pool_remaining_after_lease_bytes": 834928036,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 238767964,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 3600.0,
+        "stream_idle_timeout_secs": 3600.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 60.0,
+        "backend_configured_explicitly": true,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": true
+      },
+      "schedule": {
+        "target_tokens": 262144,
+        "chunk_tokens": 8192,
+        "chunks": 32,
+        "full_chunks": 32,
+        "tail_chunk_tokens": 0,
+        "microbatches": 64,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 4369.066666666667,
+        "seconds_per_chunk_budget": 1.875,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 2039.8159291469822
+      }
+    },
+    {
+      "target_tokens": 409600,
+      "quota": {
+        "target_tokens": 409600,
+        "checkpointed_tokens": 409600,
+        "tail_tokens": 0,
+        "full_pages": 3200,
+        "page_payload_bytes": 113920,
+        "page_bytes": 364544000,
+        "checkpoint_bytes": 367273902,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 370003804,
+        "user_quota_bytes": 268424000,
+        "kv_limit_bytes": 1073696000,
+        "pool_bytes": 1073741824,
+        "pool_pages": 9425,
+        "pool_used_pages": 3200,
+        "pool_used_bytes": 364544000,
+        "pool_remaining_after_checkpoint_bytes": 706422098,
+        "pool_remaining_after_lease_bytes": 703692196,
+        "checkpoint_fits_quota": false,
+        "fits_quota_with_lease": false,
+        "quota_deficit_bytes": 98849902,
+        "quota_deficit_with_lease_bytes": 101579804,
+        "minimum_user_quota_bytes": 370003804,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 3600.0,
+        "stream_idle_timeout_secs": 3600.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 128.51355666666666,
+        "backend_configured_explicitly": true,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": true
+      },
+      "schedule": {
+        "target_tokens": 409600,
+        "chunk_tokens": 8192,
+        "chunks": 50,
+        "full_chunks": 50,
+        "tail_chunk_tokens": 0,
+        "microbatches": 100,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 6826.666666666667,
+        "seconds_per_chunk_budget": 1.2,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 3187.2123892921595
+      }
+    }
+  ],
+  "installed_ladder_3600": [
+    {
+      "target_tokens": 131072,
+      "quota": {
+        "target_tokens": 131072,
+        "checkpointed_tokens": 131072,
+        "tail_tokens": 0,
+        "full_pages": 1024,
+        "page_payload_bytes": 113920,
+        "page_bytes": 116654080,
+        "checkpoint_bytes": 119383982,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 122113884,
+        "user_quota_bytes": 7179432000,
+        "kv_limit_bytes": 28717728000,
+        "pool_bytes": 4294967296,
+        "pool_pages": 37701,
+        "pool_used_pages": 1024,
+        "pool_used_bytes": 116654080,
+        "pool_remaining_after_checkpoint_bytes": 28598344018,
+        "pool_remaining_after_lease_bytes": 28595614116,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 122113884,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 3600.0,
+        "stream_idle_timeout_secs": 3600.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 60.0,
+        "backend_configured_explicitly": true,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": true
+      },
+      "schedule": {
+        "target_tokens": 131072,
+        "chunk_tokens": 8192,
+        "chunks": 16,
+        "full_chunks": 16,
+        "tail_chunk_tokens": 0,
+        "microbatches": 32,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 2184.5333333333333,
+        "seconds_per_chunk_budget": 3.75,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 1019.9079645734911
+      }
+    },
+    {
+      "target_tokens": 262144,
+      "quota": {
+        "target_tokens": 262144,
+        "checkpointed_tokens": 262144,
+        "tail_tokens": 0,
+        "full_pages": 2048,
+        "page_payload_bytes": 113920,
+        "page_bytes": 233308160,
+        "checkpoint_bytes": 236038062,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 238767964,
+        "user_quota_bytes": 7179432000,
+        "kv_limit_bytes": 28717728000,
+        "pool_bytes": 4294967296,
+        "pool_pages": 37701,
+        "pool_used_pages": 2048,
+        "pool_used_bytes": 233308160,
+        "pool_remaining_after_checkpoint_bytes": 28481689938,
+        "pool_remaining_after_lease_bytes": 28478960036,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 238767964,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 3600.0,
+        "stream_idle_timeout_secs": 3600.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 60.0,
+        "backend_configured_explicitly": true,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": true
+      },
+      "schedule": {
+        "target_tokens": 262144,
+        "chunk_tokens": 8192,
+        "chunks": 32,
+        "full_chunks": 32,
+        "tail_chunk_tokens": 0,
+        "microbatches": 64,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 4369.066666666667,
+        "seconds_per_chunk_budget": 1.875,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 2039.8159291469822
+      }
+    },
+    {
+      "target_tokens": 409600,
+      "quota": {
+        "target_tokens": 409600,
+        "checkpointed_tokens": 409600,
+        "tail_tokens": 0,
+        "full_pages": 3200,
+        "page_payload_bytes": 113920,
+        "page_bytes": 364544000,
+        "checkpoint_bytes": 367273902,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 370003804,
+        "user_quota_bytes": 7179432000,
+        "kv_limit_bytes": 28717728000,
+        "pool_bytes": 4294967296,
+        "pool_pages": 37701,
+        "pool_used_pages": 3200,
+        "pool_used_bytes": 364544000,
+        "pool_remaining_after_checkpoint_bytes": 28350454098,
+        "pool_remaining_after_lease_bytes": 28347724196,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 370003804,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 3600.0,
+        "stream_idle_timeout_secs": 3600.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 128.51355666666666,
+        "backend_configured_explicitly": true,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": true
+      },
+      "schedule": {
+        "target_tokens": 409600,
+        "chunk_tokens": 8192,
+        "chunks": 50,
+        "full_chunks": 50,
+        "tail_chunk_tokens": 0,
+        "microbatches": 100,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 6826.666666666667,
+        "seconds_per_chunk_budget": 1.2,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 3187.2123892921595
+      }
+    }
+  ],
+  "default_timeout_ladder": [
+    {
+      "target_tokens": 131072,
+      "quota": {
+        "target_tokens": 131072,
+        "checkpointed_tokens": 131072,
+        "tail_tokens": 0,
+        "full_pages": 1024,
+        "page_payload_bytes": 113920,
+        "page_bytes": 116654080,
+        "checkpoint_bytes": 119383982,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 122113884,
+        "user_quota_bytes": 268424000,
+        "kv_limit_bytes": 1073696000,
+        "pool_bytes": 1073741824,
+        "pool_pages": 9425,
+        "pool_used_pages": 1024,
+        "pool_used_bytes": 116654080,
+        "pool_remaining_after_checkpoint_bytes": 954312018,
+        "pool_remaining_after_lease_bytes": 951582116,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 122113884,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 120.0,
+        "stream_idle_timeout_secs": 120.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 60.0,
+        "backend_configured_explicitly": false,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": false
+      },
+      "schedule": {
+        "target_tokens": 131072,
+        "chunk_tokens": 8192,
+        "chunks": 16,
+        "full_chunks": 16,
+        "tail_chunk_tokens": 0,
+        "microbatches": 32,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 2184.5333333333333,
+        "seconds_per_chunk_budget": 3.75,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 1019.9079645734911
+      }
+    },
+    {
+      "target_tokens": 262144,
+      "quota": {
+        "target_tokens": 262144,
+        "checkpointed_tokens": 262144,
+        "tail_tokens": 0,
+        "full_pages": 2048,
+        "page_payload_bytes": 113920,
+        "page_bytes": 233308160,
+        "checkpoint_bytes": 236038062,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 238767964,
+        "user_quota_bytes": 268424000,
+        "kv_limit_bytes": 1073696000,
+        "pool_bytes": 1073741824,
+        "pool_pages": 9425,
+        "pool_used_pages": 2048,
+        "pool_used_bytes": 233308160,
+        "pool_remaining_after_checkpoint_bytes": 837657938,
+        "pool_remaining_after_lease_bytes": 834928036,
+        "checkpoint_fits_quota": true,
+        "fits_quota_with_lease": true,
+        "quota_deficit_bytes": 0,
+        "quota_deficit_with_lease_bytes": 0,
+        "minimum_user_quota_bytes": 238767964,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 120.0,
+        "stream_idle_timeout_secs": 120.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 60.0,
+        "backend_configured_explicitly": false,
+        "backend_covers": true,
+        "stream_idle_covers": true,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": false
+      },
+      "schedule": {
+        "target_tokens": 262144,
+        "chunk_tokens": 8192,
+        "chunks": 32,
+        "full_chunks": 32,
+        "tail_chunk_tokens": 0,
+        "microbatches": 64,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 4369.066666666667,
+        "seconds_per_chunk_budget": 1.875,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 2039.8159291469822
+      }
+    },
+    {
+      "target_tokens": 409600,
+      "quota": {
+        "target_tokens": 409600,
+        "checkpointed_tokens": 409600,
+        "tail_tokens": 0,
+        "full_pages": 3200,
+        "page_payload_bytes": 113920,
+        "page_bytes": 364544000,
+        "checkpoint_bytes": 367273902,
+        "active_lease_bytes": 2729902,
+        "peak_bytes": 370003804,
+        "user_quota_bytes": 268424000,
+        "kv_limit_bytes": 1073696000,
+        "pool_bytes": 1073741824,
+        "pool_pages": 9425,
+        "pool_used_pages": 3200,
+        "pool_used_bytes": 364544000,
+        "pool_remaining_after_checkpoint_bytes": 706422098,
+        "pool_remaining_after_lease_bytes": 703692196,
+        "checkpoint_fits_quota": false,
+        "fits_quota_with_lease": false,
+        "quota_deficit_bytes": 98849902,
+        "quota_deficit_with_lease_bytes": 101579804,
+        "minimum_user_quota_bytes": 370003804,
+        "fits_pool": true,
+        "prefix_slots_required": 1,
+        "prefix_storage_bytes": 401604608,
+        "fits_prefix_slots": true
+      },
+      "timeout": {
+        "backend_timeout_secs": 120.0,
+        "stream_idle_timeout_secs": 120.0,
+        "stream_keepalive_secs": 15.0,
+        "required_seconds": 128.51355666666666,
+        "backend_configured_explicitly": false,
+        "backend_covers": false,
+        "stream_idle_covers": false,
+        "keepalive_below_client_socket_timeout": true,
+        "ready": false
+      },
+      "schedule": {
+        "target_tokens": 409600,
+        "chunk_tokens": 8192,
+        "chunks": 50,
+        "full_chunks": 50,
+        "tail_chunk_tokens": 0,
+        "microbatches": 100,
+        "pingpong_enabled": true,
+        "yoco_skip_available": true,
+        "target_seconds": 60.0,
+        "required_tok_per_s": 6826.666666666667,
+        "seconds_per_chunk_budget": 1.2,
+        "historical_stock_seconds": 385.54067,
+        "three_x_seconds": 128.51355666666666,
+        "three_x_tok_per_s": 3187.2123892921595
+      }
+    }
+  ],
+  "memory_1gib": [
+    {
+      "rank": 0,
+      "weights_aligned": 103356039168,
+      "vision_steady": 1557708800,
+      "dspine2_caches": 1041039360,
+      "workspace_total": 6301290916,
+      "engram_actual": 8827296064,
+      "observed_installed_mem_available": 3326046208,
+      "total_bytes": 121083374308,
+      "headroom_to_122gib_bytes": 9913128220,
+      "headroom_gib": 9.232320096343756,
+      "predicted_available_gib": 6.097621917724609,
+      "pool_pages": 9425,
+      "pool_pages_bytes": 1073696000,
+      "os_reserve_ok": true
+    },
+    {
+      "rank": 1,
+      "weights_aligned": 103360233472,
+      "vision_steady": 30720,
+      "dspine2_caches": 1023508480,
+      "workspace_total": 6301276580,
+      "engram_actual": 9252285120,
+      "observed_installed_mem_available": 4764524544,
+      "total_bytes": 119937334372,
+      "headroom_to_122gib_bytes": 11059168156,
+      "headroom_gib": 10.299652960151434,
+      "predicted_available_gib": 7.437309265136719,
+      "pool_pages": 9425,
+      "pool_pages_bytes": 1073696000,
+      "os_reserve_ok": true
+    },
+    {
+      "rank": 2,
+      "weights_aligned": 103358136320,
+      "vision_steady": 30720,
+      "dspine2_caches": 1023508480,
+      "workspace_total": 6301276580,
+      "engram_actual": 9252302016,
+      "observed_installed_mem_available": 4884660224,
+      "total_bytes": 119935254116,
+      "headroom_to_122gib_bytes": 11061248412,
+      "headroom_gib": 10.301590349525213,
+      "predicted_available_gib": 7.5491943359375,
+      "pool_pages": 9425,
+      "pool_pages_bytes": 1073696000,
+      "os_reserve_ok": true
+    }
+  ],
+  "memory_4gib": [
+    {
+      "rank": 0,
+      "weights_aligned": 103356039168,
+      "vision_steady": 1557708800,
+      "dspine2_caches": 1041039360,
+      "workspace_total": 9522492836,
+      "engram_actual": 8827296064,
+      "observed_installed_mem_available": 3326046208,
+      "total_bytes": 124304576228,
+      "headroom_to_122gib_bytes": 6691926300,
+      "headroom_gib": 6.232342030853033,
+      "predicted_available_gib": 3.0976219177246094,
+      "pool_pages": 37701,
+      "pool_pages_bytes": 4294897920,
+      "os_reserve_ok": true
+    },
+    {
+      "rank": 1,
+      "weights_aligned": 103360233472,
+      "vision_steady": 30720,
+      "dspine2_caches": 1023508480,
+      "workspace_total": 9522478500,
+      "engram_actual": 9252285120,
+      "observed_installed_mem_available": 4764524544,
+      "total_bytes": 123158536292,
+      "headroom_to_122gib_bytes": 7837966236,
+      "headroom_gib": 7.299674894660711,
+      "predicted_available_gib": 4.437309265136719,
+      "pool_pages": 37701,
+      "pool_pages_bytes": 4294897920,
+      "os_reserve_ok": true
+    },
+    {
+      "rank": 2,
+      "weights_aligned": 103358136320,
+      "vision_steady": 30720,
+      "dspine2_caches": 1023508480,
+      "workspace_total": 9522478500,
+      "engram_actual": 9252302016,
+      "observed_installed_mem_available": 4884660224,
+      "total_bytes": 123156456036,
+      "headroom_to_122gib_bytes": 7840046492,
+      "headroom_gib": 7.301612284034491,
+      "predicted_available_gib": 4.5491943359375,
+      "pool_pages": 37701,
+      "pool_pages_bytes": 4294897920,
+      "os_reserve_ok": true
+    }
+  ],
+  "schedule_409k": {
+    "target_tokens": 409600,
+    "chunk_tokens": 8192,
+    "chunks": 50,
+    "full_chunks": 50,
+    "tail_chunk_tokens": 0,
+    "microbatches": 100,
+    "pingpong_enabled": true,
+    "yoco_skip_available": true,
+    "target_seconds": 60.0,
+    "required_tok_per_s": 6826.666666666667,
+    "seconds_per_chunk_budget": 1.2,
+    "historical_stock_seconds": 385.54067,
+    "three_x_seconds": 128.51355666666666,
+    "three_x_tok_per_s": 3187.2123892921595
+  },
+  "tool_return_budget": {
+    "phases": [
+      {
+        "key": "gateway_prep",
+        "budget_ms": 20.0,
+        "fields": "prefix_verify_start_ns - arrival_ns",
+        "source": "http.rs:1094-1151,1201",
+        "guard_required": false,
+        "note": "Auth before body; 16 MiB cap; prompt/tokenize/digest; remove trace_capture second JSON parse/clone and require incremental session token cache at 409.6k."
+      },
+      {
+        "key": "prefix_verify",
+        "budget_ms": 5.0,
+        "fields": "prefix_verify_end_ns - prefix_verify_start_ns",
+        "source": "http.rs:513-545,1201-1241",
+        "guard_required": false,
+        "note": "Gateway prefix claim/software acquire_hit; live path skips coalescer; no 2 s coalesce wait on tool return."
+      },
+      {
+        "key": "enqueue_dispatch",
+        "budget_ms": 5.0,
+        "fields": "enqueued_ns - prefix_verify_end_ns",
+        "source": "http.rs:1309/1539 submit_async_with_prefix_hints",
+        "guard_required": false,
+        "note": "Gateway submit/dispatch to scheduler queue; HALO-18 owns enqueued_ns."
+      },
+      {
+        "key": "queue_wait",
+        "budget_ms": 5.0,
+        "fields": "first_scheduled_ns - enqueued_ns",
+        "source": "ffi.rs worker admit_pending",
+        "guard_required": false,
+        "note": "Queue wait before worker scheduling; HALO-18 owns first_scheduled_ns."
+      },
+      {
+        "key": "prefix_attach",
+        "budget_ms": 10.0,
+        "fields": "prefix_attach_end_ns - prefix_attach_start_ns",
+        "source": "ffi.rs:3246-3301; engine.cpp:2416-2453",
+        "guard_required": false,
+        "note": "Live engine attach validates all tokens, find_prefix, divergence O(N); budget requires cached/parked-session fast path."
+      },
+      {
+        "key": "delta_prefill",
+        "budget_ms": 100.0,
+        "fields": "first_token_ns - max(first_scheduled_ns, prefix_attach_end_ns)",
+        "source": "ffi.rs worker admit; engine prefill step",
+        "guard_required": false,
+        "note": "Prefill delta for new tool-result tokens plus first-token step; excludes queue and attach; cold-prefill elapsed uses this same delta."
+      },
+      {
+        "key": "decode_generation_to_checkpoint",
+        "budget_ms": 100.0,
+        "fields": "checkpoint_publish_start_ns - first_token_ns",
+        "source": "engine decode steps; SseState consume_slot; on_complete before publish_checkpoint",
+        "guard_required": false,
+        "note": "Short tool-call generation plus stream detok/parser/tool-event buffering; assumes <=~8-10 output tokens at >=80-100 tok/s; measure completion tokens and fail budget if longer."
+      },
+      {
+        "key": "checkpoint_publish",
+        "budget_ms": 5.0,
+        "fields": "checkpoint_publish_end_ns - checkpoint_publish_start_ns",
+        "source": "http.rs:559-593,1284-1304,1510-1534; prefix.rs:710-795",
+        "guard_required": false,
+        "note": "Synchronous publish_checkpoint before tx.send/ring.finish; 409.6k page preflight copies 3200 blocks even if quota later rejects; move off critical path or skip for live engine cache."
+      },
+      {
+        "key": "finalize_validate",
+        "budget_ms": 5.0,
+        "fields": "armor_preflight_start_ns - finalize_start_ns",
+        "source": "http.rs:1949-2008",
+        "guard_required": true,
+        "note": "Drain/parser finish/validate_parsed_calls; tool-call events remain buffered in pending_tool_events."
+      },
+      {
+        "key": "armor_preflight",
+        "budget_ms": 10.0,
+        "fields": "armor_preflight_end_ns - armor_preflight_start_ns",
+        "source": "http.rs:691,792-840",
+        "guard_required": true,
+        "note": "Exact <=2,048 packed d1-2B token preflight plus ambiguous-history check; must run before FabricGate."
+      },
+      {
+        "key": "fabric_gate",
+        "budget_ms": 40.0,
+        "fields": "fabric_gate_end_ns - fabric_gate_start_ns",
+        "source": "http.rs:698; ffi.rs FabricGate::acquire_burst_until",
+        "guard_required": true,
+        "note": "Waits decode_active==0 and blocks new decodes; one decode step plus 5 ms poll."
+      },
+      {
+        "key": "armor_inspect",
+        "budget_ms": 150.0,
+        "fields": "armor_inspect_end_ns - armor_inspect_start_ns",
+        "source": "http.rs:706; ffi.rs:5207-5300; ARMOR_THREADS=14, ARMOR_TIMEOUT_MS=2000",
+        "guard_required": true,
+        "note": "d1-2B BF16 CPU inspection; 150 ms typical allocation, timeout remains 2 s + 100 ms grace and fails closed."
+      },
+      {
+        "key": "armor_verdict",
+        "budget_ms": 5.0,
+        "fields": "armor_verdict_ns - armor_inspect_end_ns",
+        "source": "http.rs:792-840,2021-2025",
+        "guard_required": true,
+        "note": "Fail-closed verdict mapping and guard drop; tool events still withheld."
+      },
+      {
+        "key": "tool_events_emit",
+        "budget_ms": 10.0,
+        "fields": "tool_events_emit_ns - armor_verdict_ns",
+        "source": "http.rs:2029-2032",
+        "guard_required": true,
+        "note": "Emit buffered tool events only after Armor Allow; guarded tool-return end."
+      },
+      {
+        "key": "done_eof",
+        "budget_ms": 5.0,
+        "fields": "eof_ns - tool_events_emit_ns",
+        "source": "http.rs:2033-2053; HALO-18 done_ns/eof_ns",
+        "guard_required": false,
+        "note": "Finish chunk/usage/[DONE]/flush and stream close; HALO-18 owns done_ns/eof_ns."
+      }
+    ],
+    "total_ms": 475.0,
+    "headroom_ms": 25.0,
+    "within_budget": true,
+    "guard_phases": [
+      "finalize_validate",
+      "armor_preflight",
+      "fabric_gate",
+      "armor_inspect",
+      "armor_verdict",
+      "tool_events_emit"
+    ],
+    "armor_fail_closed": true,
+    "tool_events_withheld_until_verdict": true,
+    "worst_case_armor_timeout_ms": 2100,
+    "base_fields_owner": "HALO-18 Track B Wave-2a",
+    "hook_fields": [
+      "prefix_verify_start_ns",
+      "prefix_verify_end_ns",
+      "prefix_attach_start_ns",
+      "prefix_attach_end_ns",
+      "checkpoint_publish_start_ns",
+      "checkpoint_publish_end_ns",
+      "finalize_start_ns",
+      "armor_preflight_start_ns",
+      "armor_preflight_end_ns",
+      "fabric_gate_start_ns",
+      "fabric_gate_end_ns",
+      "armor_inspect_start_ns",
+      "armor_inspect_end_ns",
+      "armor_verdict_ns",
+      "armor_verdict",
+      "tool_events_emit_ns",
+      "first_visible_ns"
+    ],
+    "note": "Budget is a typical streaming-path allocation in HALO-18 monotonic-ns fields plus Track C hook points; Armor worst-case 2 s timeout + 100 ms grace is not bounded by 500 ms and must be reported separately."
+  },
+  "track_b_base_fields": [
+    "arrival_ns",
+    "enqueued_ns",
+    "first_scheduled_ns",
+    "first_token_ns",
+    "done_ns",
+    "eof_ns"
+  ],
+  "track_c_hook_spec": [
+    {
+      "hook": "prefix_verify_start_ns",
+      "where": "http.rs:1201 before prefix cache branch",
+      "measures": "Start of gateway prefix claim/software lookup; occurs before enqueued_ns."
+    },
+    {
+      "hook": "prefix_verify_end_ns",
+      "where": "http.rs:1241 after prefix outcome",
+      "measures": "End of gateway prefix lookup/coalesce decision."
+    },
+    {
+      "hook": "prefix_attach_start_ns",
+      "where": "ffi.rs:3246/3260 before hm_engine_attach_prefix_ex",
+      "measures": "Start of live engine prefix attach/divergence scan in worker."
+    },
+    {
+      "hook": "prefix_attach_end_ns",
+      "where": "ffi.rs:3288-3301 after attach_prefix_ex returns",
+      "measures": "End of live attach; exposes O(N) token validation/find_prefix/divergence cost."
+    },
+    {
+      "hook": "checkpoint_publish_start_ns",
+      "where": "http.rs:1287/1513 before publish_checkpoint in on_complete",
+      "measures": "Start of completion-path software checkpoint publication after decode tokens."
+    },
+    {
+      "hook": "checkpoint_publish_end_ns",
+      "where": "http.rs:1296/1522 after publish_checkpoint returns",
+      "measures": "End of checkpoint publication; exposes prefix.rs:745-792 3200-page preflight/copy under cache lock."
+    },
+    {
+      "hook": "finalize_start_ns",
+      "where": "http.rs:1949 SseState::finalize entry",
+      "measures": "Start of drain/parser finish/validate_parsed_calls before Armor."
+    },
+    {
+      "hook": "armor_preflight_start_ns",
+      "where": "http.rs:691 before armor.preflight_tool_calls",
+      "measures": "Start of exact <=2,048 packed d1-2B token preflight plus ambiguous-history check."
+    },
+    {
+      "hook": "armor_preflight_end_ns",
+      "where": "http.rs:691 after preflight_tool_calls returns",
+      "measures": "End of preflight; must remain before FabricGate."
+    },
+    {
+      "hook": "fabric_gate_start_ns",
+      "where": "http.rs:698 before acquire_burst_until",
+      "measures": "Start of decode-drain / burst acquisition."
+    },
+    {
+      "hook": "fabric_gate_end_ns",
+      "where": "http.rs:698 after acquire_burst_until returns",
+      "measures": "End of fabric gate wait; new decodes are blocked while held."
+    },
+    {
+      "hook": "armor_inspect_start_ns",
+      "where": "http.rs:706 before inspect_tool_calls_cancellable",
+      "measures": "Start of d1-2B BF16 CPU Tool Armor inspection."
+    },
+    {
+      "hook": "armor_inspect_end_ns",
+      "where": "http.rs:706 after inspect_tool_calls_cancellable returns",
+      "measures": "End of Armor inspection."
+    },
+    {
+      "hook": "armor_verdict_ns",
+      "where": "http.rs:792-840 armor_gate decision mapping; http.rs:2021 return",
+      "measures": "Time the fail-closed Armor verdict is known; tool events are still withheld."
+    },
+    {
+      "hook": "armor_verdict",
+      "where": "same as armor_verdict_ns",
+      "measures": "Verdict/failure value (Allow only when armor_final_decision==1)."
+    },
+    {
+      "hook": "tool_events_emit_ns",
+      "where": "http.rs:2029-2032 after verdict emits pending_tool_events",
+      "measures": "Guarded tool-return end: buffered tool events emitted only after Allow."
+    },
+    {
+      "hook": "first_visible_ns",
+      "where": "first visible SSE content/tool delta (not role chunk/keepalive); http.rs:1765,1883,2029",
+      "measures": "First visible output, recorded separately from engine first_token_ns."
+    }
+  ],
+  "optimization_ranking": [
+    {
+      "rank": 1,
+      "area": "compute/RDMA overlap and collective scheduling",
+      "mechanism": "Tune dual-lane pingpong chunks and overlap OutputReduction/RDMA with next GEMM; remove host waits in collectives.cpp/forward.cpp while keeping arithmetic order exact.",
+      "evidence": "Installed PREFILL_PINGPONG=1, PINGPONG_MIN=1024, SOLO_PREFILL_CHUNK=8192 (50 chunks at 409.6k); kRdmaMaxPayload 80 MiB and 5,242,880-float reduce chunks; OutputReduction worker Posted/Async paths.",
+      "expected": "Primary path to close 385.5 s historical -> <60 s (6,826.67 tok/s; 1.2 s/chunk; 0.6 s/microbatch) and >=3x (128.51 s; 3,187 tok/s); must be phase-measured before claiming a percentage.",
+      "lossless": "Same kernels/accumulation order; only scheduling/overlap changes; parity must be proven token-exact."
+    },
+    {
+      "rank": 2,
+      "area": "Engram reads and tiering",
+      "mechanism": "Optimize async layer 1/14 NVMe prefetch overlap and tier0 pin/tier1 sizing; rank0 8.5 GiB hot budget pins 8.704 GB family2 leaving only 200,718 tier1 rows/layer, while ranks1/2 get 899,978/899,876.",
+      "evidence": "forward.cpp EngramPrefetch; kEngramLandingBytes=71,303,168; kEngramChunkRows=256; ENGRAM_HOT_BYTES rank0 9,126,805,504, ranks1/2 9,663,676,416.",
+      "expected": "Reduces layer 1/14 stalls behind embedding/layer0; high leverage for cold 409.6k because every token touches both Engram layers.",
+      "lossless": "Preserve exact rows/weights and FP8 GEMM/accumulation; placement/prefetch only."
+    },
+    {
+      "rank": 3,
+      "area": "Prefix/checkpoint quota and long-context attach",
+      "mechanism": "Declare verified controller quota (>=370,003,804 B, recommend 512 MiB), move completion-path publish_checkpoint off the response critical path (or skip software checkpoint when live engine cache owns pages), and add incremental session token/prefix cache to avoid O(N) retokenization and full attach/divergence scans on tool return.",
+      "evidence": "409.6k checkpoint 367,273,902 B + 2,729,902 B lease; candidate 1 GiB/256 MiB quota deficit 98,849,902 B (101,579,804 B with lease); publish_checkpoint runs before tx.send/ring.finish (http.rs:1284-1304,1510-1534) and preflights 3200 page blocks under cache lock before quota check (prefix.rs:745-792); engine attach_prefix_ex validates/scans all tokens; historical cached_followup first event 432-493 ms with tool_call=false.",
+      "expected": "Unblocks 409.6k checkpoint/tool return and protects <500 ms guarded tool-return budget; not a raw cold-prefill speedup.",
+      "lossless": "Exact token/page/prefix validation and Armor guard remain; cache only avoids repeated work."
+    },
+    {
+      "rank": 4,
+      "area": "Chunk scheduling and YOCO eligibility",
+      "mechanism": "Keep solo full chunks eligible for YOCO skip and pingpong; tune SOLO_PREFILL_CHUNK/PINGPONG_MIN without entering mixed-batch path.",
+      "evidence": "forward.cpp target_layers split_prefill requires pingpong && rows>=256 && rows>=pingpong_min && single prefill seq && no images && !spec_verify && all rows kind0; installed chunk 8192, pingpong_min 1024.",
+      "expected": "Avoids losing YOCO skip/pingpong on partial or mixed chunks; secondary to overlap but cheap to verify.",
+      "lossless": "Scheduling only; exact token parity required."
+    },
+    {
+      "rank": 5,
+      "area": "Phase instrumentation before optimization claims",
+      "mechanism": "Attach Track C hook points on top of HALO-18 Track B Wave-2a monotonic-ns base fields (arrival_ns, enqueued_ns, first_scheduled_ns, first_token_ns, done_ns, eof_ns) without competing gateway timestamp edits; separate cold-prefill elapsed from tool-return and first-visible timings.",
+      "evidence": "ttft_ms starts at handler entry http.rs:1094 and ends at first emit; trace_sink.rs:28-52 has only ttft_ms and no enqueue timestamp; HALO-18 owns base fields; Track C hooks are prefix_verify/attach, checkpoint_publish, finalize, armor_preflight, fabric_gate, armor_inspect, armor_verdict, tool_events_emit, first_visible.",
+      "expected": "Enables attribution of queue vs prefill vs Armor; required for P5 proof and avoids false claims.",
+      "lossless": "Observability only; keep off hot path/non-blocking trace queue."
+    }
+  ],
+  "prefix_arena": {
+    "slots": 128,
+    "prefix_bytes_dspine2": 3137536,
+    "total_bytes": 401604608,
+    "total_mib": 383.0
+  }
+}

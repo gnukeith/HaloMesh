@@ -1,0 +1,309 @@
+y11: DSpine2 Pass-1 host merge row-skip
+
+After the unchanged Pass-1 D2H copy and 3-rank AllGather, merge only the rows
+whose draft depth is below the batch-wide max_count, reading the gathered
+packet in place with the native per_rank_bytes rank stride. Rows at depth
+>= max_count are never read by dspine2_pass1_prefix_lengths, by the slot-0
+selection, or by the tail candidate packing, so they are gathered but not
+merged. The dspine2_rank_ids/dspine2_rank_vals staging copies are deleted.
+Wire layout, D2H transfer, device work, validation, sync, RNG, semantics and
+rank preflight are unchanged; dspine2_merge_topk keeps its existing behaviour
+and callers via a defaulted rank_stride parameter.
+
+diff -ruN a/runtime/src/dspine2.cpp b/runtime/src/dspine2.cpp
+--- a/runtime/src/dspine2.cpp	2026-12-30 11:18:14.027003915 +0000
++++ b/runtime/src/dspine2.cpp	2026-12-30 11:18:14.027906953 +0000
+@@ -33,11 +33,13 @@
+ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
+                                           const float *dev_vals, uint32_t rows, uint32_t k,
+                                           uint32_t *merged_ids, float *merged_vals,
+-                                          bool ordered = true, bool already_synced = false) {
++                                          bool ordered = true, bool already_synced = false,
++                                          uint32_t max_depth = uint32_t(kDspine2Block)) {
+     const size_t n = size_t(rows) * k;
+     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
+     if (n > kDspine2MaxP1 || !e.dspine2_pkt_local_pin || !merged_ids || !merged_vals)
+         return HM_ENGINE_E_CAPACITY;
++    if (!max_depth || max_depth > uint32_t(kDspine2Block)) return HM_ENGINE_E_INVALID;
+     if (!already_synced) {
+         auto stream = static_cast<hipStream_t>(e.stream);
+         if (hipMemcpyAsync(e.dspine2_pkt_local_pin, dev_ids, n * sizeof(uint32_t),
+@@ -52,17 +54,11 @@
+     auto st = allgather_equal_bytes(e, e.dspine2_pkt_local_pin, per_rank_bytes,
+                                     e.dspine2_pkt_all.data());
+     if (st != HM_ENGINE_OK) return st;
+-
+-    if (e.dspine2_rank_ids.size() < 3u * n) e.dspine2_rank_ids.resize(3u * n);
+-    if (e.dspine2_rank_vals.size() < 3u * n) e.dspine2_rank_vals.resize(3u * n);
+-    for (unsigned r = 0; r < 3u; ++r) {
+-        const uint8_t *src = e.dspine2_pkt_all.data() + size_t(r) * per_rank_bytes;
+-        std::memcpy(e.dspine2_rank_ids.data() + size_t(r) * n, src, n * sizeof(uint32_t));
+-        std::memcpy(e.dspine2_rank_vals.data() + size_t(r) * n, src + n * sizeof(uint32_t),
+-                    n * sizeof(float));
+-    }
+-    dspine2_merge_topk(e.dspine2_rank_ids.data(), e.dspine2_rank_vals.data(), rows, k, k,
+-                       merged_ids, merged_vals, ordered);
++    if (reinterpret_cast<uintptr_t>(e.dspine2_pkt_all.data()) % alignof(uint32_t))
++        return HM_ENGINE_E_PROTOCOL;
++    // Merge straight out of the gathered packet with the native per_rank_bytes rank stride.
++    dspine2_merge_topk_gathered(e.dspine2_pkt_all.data(), per_rank_bytes, rows, k, k, merged_ids,
++                                merged_vals, ordered, max_depth);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -623,8 +619,8 @@
+ 
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+-                        bool ordered) {
+-    const size_t stride = size_t(rows) * k_per_rank;
++                        bool ordered, size_t rank_stride) {
++    const size_t stride = rank_stride ? rank_stride : size_t(rows) * k_per_rank;
+     auto pack_key = [](float val, uint32_t id) -> uint64_t {
+         uint32_t raw = 0;
+         std::memcpy(&raw, &val, sizeof(raw));
+@@ -812,6 +808,20 @@
+     }
+ }
+ 
++void dspine2_merge_topk_gathered(const uint8_t *pkt_all, size_t per_rank_bytes, uint32_t rows,
++                                 uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids,
++                                 float *out_vals, bool ordered, uint32_t max_depth) {
++    const size_t rank_stride = per_rank_bytes / sizeof(uint32_t);
++    const uint8_t *vals0 = pkt_all + size_t(rows) * k_per_rank * sizeof(uint32_t);
++    for (uint32_t r = 0; r < rows; ++r) {
++        if (r % uint32_t(kDspine2Block) >= max_depth) continue;
++        dspine2_merge_topk(reinterpret_cast<const uint32_t *>(pkt_all) + size_t(r) * k_per_rank,
++                           reinterpret_cast<const float *>(vals0) + size_t(r) * k_per_rank, 1u,
++                           k_per_rank, k_out, out_ids + size_t(r) * k_out,
++                           out_vals + size_t(r) * k_out, ordered, rank_stride);
++    }
++}
++
+ hm_engine_status_t dspine2_init_caches(Engine &e) {
+     if (!e.w.dspine2) return HM_ENGINE_OK;
+     if (e.cfg.rank >= 3) return HM_ENGINE_E_INVALID;
+@@ -951,8 +961,6 @@
+     if (local_st == HM_ENGINE_OK) {
+         try {
+             e.dspine2_pkt_all.reserve(kDspine2PktBytes * 3u);
+-            e.dspine2_rank_ids.reserve(kDspine2MaxP1 * 3u);
+-            e.dspine2_rank_vals.reserve(kDspine2MaxP1 * 3u);
+             blake3_digest(reinterpret_cast<const uint8_t *>(core_u32.data()),
+                           core_u32.size() * sizeof(uint32_t), core_digest);
+         } catch (const std::bad_alloc &) {
+@@ -1787,8 +1795,11 @@
+     // Pass-1 consumers (prefix length stopping, candidate packing, and slot-0 selection
+     // with Rank-0 agreement) do not require global sorted output; keep exact winner-set
+     // and (val desc, id asc) boundary tie-breaking inside dspine2_merge_topk(..., false).
++    // Rows with depth >= max_count are never observed by any Pass-1 consumer, so they are
++    // gathered (unchanged wire) but not merged.
+     st = dspine2_allgather_topk(e, e.dspine2_cand_ids, e.dspine2_cand_vals, rows, k_cand,
+-                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true);
++                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true,
++                                max_count);
+     if (st != HM_ENGINE_OK) return st;
+ 
+     // Slot 0 selection directly from Pass-1 (tail_protect_slot0 = true).
+diff -ruN a/runtime/src/engine.cpp b/runtime/src/engine.cpp
+--- a/runtime/src/engine.cpp	2026-12-30 11:18:14.029710274 +0000
++++ b/runtime/src/engine.cpp	2026-12-30 11:18:14.030582454 +0000
+@@ -303,8 +303,6 @@
+     scrub_host_vec(e.p_probs_buf, true);
+     scrub_host_vec(e.residual_buf, true);
+     scrub_host_vec(e.dspine2_pkt_all, true);
+-    scrub_host_vec(e.dspine2_rank_ids, true);
+-    scrub_host_vec(e.dspine2_rank_vals, true);
+     scrub_host_vec(e.plan.rows, false);
+     scrub_host_vec(e.plan.slots, false);
+     explicit_bzero(e.plan.spec_drafts, sizeof(e.plan.spec_drafts));
+diff -ruN a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+--- a/runtime/src/runtime_internal.hpp	2026-12-30 11:18:14.028393674 +0000
++++ b/runtime/src/runtime_internal.hpp	2026-12-30 11:18:14.029279529 +0000
+@@ -1392,8 +1392,6 @@
+     std::vector<double> p_probs_buf, residual_buf;
+     /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
+     std::vector<uint8_t> dspine2_pkt_all;
+-    std::vector<uint32_t> dspine2_rank_ids;
+-    std::vector<float> dspine2_rank_vals;
+     /* Single page-aligned pinned coherent slab backing all DSpine2 H2D/D2H transfers. */
+     uint8_t *dspine2_host_stage = nullptr;
+     size_t dspine2_host_stage_bytes = 0;
+@@ -2087,7 +2085,10 @@
+                                                    uint32_t owner_rank = 0u);
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+-                        bool ordered = true);
++                        bool ordered = true, size_t rank_stride = 0);
++void dspine2_merge_topk_gathered(const uint8_t *pkt_all, size_t per_rank_bytes, uint32_t rows,
++                                 uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids,
++                                 float *out_vals, bool ordered, uint32_t max_depth);
+ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
+                                  unsigned active, uint64_t step);
+ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
+diff -ruN a/runtime/tests/test_runtime.cpp b/runtime/tests/test_runtime.cpp
+--- a/runtime/tests/test_runtime.cpp	2026-12-30 11:18:14.031069495 +0000
++++ b/runtime/tests/test_runtime.cpp	2026-12-30 11:18:14.031991609 +0000
+@@ -6978,6 +6978,154 @@
+     }
+ }
+ 
++// y11: Pass-1 host merge skips rows at depth >= batch-wide max_count.
++static void test_dspine2_pass1_merge_row_skip() {
++    constexpr uint32_t k = kDspine2Pass1TopK;
++    struct Shape {
++        uint32_t bs;
++        uint8_t counts[kDspine2Slots];
++    };
++    const Shape shapes[] = {
++        {1, {1}},
++        {1, {8}},
++        {2, {1, 4}},
++        {4, {2, 2, 5, 1}},
++        {16, {1, 8, 2, 3, 1, 1, 5, 2, 7, 1, 4, 1, 1, 6, 2, 1}},
++        {16, {1, 2, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1}},
++        {16, {8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8}},
++    };
++    for (const auto &sh : shapes) {
++        const uint32_t rows = sh.bs * kDspine2Rows;
++        const size_t n = size_t(rows) * k;
++        const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
++        uint32_t max_count = 0;
++        for (uint32_t b = 0; b < sh.bs; ++b) max_count = std::max<uint32_t>(max_count, sh.counts[b]);
++
++        // Deterministic gathered packet: mass ties, signed zeros, sentinels and NaN.
++        std::vector<uint8_t> pkt(per_rank_bytes * 3u);
++        Rng rng(0x11E5u + sh.bs * 977u + max_count);
++        for (unsigned rank = 0; rank < 3u; ++rank) {
++            auto *ids = reinterpret_cast<uint32_t *>(pkt.data() + size_t(rank) * per_rank_bytes);
++            auto *vals = reinterpret_cast<float *>(pkt.data() + size_t(rank) * per_rank_bytes +
++                                                   n * sizeof(uint32_t));
++            for (uint32_t r = 0; r < rows; ++r) {
++                for (uint32_t i = 0; i < k; ++i) {
++                    const size_t o = size_t(r) * k + i;
++                    ids[o] = (r * 1000u + rank * 40000u + i * 3u) % 300000u;
++                    vals[o] = float(rng.next() % 8u) * 1.25f - 4.0f;
++                    if ((i + r) % 97u == 0u) vals[o] = (i & 1u) ? -0.0f : 0.0f;
++                    if ((i + r) % 101u == 0u) {
++                        ids[o] = UINT32_MAX;
++                        vals[o] = -INFINITY;
++                    }
++                    if ((i + r) % 103u == 0u) vals[o] = NAN;
++                }
++            }
++        }
++
++        // Reference: the pre-patch staging copy plus one batched merge over every row.
++        std::vector<uint32_t> rids(3u * n), f_ids(size_t(rows) * k);
++        std::vector<float> rvals(3u * n), f_vals(size_t(rows) * k);
++        for (unsigned rank = 0; rank < 3u; ++rank) {
++            const uint8_t *src = pkt.data() + size_t(rank) * per_rank_bytes;
++            std::memcpy(rids.data() + size_t(rank) * n, src, n * sizeof(uint32_t));
++            std::memcpy(rvals.data() + size_t(rank) * n, src + n * sizeof(uint32_t),
++                        n * sizeof(float));
++        }
++        dspine2_merge_topk(rids.data(), rvals.data(), rows, k, k, f_ids.data(), f_vals.data(),
++                           false);
++
++        // Optimised path with the output pre-poisoned, so untouched rows stay detectable.
++        const uint32_t poison = 0xDEADBEEFu;
++        std::vector<uint32_t> o_ids(size_t(rows) * k, poison);
++        std::vector<float> o_vals(size_t(rows) * k);
++        for (auto &v : o_vals) std::memcpy(&v, &poison, sizeof(poison));
++        const std::vector<uint8_t> pkt_before = pkt;
++        dspine2_merge_topk_gathered(pkt.data(), per_rank_bytes, rows, k, k, o_ids.data(),
++                                    o_vals.data(), false, max_count);
++        CHECK(pkt == pkt_before); // the merge never writes the gathered packet
++
++        uint32_t untouched = 0;
++        for (uint32_t r = 0; r < rows; ++r) {
++            const size_t base = size_t(r) * k;
++            if (r % uint32_t(kDspine2Block) < max_count) {
++                CHECK(std::memcmp(f_ids.data() + base, o_ids.data() + base, size_t(k) * 4u) == 0);
++                CHECK(std::memcmp(f_vals.data() + base, o_vals.data() + base, size_t(k) * 4u) == 0);
++            } else {
++                for (uint32_t i = 0; i < k; ++i) {
++                    uint32_t bits = 0;
++                    std::memcpy(&bits, &o_vals[base + i], sizeof(bits));
++                    CHECK(o_ids[base + i] == poison && bits == poison);
++                }
++                ++untouched;
++            }
++        }
++        CHECK(untouched == (uint32_t(kDspine2Block) - max_count) * sh.bs);
++
++        // Non-observation on the real Pass-1 consumers, skipped rows left invalid.
++        Engine e;
++        e.w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
++        std::vector<SeqState> seqs(sh.bs);
++        e.slot_seq.assign(sh.bs, nullptr);
++        Dspine2Batch batch{};
++        for (uint32_t b = 0; b < sh.bs; ++b) {
++            seqs[b].seq_id = 900u + b;
++            seqs[b].slot = int(b);
++            seqs[b].emitted = 3u;
++            seqs[b].sp = {1.0f, 1.0f, 0u, 4242u, 0u, 0u, 0u};
++            e.slot_seq[b] = &seqs[b];
++            CHECK(batch.add({0u, sh.counts[b], 55u, b, 16u}, nullptr, nullptr));
++        }
++        uint8_t k_full[kDspine2Slots]{}, k_opt[kDspine2Slots]{};
++        CHECK(dspine2_pass1_prefix_lengths(e, batch, f_ids.data(), f_vals.data(), k, 0.05,
++                                           k_full) == HM_ENGINE_OK);
++        CHECK(dspine2_pass1_prefix_lengths(e, batch, o_ids.data(), o_vals.data(), k, 0.05,
++                                           k_opt) == HM_ENGINE_OK);
++        CHECK(std::memcmp(k_full, k_opt, sizeof(k_full)) == 0);
++        for (uint32_t b = 0; b < sh.bs; ++b) {
++            const size_t s0 = size_t(b) * kDspine2Block * k;
++            uint32_t tok_f = 0, tok_o = 0;
++            double p_f = 0.0, p_o = 0.0;
++            CHECK(dspine2_select_token(e, seqs[b], f_ids.data() + s0, f_vals.data() + s0, k,
++                                       false, 7u, 0u, nullptr, &tok_f, &p_f) == HM_ENGINE_OK);
++            CHECK(dspine2_select_token(e, seqs[b], o_ids.data() + s0, o_vals.data() + s0, k,
++                                       false, 7u, 0u, nullptr, &tok_o, &p_o) == HM_ENGINE_OK);
++            CHECK(tok_f == tok_o && p_f == p_o);
++        }
++    }
++
++    // Spine-hop shape: rows that are not a multiple of kDspine2Block must merge unchanged.
++    {
++        constexpr uint32_t rows = 3u * 7u, ks = 64u;
++        const size_t n = size_t(rows) * ks, per_rank_bytes = n * 8u;
++        std::vector<uint8_t> pkt(per_rank_bytes * 3u);
++        Rng rng(0x5EEDu);
++        for (unsigned rank = 0; rank < 3u; ++rank) {
++            auto *ids = reinterpret_cast<uint32_t *>(pkt.data() + size_t(rank) * per_rank_bytes);
++            auto *vals = reinterpret_cast<float *>(pkt.data() + size_t(rank) * per_rank_bytes +
++                                                   n * sizeof(uint32_t));
++            for (size_t o = 0; o < n; ++o) {
++                ids[o] = uint32_t(o % 50000u) + rank * 1000u;
++                vals[o] = float(rng.next() % 1000u) * 0.01f;
++            }
++        }
++        std::vector<uint32_t> rids(3u * n), f_ids(size_t(rows) * ks), o_ids(size_t(rows) * ks);
++        std::vector<float> rvals(3u * n), f_vals(size_t(rows) * ks), o_vals(size_t(rows) * ks);
++        for (unsigned rank = 0; rank < 3u; ++rank) {
++            const uint8_t *src = pkt.data() + size_t(rank) * per_rank_bytes;
++            std::memcpy(rids.data() + size_t(rank) * n, src, n * sizeof(uint32_t));
++            std::memcpy(rvals.data() + size_t(rank) * n, src + n * sizeof(uint32_t),
++                        n * sizeof(float));
++        }
++        dspine2_merge_topk(rids.data(), rvals.data(), rows, ks, ks, f_ids.data(), f_vals.data(),
++                           true);
++        dspine2_merge_topk_gathered(pkt.data(), per_rank_bytes, rows, ks, ks, o_ids.data(),
++                                    o_vals.data(), true, uint32_t(kDspine2Block));
++        CHECK(std::memcmp(f_ids.data(), o_ids.data(), f_ids.size() * 4u) == 0);
++        CHECK(std::memcmp(f_vals.data(), o_vals.data(), f_vals.size() * 4u) == 0);
++    }
++}
++
+ static void test_dspine2_runtime_and_lossless() {
+     // 1. Distributed Top-K merge: ties, single-rank concentration, NaN/sentinel filtering.
+     {
+@@ -8601,6 +8749,7 @@
+     test_dfly_shards();
+     test_dspine2_shards();
+     test_dspine2_runtime_and_lossless();
++    test_dspine2_pass1_merge_row_skip();
+     oracle::test();
+     test_u2_shards();
+     test_engram_layout();

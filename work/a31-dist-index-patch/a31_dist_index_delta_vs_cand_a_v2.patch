@@ -1,0 +1,827 @@
+diff --git a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+index 554ce2e..b6e411d 100644
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime_internal.hpp"
++#include "dist_index.hpp"
+ #include "worker_command.hpp"
+ #include <chrono>
+ #include <cmath>
+@@ -580,6 +581,91 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
+     return gather_columns(e,local,1,local_rows,row_off,total_rows,full,ShardSplit::Rows);
+ }
+ 
++static_assert(dist_idx::kDefaultWireCapBytes == kGatherBytes);
++static_assert(dist_idx::kDefaultWireCapBytes <= kRdmaMaxPayload);
++static_assert(dist_idx::kMaxContext == HM_CONTEXT_MAX);
++static_assert(dist_idx::kMaxBatchRows == kMaxRows);
++static_assert(dist_idx::kTopTokens == HM_TOP_TOKENS);
++static_assert(dist_idx::kTopBlocks == HM_TOP_BLOCKS);
++static_assert(dist_idx::kDeviceErrInvalidArg == HM_INVALID_ARGUMENT);
++static_assert(dist_idx::kDeviceErrNonfinite == HM_NONFINITE);
++static_assert(HM_OK == 0);
++
++static hm_engine_status_t post_host_gather(Engine &lane, const RawGather &g,
++                                           PipeSignals **out_sig, uint64_t *out_ticket) {
++    auto &e = lane.owner ? *lane.owner : lane;
++    auto &pipe = *lane.pipe;
++    auto &w = e.worker;
++    return pipe.turns.submit(lane.owner != nullptr, [&] {
++        auto fail = [&](hm_engine_status_t status) {
++            e.fabric_fatal.store(true, std::memory_order_release);
++            return status;
++        };
++        auto st = drain_pipe(e);
++        if (st != HM_ENGINE_OK) return fail(st);
++        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
++        if (!e.fabric_slots || e.fabric_slots > std::size(pipe.reads) ||
++            !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR - 1)
++            return fail(HM_ENGINE_E_PROTOCOL);
++        auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
++        if (old.consumed && !wait_ready(old.consumed, old.ticket, &e.fabric_fatal))
++            return fail(HM_ENGINE_E_HIP);
++        const auto ticket = ++lane.ticket;
++        auto &f = *lane.signals;
++        __atomic_store_n(&f.produced, ticket, __ATOMIC_RELEASE);
++        w.job = {&f, ticket, g.bytes[e.cfg.rank], g};
++        w.state.store(Worker::Async);
++        w.state.notify_one();
++        old = {};
++        *out_sig = &f;
++        *out_ticket = ticket;
++        return HM_ENGINE_OK;
++    });
++}
++
++hm_engine_status_t allgather_index_chunk(Engine &lane,
++                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
++                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
++                                         uint8_t *wire_buf) {
++    auto &root = lane.owner ? *lane.owner : lane;
++    if (!wire_buf || !root.fabric.connected || !root.fabric.rdma ||
++        root.cfg.rank >= HM_RDMA_WORLD_SIZE)
++        return HM_ENGINE_E_RDMA;
++    size_t total = 0;
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        if (!bytes[r] || (offsets[r] % sizeof(uint32_t)) || (bytes[r] % sizeof(uint32_t)) ||
++            offsets[r] > kGatherBytes || bytes[r] > kGatherBytes - offsets[r] ||
++            bytes[r] > kGatherBytes - total)
++            return HM_ENGINE_E_PROTOCOL;
++        total += bytes[r];
++    }
++    for (unsigned a = 0; a < HM_RDMA_WORLD_SIZE; ++a)
++        for (unsigned b = a + 1u; b < HM_RDMA_WORLD_SIZE; ++b)
++            if (offsets[a] < offsets[b] + bytes[b] && offsets[b] < offsets[a] + bytes[a])
++                return HM_ENGINE_E_PROTOCOL;
++    RawGather g{};
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        g.offsets[r] = offsets[r];
++        g.bytes[r] = bytes[r];
++    }
++    g.buffer = wire_buf;
++    if (!lane.pipe) {
++        auto st = gather_bytes(root, g);
++        if (st != HM_ENGINE_OK) root.fabric_fatal.store(true, std::memory_order_release);
++        return st;
++    }
++    PipeSignals *sig = nullptr;
++    uint64_t ticket = 0;
++    auto st = post_host_gather(lane, g, &sig, &ticket);
++    if (st != HM_ENGINE_OK) return st;
++    if (!wait_ready(&sig->done, ticket, &root.fabric_fatal, &root.worker.stop_requested) ||
++        !valid_signal(__atomic_load_n(&sig->done, __ATOMIC_ACQUIRE), ticket)) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_RDMA;
++    }
++    return HM_ENGINE_OK;
++}
++
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x) {
+     if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
+diff --git a/kernels/runtime/src/dist_index.hpp b/kernels/runtime/src/dist_index.hpp
+new file mode 100644
+index 0000000..4f9ea96
+--- /dev/null
++++ b/kernels/runtime/src/dist_index.hpp
+@@ -0,0 +1,282 @@
++#ifndef HM_RUNTIME_DIST_INDEX_HPP
++#define HM_RUNTIME_DIST_INDEX_HPP
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace hmrt::dist_idx {
++
++// Exact 3-way rank-distributed ownership contract for dense index layers
++// (DeepSeek layers 2, 8, 14 half-rate and layer 20 full-rate with candidate blocks).
++// Compact layers (24, 28, 32, 36) consume layer 20's gathered candidate blocks locally.
++constexpr uint32_t kWorldSize = 3u;
++constexpr uint32_t kTopTokens = 512u;
++constexpr uint32_t kTopBlocks = 2048u;
++constexpr uint32_t kPad = UINT32_MAX;
++constexpr uint32_t kMaxContext = 1048576u;
++constexpr uint32_t kMaxBatchRows = 8192u;
++constexpr uint32_t kPageTokens = 128u;
++
++// A31 DeepSeek crossover minima (strictly profitable across MF/MS/HF/HS at 400K and 512K).
++constexpr uint32_t kDecodeMinRows = 3u;
++constexpr uint32_t kPrefillMinRows = 4u;
++
++// Wire status bits (distinct from hm_status_t enum; mapped explicitly below).
++constexpr uint32_t kStatusNonfinite = 1u;
++constexpr uint32_t kStatusBadPage = 2u;
++constexpr uint32_t kStatusProtocol = 4u;
++constexpr uint32_t kStatusMask = kStatusNonfinite | kStatusBadPage | kStatusProtocol;
++
++// Matching hm_status_t values in halomesh_kernels.h (static_asserted in collectives.cpp).
++constexpr uint32_t kDeviceErrInvalidArg = 1u;
++constexpr uint32_t kDeviceErrNonfinite = 3u;
++
++constexpr size_t kHalfIdWords = kTopTokens;
++constexpr size_t kLayer20IdWords = kTopTokens + kTopBlocks;
++constexpr size_t kHalfStrideWords = 1u + kHalfIdWords;       // 513 words = 2052 B/row
++constexpr size_t kLayer20StrideWords = 1u + kLayer20IdWords; // 2561 words = 10244 B/row
++
++// Default RDMA coherent staging cap matches kGatherBytes (4096 * 1280 * 2 = 10 MiB).
++constexpr size_t kDefaultWireCapBytes = 4096u * 1280u * 2u;
++
++constexpr size_t id_words(bool candidates) {
++    return candidates ? kLayer20IdWords : kHalfIdWords;
++}
++constexpr size_t stride_words(bool candidates) {
++    return candidates ? kLayer20StrideWords : kHalfStrideWords;
++}
++constexpr size_t stride_bytes(bool candidates) {
++    return stride_words(candidates) * sizeof(uint32_t);
++}
++
++// Balanced chunk cap per rank so all 3 ranks transmit simultaneously in each sub-exchange
++// without exceeding wire_cap_bytes.
++constexpr uint32_t per_rank_cap(bool candidates, size_t wire_cap_bytes = kDefaultWireCapBytes) {
++    const size_t sb = stride_bytes(candidates);
++    const size_t max_total_rows = wire_cap_bytes / sb;
++    const size_t cap = max_total_rows / kWorldSize;
++    return cap > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(cap);
++}
++
++constexpr size_t kHalfPeerSlotWords = size_t(per_rank_cap(false)) * kHalfIdWords;
++constexpr size_t kLayer20PeerSlotWords = size_t(per_rank_cap(true)) * kLayer20IdWords;
++constexpr size_t kPeerSlotWords =
++    kLayer20PeerSlotWords > kHalfPeerSlotWords ? kLayer20PeerSlotWords : kHalfPeerSlotWords;
++constexpr size_t kHostScratchWords = 2u * kPeerSlotWords;
++
++static_assert(per_rank_cap(false) == 1703u);
++static_assert(per_rank_cap(true) == 341u);
++static_assert(size_t(per_rank_cap(false)) * kWorldSize * stride_bytes(false) <=
++              kDefaultWireCapBytes);
++static_assert(size_t(per_rank_cap(true)) * kWorldSize * stride_bytes(true) <=
++              kDefaultWireCapBytes);
++
++// Exact row ownership partition matching a31::boundary: rank i owns [boundary(R, i), boundary(R, i+1)).
++constexpr uint32_t boundary(uint32_t rows, uint32_t i) {
++    const uint32_t rem = rows % kWorldSize;
++    return (rows / kWorldSize) * i + (i < rem ? i : rem);
++}
++
++constexpr bool eligible(bool enabled, uint32_t world_size, uint32_t rank,
++                        uint32_t total_rows, uint32_t n_groups,
++                        bool compact, bool in_graph, bool is_prefill) {
++    const uint32_t min_rows = is_prefill ? kPrefillMinRows : kDecodeMinRows;
++    return enabled && world_size == kWorldSize && rank < kWorldSize &&
++           !compact && !in_graph && n_groups > kTopTokens &&
++           total_rows >= min_rows && total_rows <= kMaxBatchRows;
++}
++
++constexpr uint32_t chunk_count(uint32_t total_rows, bool candidates,
++                               size_t wire_cap_bytes = kDefaultWireCapBytes) {
++    if (!total_rows || total_rows > kMaxBatchRows) return 0u;
++    const uint32_t cap = per_rank_cap(candidates, wire_cap_bytes);
++    if (!cap) return 0u;
++    const uint32_t max_owner = boundary(total_rows, 1u) - boundary(total_rows, 0u);
++    return (max_owner + cap - 1u) / cap;
++}
++
++struct ChunkPlan {
++    uint32_t row_lo[kWorldSize]{};
++    uint32_t row_hi[kWorldSize]{};
++    uint32_t row_count[kWorldSize]{};
++    size_t byte_offsets[kWorldSize]{};
++    size_t byte_lengths[kWorldSize]{};
++    size_t total_bytes = 0;
++};
++
++inline bool build_chunk_plan(uint32_t total_rows, bool candidates, uint32_t chunk_idx,
++                             size_t wire_cap_bytes, ChunkPlan &out) {
++    out = {};
++    const uint32_t n_chunks = chunk_count(total_rows, candidates, wire_cap_bytes);
++    if (!n_chunks || chunk_idx >= n_chunks) return false;
++    const uint32_t cap = per_rank_cap(candidates, wire_cap_bytes);
++    const size_t sb = stride_bytes(candidates);
++    const size_t off_rows = size_t(chunk_idx) * cap;
++    size_t cursor = 0;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        const uint32_t b0 = boundary(total_rows, r);
++        const uint32_t b1 = boundary(total_rows, r + 1u);
++        const uint32_t owned = b1 - b0;
++        const uint32_t lo = off_rows < owned ? uint32_t(b0 + off_rows) : b1;
++        const uint32_t hi = off_rows + cap < owned ? uint32_t(b0 + off_rows + cap) : b1;
++        const uint32_t cnt = hi - lo;
++        // Empty trailing slice still sends one u32 status word so errors propagate.
++        const size_t len = cnt ? size_t(cnt) * sb : sizeof(uint32_t);
++        if (cnt && len / sb != cnt) return false;
++        if (len > wire_cap_bytes || cursor > wire_cap_bytes - len) return false;
++        out.row_lo[r] = lo;
++        out.row_hi[r] = hi;
++        out.row_count[r] = cnt;
++        out.byte_offsets[r] = cursor;
++        out.byte_lengths[r] = len;
++        cursor += len;
++    }
++    out.total_bytes = cursor;
++    return true;
++}
++
++constexpr uint32_t map_device_error(uint32_t raw_err, bool &fatal) {
++    fatal = false;
++    if (raw_err == 0u) return 0u;
++    if (raw_err == kDeviceErrNonfinite) return kStatusNonfinite;
++    if (raw_err == kDeviceErrInvalidArg) return kStatusBadPage;
++    fatal = true;
++    return kStatusProtocol;
++}
++
++inline bool pages_valid_for_row(const uint32_t *pages, size_t table_stride,
++                                uint32_t page_count, uint32_t len, uint32_t cr) {
++    if ((cr != 1u && cr != 2u) || len > kMaxContext / cr) return false;
++    if (!len) return true;
++    if (!pages || !page_count) return false;
++    const uint32_t need = ((len - 1u) * cr) / kPageTokens + 1u;
++    if (need > table_stride) return false;
++    for (uint32_t p = 0; p < need; ++p)
++        if (pages[p] >= page_count) return false;
++    return true;
++}
++
++inline bool pack_frame(bool candidates, uint32_t status, uint32_t row_count,
++                       const uint32_t *tokens, const uint32_t *blocks,
++                       uint32_t *out_words, size_t out_cap_words) {
++    if (!out_words) return false;
++    if (!row_count) {
++        if (out_cap_words < 1u) return false;
++        out_words[0] = status;
++        return true;
++    }
++    const size_t sw = stride_words(candidates);
++    if (row_count > SIZE_MAX / sw || out_cap_words < size_t(row_count) * sw) return false;
++    if (!status && (!tokens || (candidates && !blocks))) return false;
++    for (uint32_t i = 0; i < row_count; ++i) {
++        uint32_t *dst = out_words + size_t(i) * sw;
++        dst[0] = status;
++        if (status) {
++            std::fill(dst + 1u, dst + sw, kPad);
++            continue;
++        }
++        std::memcpy(dst + 1u, tokens + size_t(i) * kTopTokens, kTopTokens * sizeof(uint32_t));
++        if (candidates) {
++            std::memcpy(dst + 1u + kTopTokens, blocks + size_t(i) * kTopBlocks,
++                        kTopBlocks * sizeof(uint32_t));
++        }
++    }
++    return true;
++}
++
++inline bool validate_id_list(const uint32_t *ids, uint32_t cap, uint32_t valid_count) {
++    for (uint32_t i = 0; i < cap; ++i) {
++        if (i >= valid_count) {
++            if (ids[i] != kPad) return false;
++        } else if (ids[i] >= valid_count || (i && ids[i - 1u] >= ids[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++struct PeerOut {
++    uint32_t rank = 0;
++    uint32_t row_lo = 0;
++    uint32_t row_count = 0;
++    uint32_t *tokens = nullptr; // capacity >= row_count * kTopTokens
++    uint32_t *blocks = nullptr; // capacity >= row_count * kTopBlocks when candidates
++};
++
++// Validate all three rank slices (status bits, bounds, strict ascending order,
++// padding, and layer-20 newest-block pin). Copies peer slices only when the
++// entire chunk returns status 0.
++inline uint32_t validate_chunk_frames(bool candidates, uint32_t local_rank,
++                                      const uint32_t *lengths, const ChunkPlan &plan,
++                                      const uint8_t *wire_buf, size_t wire_cap_bytes,
++                                      PeerOut peers[2]) {
++    if (!lengths || !wire_buf || local_rank >= kWorldSize) return kStatusProtocol;
++    const size_t sw = stride_words(candidates);
++    const size_t sb = sw * sizeof(uint32_t);
++    uint32_t status = 0;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        const size_t off = plan.byte_offsets[r];
++        const size_t len_bytes = plan.byte_lengths[r];
++        const uint32_t cnt = plan.row_count[r];
++        const size_t expected = cnt ? size_t(cnt) * sb : sizeof(uint32_t);
++        if (cnt && expected / sb != cnt) return kStatusProtocol;
++        if (len_bytes != expected || (off % sizeof(uint32_t)) != 0 ||
++            off > wire_cap_bytes || len_bytes > wire_cap_bytes - off)
++            return kStatusProtocol;
++        if (cnt && plan.row_hi[r] - plan.row_lo[r] != cnt) return kStatusProtocol;
++        if (!cnt) {
++            uint32_t word = 0;
++            std::memcpy(&word, wire_buf + off, sizeof(word));
++            status |= word;
++            continue;
++        }
++        const uint8_t *base = wire_buf + off;
++        for (uint32_t i = 0; i < cnt; ++i) {
++            const uint8_t *row_ptr = base + size_t(i) * sb;
++            uint32_t row_status = 0;
++            std::memcpy(&row_status, row_ptr, sizeof(row_status));
++            status |= row_status;
++            if (row_status) continue;
++            const uint32_t len = lengths[plan.row_lo[r] + i];
++            if (len > kMaxContext) return kStatusProtocol;
++            const auto *toks = reinterpret_cast<const uint32_t *>(row_ptr + sizeof(uint32_t));
++            if (!validate_id_list(toks, kTopTokens, len)) status |= kStatusProtocol;
++            if (candidates) {
++                const auto *blks = toks + kTopTokens;
++                const uint32_t n_blocks = (len + 7u) / 8u;
++                if (!validate_id_list(blks, kTopBlocks, n_blocks)) status |= kStatusProtocol;
++                else if (len && blks[std::min(kTopBlocks, n_blocks) - 1u] != (len - 1u) / 8u)
++                    status |= kStatusProtocol;
++            }
++        }
++    }
++    if (status & ~kStatusMask) return status | kStatusProtocol;
++    if (status) return status;
++    unsigned p = 0;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        if (r == local_rank) continue;
++        PeerOut &dst = peers[p++];
++        dst.rank = r;
++        dst.row_lo = plan.row_lo[r];
++        dst.row_count = plan.row_count[r];
++        if (!dst.row_count) continue;
++        if (!dst.tokens || (candidates && !dst.blocks)) return kStatusProtocol;
++        const uint8_t *base = wire_buf + plan.byte_offsets[r];
++        for (uint32_t i = 0; i < dst.row_count; ++i) {
++            const uint8_t *src = base + size_t(i) * sb + sizeof(uint32_t);
++            std::memcpy(dst.tokens + size_t(i) * kTopTokens, src, kTopTokens * sizeof(uint32_t));
++            if (candidates) {
++                std::memcpy(dst.blocks + size_t(i) * kTopBlocks,
++                            src + kTopTokens * sizeof(uint32_t),
++                            kTopBlocks * sizeof(uint32_t));
++            }
++        }
++    }
++    return 0u;
++}
++
++} // namespace hmrt::dist_idx
++
++#endif
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 02f7f04..1072e1c 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime_internal.hpp"
++#include "dist_index.hpp"
+ #include "snapshot.hpp"
+ 
+ #include <hip/hip_runtime.h>
+@@ -300,6 +301,8 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
+     scrub_host_vec(e.p_raw_buf, true);
+     scrub_host_vec(e.p_raw_batch_buf, true);
+     scrub_host_vec(e.gather_stage_buf, true);
++    scrub_host_vec(e.dist_idx_buf, true);
++    if (e.lane_b) scrub_host_vec(e.lane_b->dist_idx_buf, true);
+     scrub_host_vec(e.dspine2_pkt_local, true);
+     scrub_host_vec(e.dspine2_merged_ids, true);
+     scrub_host_vec(e.dspine2_merged_vals, true);
+@@ -616,6 +619,7 @@ static void *coherent_alloc(size_t bytes, void *);
+ static hm_engine_status_t init_lanes(Engine &e) {
+     e.gather_buf = static_cast<uint8_t *>(coherent_alloc(kGatherBytes*(1+unsigned(e.pingpong)),nullptr));
+     if (!e.gather_buf) return HM_ENGINE_E_HIP;
++    if (e.dist_index) e.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
+     if (!e.pingpong) return HM_ENGINE_OK;
+     auto &b = *(e.lane_b = std::make_unique<Engine>());
+     b.owner = &e;
+@@ -625,8 +629,10 @@ static hm_engine_status_t init_lanes(Engine &e) {
+     b.pair_qkv = e.pair_qkv;
+     b.kv_unpack_reuse = e.kv_unpack_reuse;
+     b.tier1_fusions = e.tier1_fusions;
++    b.dist_index = e.dist_index;
+     b.grouped_min = e.grouped_min;
+     b.gather_buf = e.gather_buf+kGatherBytes;
++    if (b.dist_index) b.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
+     b.slot_seq.resize(kMaxSeqSlots);
+     hipStream_t stream;
+     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
+@@ -1000,7 +1006,7 @@ bool runtime_options(Engine &e) {
+         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
+     };
+     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
+-    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
++    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, dist_idx_opt = 0;
+     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
+         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
+         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
+@@ -1010,6 +1016,7 @@ bool runtime_options(Engine &e) {
+         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
+         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
+         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
++        !number("HALOMESH_DIST_INDEX", dist_idx_opt, 0, 1) ||
+         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
+         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
+         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
+@@ -1051,6 +1058,7 @@ bool runtime_options(Engine &e) {
+     e.pair_qkv = pair;
+     e.cp_graph = cp;
+     e.tier1_fusions = tier1;
++    e.dist_index = dist_idx_opt;
+     e.hip_graphs = graphs;
+     e.adaptive = adaptive;
+     e.gpu_spin_sync = spin;
+@@ -1075,7 +1083,7 @@ static uint32_t fabric_readiness_signature(const Engine &e) {
+                          unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
+                          e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
+                          e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
+-                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks,
++                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.dist_index), kInlinePicks,
+                          e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
+                          e.spec_max_active, e.spec_multi_k, e.shortlist,
+                          e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index c946bda..34f8065 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1,8 +1,10 @@
+ #include "runtime_internal.hpp"
++#include "dist_index.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
+ #include <optional>
+ #include <vector>
+@@ -593,58 +595,221 @@ static hm_engine_status_t project_compressor(Engine &e, const ModelWeights::Laye
+     return st == HM_ENGINE_OK ? project(l.comp_wgate,e.comp_gate_f32,e.tmp_f32) : st;
+ }
+ 
+-static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
+-        unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0) {
+-    const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
+-    const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
+-    if (n <= kIndexTopK) {
+-        ops::fill_identity_topk(e.row_pos_dev+base+row,cr,count,e.topk_pos+(base+row)*kIndexTopK,
+-                                candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
+-        return HM_ENGINE_OK;
+-    }
+-    const unsigned cap = index_chunk_rows(n,compact,cr);
+-    if (!cap) return HM_ENGINE_E_CAPACITY;
+-    auto ctx = ctx_of(e);
++static hm_engine_status_t index_queries_chunk(Engine &e, hm_context ctx, unsigned layer,
++        unsigned base, unsigned row_first, unsigned count, unsigned n,
++        unsigned stride, bool compact, bool candidates, unsigned cap,
++        const AttentionBatch *batch, unsigned slot) {
+     for (unsigned off = 0; off < count; off += cap) {
+-        const unsigned m = std::min(cap,count-off), first = row+off;
+-        if (batch) ops::multi_tables(e,batch,first,m,stride,false);
+-        else ops::table_fill_rows(e.seq_page_table_tmp,e.page_table_dev+slot*kPageTableStride,
+-                                  m,stride,stride);
++        const unsigned m = std::min(cap, count - off), first = row_first + off;
++        if (batch) ops::multi_tables(e, batch, first, m, stride, false);
++        else ops::table_fill_rows(e.seq_page_table_tmp, e.page_table_dev + slot * kPageTableStride,
++                                  m, stride, stride);
+         hm_index ip{};
+-        ip.q = reinterpret_cast<const uint8_t *>(e.index_q_packed)+size_t(first)*32*68;
+-        ip.weights = e.index_weights+first*kIndexHeads;
+-        ip.lengths = e.index_lengths+first;
++        ip.q = reinterpret_cast<const uint8_t *>(e.index_q_packed) + size_t(first) * 32 * 68;
++        ip.weights = e.index_weights + first * kIndexHeads;
++        ip.lengths = e.index_lengths + first;
+         ip.logits = e.index_logits;
+         ip.m = m;
+         ip.n = n;
+-        ip.pages = {e.kv_pages,e.seq_page_table_tmp,stride,e.kv_page_slot_count,
++        ip.pages = {e.kv_pages, e.seq_page_table_tmp, stride, e.kv_page_slot_count,
+                     uint32_t(index_source_enum(layer))};
+-        ip.candidate_ids = compact ? e.cand_ids+(base+first)*kCandidateBlocks : nullptr;
++        ip.candidate_ids = compact ? e.cand_ids + (base + first) * kCandidateBlocks : nullptr;
+         hm_selection sel{};
+         sel.logits = ip.logits;
+         sel.lengths = ip.lengths;
+         sel.candidate_ids = ip.candidate_ids;
+-        sel.positions = reinterpret_cast<int32_t *>(e.topk_pos+(base+first)*kIndexTopK);
++        sel.positions = reinterpret_cast<int32_t *>(e.topk_pos + (base + first) * kIndexTopK);
+         sel.m = m;
+         sel.n = n;
+         sel.scratch = e.index_scratch;
+         sel.scratch_bytes = e.index_scratch_bytes;
+         if (compact) {
+-            if (hm_index_iu8(ctx,ip) != HM_OK || hm_select_tiled(ctx,sel) != HM_OK)
++            if (hm_index_iu8(ctx, ip) != HM_OK || hm_select_tiled(ctx, sel) != HM_OK)
+                 return HM_ENGINE_E_HIP;
+         } else {
+-            size_t blocks = size_t(m)*((n+7)/8);
+-            if (blocks*5 > e.tmp_f32_bytes) return HM_ENGINE_E_CAPACITY;
++            size_t blocks = size_t(m) * ((n + 7) / 8);
++            if (blocks * 5 > e.tmp_f32_bytes) return HM_ENGINE_E_CAPACITY;
+             auto *maxima = reinterpret_cast<uint32_t *>(e.tmp_f32);
+-            if (candidates) sel.block_ids = e.cand_ids+(base+first)*kCandidateBlocks;
+-            else sel.blocks = reinterpret_cast<uint8_t *>(maxima+blocks);
+-            if (hm_index_iu8_with_maxima(ctx,ip,maxima) != HM_OK ||
+-                hm_select_tiled_with_maxima(ctx,sel,maxima) != HM_OK) return HM_ENGINE_E_HIP;
++            if (candidates) sel.block_ids = e.cand_ids + (base + first) * kCandidateBlocks;
++            else sel.blocks = reinterpret_cast<uint8_t *>(maxima + blocks);
++            if (hm_index_iu8_with_maxima(ctx, ip, maxima) != HM_OK ||
++                hm_select_tiled_with_maxima(ctx, sel, maxima) != HM_OK) return HM_ENGINE_E_HIP;
+         }
+     }
+     return HM_ENGINE_OK;
+ }
+ 
++static hm_engine_status_t index_queries_dist(Engine &e, unsigned layer, unsigned base,
++        unsigned row, unsigned count, unsigned n, unsigned cr, unsigned stride,
++        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot) {
++    auto &root = e.owner ? *e.owner : e;
++    const auto &plan = root.plan;
++    if (!e.gather_buf || e.dist_idx_buf.size() < dist_idx::kHostScratchWords)
++        return HM_ENGINE_E_CAPACITY;
++    if (root.cfg.world_size != dist_idx::kWorldSize || root.cfg.rank >= dist_idx::kWorldSize ||
++        (cr != 1u && cr != 2u) || size_t(base) + row + count > plan.rows.size())
++        return HM_ENGINE_E_PROTOCOL;
++    auto stream = static_cast<hipStream_t>(e.stream);
++    std::array<uint32_t, kMaxRows> lengths{};
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t pos = plan.rows[base + row + i].abs_pos;
++        if (pos >= HM_CONTEXT_MAX) return HM_ENGINE_E_PROTOCOL;
++        const uint32_t len = (pos + 1u) / cr;
++        if (len > n || len > HM_CONTEXT_MAX / cr) return HM_ENGINE_E_PROTOCOL;
++        lengths[i] = len;
++    }
++    // Every rank validates reachable local page mappings for ALL rows, including non-owned rows.
++    uint32_t local_status = 0;
++    std::array<uint32_t, kMaxSeqSlots> max_len{};
++    std::array<bool, kMaxSeqSlots> touched{};
++    if (batch) {
++        for (unsigned bi = 0; bi < batch->size; ++bi) {
++            const auto &a = batch->entries[bi];
++            const uint32_t lo = std::max<uint32_t>(a.row, row);
++            const uint32_t hi = std::min<uint32_t>(a.row + a.count, row + count);
++            if (lo >= hi) continue;
++            if (a.slot >= uint32_t(kMaxSeqSlots) || !e.slot_seq[a.slot])
++                return HM_ENGINE_E_PROTOCOL;
++            touched[a.slot] = true;
++            max_len[a.slot] = std::max(max_len[a.slot], lengths[hi - 1u - row]);
++        }
++    } else {
++        if (slot >= uint32_t(kMaxSeqSlots) || !e.slot_seq[slot]) return HM_ENGINE_E_PROTOCOL;
++        touched[slot] = true;
++        max_len[slot] = lengths[count - 1u];
++    }
++    for (unsigned s = 0; s < uint32_t(kMaxSeqSlots); ++s) {
++        if (!touched[s]) continue;
++        const auto &pages = e.slot_seq[s]->pages;
++        if (!dist_idx::pages_valid_for_row(pages.data(), pages.size(), e.kv_page_slot_count,
++                                           max_len[s], cr))
++            local_status |= dist_idx::kStatusBadPage;
++    }
++    const uint32_t me = root.cfg.rank;
++    const uint32_t own_lo = dist_idx::boundary(count, me);
++    const uint32_t own_hi = dist_idx::boundary(count, me + 1u);
++    auto ctx = ctx_of(e);
++    if (!local_status) {
++        auto st = index_queries_chunk(e, ctx, layer, base, row + own_lo, own_hi - own_lo,
++                                      n, stride, false, candidates, cap, batch, slot);
++        if (st != HM_ENGINE_OK) {
++            root.fabric_fatal.store(true, std::memory_order_release);
++            return st;
++        }
++    }
++    // Sync before reading sticky device_error (never cleared here) and before reusing gather_buf.
++    uint32_t raw_err = 0;
++    if (e.device_error &&
++        hipMemcpyAsync(&raw_err, e.device_error, sizeof(raw_err), hipMemcpyDeviceToHost, stream) !=
++            hipSuccess) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_HIP;
++    }
++    if (hipStreamSynchronize(stream) != hipSuccess) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_HIP;
++    }
++    bool fatal_gpu_err = false;
++    local_status |= dist_idx::map_device_error(raw_err, fatal_gpu_err);
++    const uint32_t n_chunks = dist_idx::chunk_count(count, candidates, kGatherBytes);
++    if (!n_chunks) return HM_ENGINE_E_CAPACITY;
++    for (uint32_t c = 0; c < n_chunks; ++c) {
++        dist_idx::ChunkPlan cp{};
++        if (!dist_idx::build_chunk_plan(count, candidates, c, kGatherBytes, cp))
++            return HM_ENGINE_E_PROTOCOL;
++        const uint32_t my_rows = cp.row_count[me];
++        uint32_t *tok_src = nullptr, *blk_src = nullptr;
++        if (!local_status && my_rows) {
++            tok_src = e.dist_idx_buf.data();
++            const size_t src_off = size_t(base) + row + cp.row_lo[me];
++            if (hipMemcpyAsync(tok_src, e.topk_pos + src_off * kIndexTopK,
++                               size_t(my_rows) * kIndexTopK * sizeof(uint32_t),
++                               hipMemcpyDeviceToHost, stream) != hipSuccess) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++            if (candidates) {
++                blk_src = tok_src + size_t(my_rows) * kIndexTopK;
++                if (hipMemcpyAsync(blk_src, e.cand_ids + src_off * kCandidateBlocks,
++                                   size_t(my_rows) * kCandidateBlocks * sizeof(uint32_t),
++                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
++                    root.fabric_fatal.store(true, std::memory_order_release);
++                    return HM_ENGINE_E_HIP;
++                }
++            }
++            if (hipStreamSynchronize(stream) != hipSuccess) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++        }
++        auto *local_frame = reinterpret_cast<uint32_t *>(e.gather_buf + cp.byte_offsets[me]);
++        if (!dist_idx::pack_frame(candidates, local_status, my_rows, tok_src, blk_src,
++                                  local_frame, cp.byte_lengths[me] / sizeof(uint32_t)))
++            return HM_ENGINE_E_PROTOCOL;
++        auto st = allgather_index_chunk(e, cp.byte_offsets, cp.byte_lengths, e.gather_buf);
++        if (st != HM_ENGINE_OK) return st;
++        dist_idx::PeerOut peers[2]{};
++        for (unsigned p = 0; p < 2u; ++p) {
++            uint32_t *slot_ptr = e.dist_idx_buf.data() + size_t(p) * dist_idx::kPeerSlotWords;
++            peers[p].tokens = slot_ptr;
++            peers[p].blocks = candidates ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
++                                         : nullptr;
++        }
++        const uint32_t gstat = dist_idx::validate_chunk_frames(
++            candidates, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
++        if (gstat) {
++            std::fprintf(stderr,
++                         "halomesh_runtime: dist_index failed layer=%u chunk=%u/%u status=0x%x "
++                         "local=0x%x raw_err=%u\n",
++                         layer, c, n_chunks, gstat, local_status, raw_err);
++            if (fatal_gpu_err || (gstat & dist_idx::kStatusProtocol))
++                root.fabric_fatal.store(true, std::memory_order_release);
++            return HM_ENGINE_E_HIP;
++        }
++        for (unsigned p = 0; p < 2u; ++p) {
++            if (!peers[p].row_count) continue;
++            const size_t dst_off = size_t(base) + row + peers[p].row_lo;
++            if (hipMemcpyAsync(e.topk_pos + dst_off * kIndexTopK, peers[p].tokens,
++                               size_t(peers[p].row_count) * kIndexTopK * sizeof(uint32_t),
++                               hipMemcpyHostToDevice, stream) != hipSuccess ||
++                (candidates &&
++                 hipMemcpyAsync(e.cand_ids + dst_off * kCandidateBlocks, peers[p].blocks,
++                                size_t(peers[p].row_count) * kCandidateBlocks * sizeof(uint32_t),
++                                hipMemcpyHostToDevice, stream) != hipSuccess)) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++        }
++        if (c + 1u < n_chunks && hipStreamSynchronize(stream) != hipSuccess) {
++            root.fabric_fatal.store(true, std::memory_order_release);
++            return HM_ENGINE_E_HIP;
++        }
++    }
++    return HM_ENGINE_OK;
++}
++
++static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
++        unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0,
++        bool in_graph = false, bool is_prefill = false) {
++    const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
++    const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
++    if (n <= kIndexTopK) {
++        ops::fill_identity_topk(e.row_pos_dev+base+row,cr,count,e.topk_pos+(base+row)*kIndexTopK,
++                                candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
++        return HM_ENGINE_OK;
++    }
++    const unsigned cap = index_chunk_rows(n,compact,cr);
++    if (!cap) return HM_ENGINE_E_CAPACITY;
++    const auto &root = e.owner ? *e.owner : e;
++    if (dist_idx::eligible(e.dist_index, root.cfg.world_size, root.cfg.rank,
++                           count, n, compact, in_graph || root.cp_capture(), is_prefill)) {
++        return index_queries_dist(e, layer, base, row, count, n, cr, stride,
++                                  candidates, cap, batch, slot);
++    }
++    return index_queries_chunk(e, ctx_of(e), layer, base, row, count, n, stride,
++                               compact, candidates, cap, batch, slot);
++}
++
+ // Finish every source page before scoring the layer. A query indexes only its
+ // own causal prefix, even when a neighbouring sequence has a longer history.
+ static hm_engine_status_t compress_batch(Engine &e, const ModelWeights::LayerW &l,
+@@ -906,7 +1071,11 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (idx_src) {
+-            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc);
++            const auto &plan = (e.owner ? e.owner : &e)->plan;
++            const bool any_prefill = std::any_of(runs.begin(), runs.end(), [&](const Run &r) {
++                return plan.slots[r.slot_index].kind == 1;
++            });
++            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc,0,graph,any_prefill);
+             if (st != HM_ENGINE_OK) return st;
+             if (int stage = ext_draft_pick_stage(e.weights(), layer); stage >= 0)
+                 ops::multi_picks(e,desc,unsigned(stage),base);
+@@ -1060,7 +1229,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             continue;
+         }
+         if (idx_src) {
+-            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot);
++            const auto &plan = (e.owner ? e.owner : &e)->plan;
++            const bool is_prefill = plan.slots[run.slot_index].kind == 1;
++            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot,graph,is_prefill);
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (int stage_i = ext_draft_pick_stage(e.weights(), layer); stage_i >= 0) {
+diff --git a/kernels/runtime/src/prefix.cpp b/kernels/runtime/src/prefix.cpp
+index 4ad9d0f..d870ec0 100644
+--- a/kernels/runtime/src/prefix.cpp
++++ b/kernels/runtime/src/prefix.cpp
+@@ -598,6 +598,7 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
+         e.host_job_routes || e.attention_batches || e.arg_host_buf ||
+         e.prefetch.has_dma_buffers() ||
+         e.p_raw_buf.capacity() || e.p_raw_batch_buf.capacity() || e.gather_stage_buf.capacity() ||
++        e.dist_idx_buf.capacity() || (e.lane_b && e.lane_b->dist_idx_buf.capacity()) ||
+         e.dspine2_pkt_local.capacity() || e.dspine2_merged_ids.capacity() ||
+         e.dspine2_merged_vals.capacity() || e.dspine2_step_ids.capacity() ||
+         e.dspine2_step_scores.capacity()) {
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index be73244..d975e77 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -1377,6 +1377,7 @@ struct Engine {
+     std::vector<float> p_raw_buf;
+     std::vector<float> p_raw_batch_buf;
+     std::vector<float> gather_stage_buf;
++    std::vector<uint32_t> dist_idx_buf;
+     std::vector<double> p_probs_buf, residual_buf;
+     /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
+     std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
+@@ -1495,6 +1496,7 @@ struct Engine {
+     uint32_t shortlist = 4096, grouped_min = 65;
+     uint32_t pingpong_min = 256;
+     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
++    bool dist_index = false;
+     bool pingpong = true, rdma_zero_copy = true;
+     std::unique_ptr<CpProgram> cp;
+     bool cp_capture() const { return cp && cp->capturing; }
+@@ -2475,6 +2477,10 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
+                                       float *full);
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x);
++hm_engine_status_t allgather_index_chunk(Engine &lane,
++                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
++                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
++                                         uint8_t *wire_buf);
+ hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
+ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
+ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
+diff --git a/kernels/runtime/tests/test_runtime.cpp b/kernels/runtime/tests/test_runtime.cpp
+index bb4a629..e4ad371 100644
+--- a/kernels/runtime/tests/test_runtime.cpp
++++ b/kernels/runtime/tests/test_runtime.cpp
+@@ -4272,7 +4272,8 @@ static void test_switches() {
+     const std::optional<std::string> saved_t1 = old_t1 ? std::optional<std::string>(old_t1) : std::nullopt;
+     CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
+     for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
+-                      "HALOMESH_CP_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV"}) {
++                      "HALOMESH_CP_GRAPH", "HALOMESH_DIST_INDEX", "HALOMESH_YOCO_SKIP",
++                      "HALOMESH_V16_PAIR_QKV"}) {
+         const char *old = std::getenv(name);
+         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+         Engine e;
+@@ -4282,13 +4283,16 @@ static void test_switches() {
+         }
+         auto enabled = [&] {
+             if (std::string_view(name) == "HALOMESH_CP_GRAPH") return e.cp_graph;
++            if (std::string_view(name) == "HALOMESH_DIST_INDEX") return e.dist_index;
+             if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
+             if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
+             return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
+             e.hip_graphs : std::string_view(name) == "HALOMESH_GPU_SPIN_SYNC" ? e.gpu_spin_sync : e.adaptive; };
+         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
+         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
+-        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == (std::string_view(name) != "HALOMESH_CP_GRAPH"));
++        const bool default_on = std::string_view(name) != "HALOMESH_CP_GRAPH" &&
++                                std::string_view(name) != "HALOMESH_DIST_INDEX";
++        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == default_on);
+         if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
+     }
+     if (saved_t1) CHECK(setenv("HALOMESH_TIER1_FUSIONS", saved_t1->c_str(), 1) == 0);

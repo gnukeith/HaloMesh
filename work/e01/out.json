@@ -1,0 +1,704 @@
+{
+ "checkpoint": {
+  "tensors": 77432,
+  "bytes": 258257436246,
+  "gib": 240.521,
+  "weight_params": 435472274731,
+  "scale_elements": 13035896832,
+  "declared_total_size": 258257436246
+ },
+ "reconciliation_422B": {
+  "all_weight_params": 435472274731,
+  "ue8m0_scale_elements_not_params": 13035896832,
+  "minus_mtp_block": 423995343915,
+  "minus_mtp_block_and_mtp_top": 423931888171,
+  "minus_mtp_and_vision": 422234747435,
+  "advertised_name": "422B total / 24B active",
+  "mtp_block_params": 11476930816,
+  "vision_params": 1697140736
+ },
+ "reconciliation_active": {
+  "trunk_52_blocks": 13407547947,
+  "plus_10_experts_per_moe_layer": 7927234560,
+  "subtotal": 21334782507,
+  "plus_one_embedding_row": 5632,
+  "plus_output_head": 1476395008,
+  "subtotal_with_head": 22811183147,
+  "plus_mtp_block_and_its_10_experts": 422842624,
+  "plus_vision_encoder": 1697140736,
+  "advertised": "24B active"
+ },
+ "kv_traffic": {
+  "indexer_full_scan_per_step": 629145600,
+  "sparse_attention_gather_per_token": 12582912,
+  "note": "indexer scan assumes every key is scored each step; a blocked candidate scheme would reduce it and is not in my inputs",
+  "per_step_at_batch8": 729808896
+ },
+ "by_role": {
+  "routed_expert_weight": {
+   "tensors": 37888,
+   "bytes": 208574349312,
+   "weight_params": 417148698624,
+   "scale_elems": 0
+  },
+  "gdp_mixer": {
+   "tensors": 520,
+   "bytes": 15075948800,
+   "weight_params": 7537974400,
+   "scale_elems": 0
+  },
+  "routed_expert_scale": {
+   "tensors": 37888,
+   "bytes": 13035896832,
+   "weight_params": 0,
+   "scale_elems": 13035896832
+  },
+  "shared_expert": {
+   "tensors": 74,
+   "bytes": 5974786048,
+   "weight_params": 2987393024,
+   "scale_elems": 0
+  },
+  "vision": {
+   "tensors": 276,
+   "bytes": 3394281472,
+   "weight_params": 1697140736,
+   "scale_elems": 0
+  },
+  "head": {
+   "tensors": 1,
+   "bytes": 2952790016,
+   "weight_params": 1476395008,
+   "scale_elems": 0
+  },
+  "embed": {
+   "tensors": 1,
+   "bytes": 2952790016,
+   "weight_params": 1476395008,
+   "scale_elems": 0
+  },
+  "mqa_mixer": {
+   "tensors": 52,
+   "bytes": 2474115072,
+   "weight_params": 1237057536,
+   "scale_elems": 0
+  },
+  "dense_ffn": {
+   "tensors": 8,
+   "bytes": 2030043136,
+   "weight_params": 1015021568,
+   "scale_elems": 0
+  },
+  "latent_proj": {
+   "tensors": 111,
+   "bytes": 1280424960,
+   "weight_params": 640212480,
+   "scale_elems": 0
+  },
+  "router": {
+   "tensors": 74,
+   "bytes": 213460992,
+   "weight_params": 106711552,
+   "scale_elems": 0
+  },
+  "indexer": {
+   "tensors": 91,
+   "bytes": 170160640,
+   "weight_params": 85080320,
+   "scale_elems": 0
+  },
+  "mtp_top": {
+   "tensors": 4,
+   "bytes": 126911488,
+   "weight_params": 63455744,
+   "scale_elems": 0
+  },
+  "norm": {
+   "tensors": 130,
+   "bytes": 1464320,
+   "weight_params": 732160,
+   "scale_elems": 0
+  },
+  "final_norm": {
+   "tensors": 1,
+   "bytes": 11264,
+   "weight_params": 5632,
+   "scale_elems": 0
+  },
+  "connection_logit": {
+   "tensors": 312,
+   "bytes": 1872,
+   "weight_params": 936,
+   "scale_elems": 0
+  },
+  "readout": {
+   "tensors": 1,
+   "bytes": 6,
+   "weight_params": 3,
+   "scale_elems": 0
+  },
+  "unclassified": {
+   "tensors": 0,
+   "bytes": 0,
+   "weight_params": 0,
+   "scale_elems": 0
+  }
+ },
+ "by_dtype": {
+  "F32": 75776,
+  "BF16": 36647114326,
+  "U8": 221610246144
+ },
+ "by_shard": {
+  "consolidated-00001-of-00013.safetensors": 19994199324,
+  "consolidated-00002-of-00013.safetensors": 19998479650,
+  "consolidated-00003-of-00013.safetensors": 19994562690,
+  "consolidated-00004-of-00013.safetensors": 19995911280,
+  "consolidated-00005-of-00013.safetensors": 19998479650,
+  "consolidated-00006-of-00013.safetensors": 19997891024,
+  "consolidated-00007-of-00013.safetensors": 19995911280,
+  "consolidated-00008-of-00013.safetensors": 19995911280,
+  "consolidated-00009-of-00013.safetensors": 19993931536,
+  "consolidated-00010-of-00013.safetensors": 19999191998,
+  "consolidated-00011-of-00013.safetensors": 19995911280,
+  "consolidated-00012-of-00013.safetensors": 19997131060,
+  "consolidated-00013-of-00013.safetensors": 18299924194
+ },
+ "by_group": {
+  "layers.0": 376910002,
+  "layers.1": 507522066,
+  "layers.2": 376910002,
+  "layers.3": 507522066,
+  "layers.4": 376910002,
+  "layers.5": 6394761770,
+  "layers.7": 6568254666,
+  "layers.9": 6568254666,
+  "layers.11": 376910002,
+  "layers.12": 6394761770,
+  "layers.14": 6568254666,
+  "layers.16": 6568254666,
+  "layers.18": 376910002,
+  "layers.19": 6394761770,
+  "layers.21": 6568254666,
+  "layers.23": 6568254666,
+  "layers.25": 376910002,
+  "layers.26": 6394761770,
+  "layers.28": 6568254666,
+  "layers.30": 6568254666,
+  "layers.32": 376910002,
+  "layers.33": 6394761770,
+  "layers.35": 6568254666,
+  "layers.37": 6568254666,
+  "layers.39": 376910002,
+  "layers.40": 6394761770,
+  "layers.42": 6568254666,
+  "layers.44": 6568254666,
+  "layers.46": 376910002,
+  "layers.47": 6394761770,
+  "layers.49": 6568254666,
+  "layers.51": 6568254666,
+  "layers.53": 6568254666,
+  "layers.55": 376910002,
+  "layers.56": 6394761770,
+  "layers.58": 6568254666,
+  "layers.60": 6568254666,
+  "layers.62": 376910002,
+  "layers.63": 6394761770,
+  "layers.65": 6568254666,
+  "layers.67": 6568254666,
+  "layers.69": 376910002,
+  "layers.70": 6394761770,
+  "layers.72": 6568254666,
+  "layers.74": 6568254666,
+  "layers.76": 376910002,
+  "layers.77": 6394761770,
+  "layers.79": 6568254666,
+  "layers.81": 6568254666,
+  "layers.83": 376910002,
+  "layers.84": 6394761770,
+  "layers.86": 6568254666,
+  "layers.88": 376910002,
+  "layers.89": 507522066,
+  "layers.90": 376910002,
+  "layers.91": 507522066,
+  "mtp_layers.0": 6394750464
+ },
+ "block_map": {
+  "sublayers": 92,
+  "blocks": 52,
+  "trunk_groups": 56,
+  "two_group_blocks": [
+   0,
+   1,
+   50,
+   51
+  ],
+  "per_block_bytes": {
+   "0": 884432068,
+   "1": 884432068,
+   "2": 376910002,
+   "3": 6394761770,
+   "4": 6568254666,
+   "5": 6568254666,
+   "6": 376910002,
+   "7": 6394761770,
+   "8": 6568254666,
+   "9": 6568254666,
+   "10": 376910002,
+   "11": 6394761770,
+   "12": 6568254666,
+   "13": 6568254666,
+   "14": 376910002,
+   "15": 6394761770,
+   "16": 6568254666,
+   "17": 6568254666,
+   "18": 376910002,
+   "19": 6394761770,
+   "20": 6568254666,
+   "21": 6568254666,
+   "22": 376910002,
+   "23": 6394761770,
+   "24": 6568254666,
+   "25": 6568254666,
+   "26": 376910002,
+   "27": 6394761770,
+   "28": 6568254666,
+   "29": 6568254666,
+   "30": 6568254666,
+   "31": 376910002,
+   "32": 6394761770,
+   "33": 6568254666,
+   "34": 6568254666,
+   "35": 376910002,
+   "36": 6394761770,
+   "37": 6568254666,
+   "38": 6568254666,
+   "39": 376910002,
+   "40": 6394761770,
+   "41": 6568254666,
+   "42": 6568254666,
+   "43": 376910002,
+   "44": 6394761770,
+   "45": 6568254666,
+   "46": 6568254666,
+   "47": 376910002,
+   "48": 6394761770,
+   "49": 6568254666,
+   "50": 884432068,
+   "51": 884432068
+  }
+ },
+ "per_step": {
+  "trunk_bytes_read_once_per_step": 26815121488,
+  "head_bytes_per_logits_pass": 2952790016,
+  "embed_bytes_per_token": 11264,
+  "per_expert_bytes": 11698176,
+  "per_expert_bytes_per_rank": [
+   3916800,
+   3916800,
+   3864576
+  ],
+  "mtp_block_bytes_incl_512_experts": 6394750464,
+  "mtp_trunk_plus_top_bytes": 532207110,
+  "mtp_depth": 3,
+  "mtp_bytes_per_draft_step_fixed": 3484997126,
+  "vision_bytes_not_in_decode_path": 3394281472,
+  "expert_bytes_per_token_no_sharing": 4211343360,
+  "union_experts_per_layer_expected": {
+   "1": 10.0,
+   "2": 19.8,
+   "4": 38.84,
+   "8": 74.74,
+   "16": 138.57,
+   "32": 239.64,
+   "64": 367.11,
+   "128": 471.0,
+   "256": 508.72
+  },
+  "union_experts_per_layer_bounds": {
+   "1": [
+    10,
+    10
+   ],
+   "2": [
+    10,
+    20
+   ],
+   "4": [
+    10,
+    40
+   ],
+   "8": [
+    10,
+    80
+   ],
+   "16": [
+    10,
+    160
+   ],
+   "32": [
+    10,
+    320
+   ],
+   "64": [
+    10,
+    512
+   ],
+   "128": [
+    10,
+    512
+   ],
+   "256": [
+    10,
+    512
+   ]
+  },
+  "cluster_bytes_per_step_expected": {
+   "1": 33979254864,
+   "2": 38108345424,
+   "4": 46126162767,
+   "8": 61243381583,
+   "16": 88124186822,
+   "32": 130686739157,
+   "64": 184371669533,
+   "128": 228121909672,
+   "256": 244005978071
+  },
+  "cluster_bytes_per_step_bounds": {
+   "1": [
+    33979254864,
+    33979254864
+   ],
+   "2": [
+    33979254864,
+    38190598224
+   ],
+   "4": [
+    33979254864,
+    46613284944
+   ],
+   "8": [
+    33979254864,
+    63458658384
+   ],
+   "16": [
+    33979254864,
+    97149405264
+   ],
+   "32": [
+    33979254864,
+    164530899024
+   ],
+   "64": [
+    33979254864,
+    245388691536
+   ],
+   "128": [
+    33979254864,
+    245388691536
+   ],
+   "256": [
+    33979254864,
+    245388691536
+   ]
+  },
+  "per_rank_bytes_per_step_expected": {
+   "1": [
+    12737460240,
+    12360550256,
+    12243707760
+   ],
+   "2": [
+    14119968240,
+    13743058256,
+    13607782320
+   ],
+   "4": [
+    16804505297,
+    16427595313,
+    16256525549
+   ],
+   "8": [
+    21866074097,
+    21489164113,
+    21250606765
+   ],
+   "16": [
+    30866343708,
+    30489433724,
+    30130872782
+   ],
+   "32": [
+    45117198285,
+    44740288301,
+    44191715964
+   ],
+   "64": [
+    63092063366,
+    62715153382,
+    61926916178
+   ],
+   "128": [
+    77740581270,
+    77363671286,
+    76380120509
+   ],
+   "256": [
+    83058907742,
+    82681997758,
+    81627535962
+   ]
+  },
+  "bytes_per_token_at_batch": {
+   "1": 33979254864,
+   "2": 19054172712,
+   "4": 11531540692,
+   "8": 7655422698,
+   "16": 5507761676,
+   "32": 4083960599,
+   "64": 2880807336,
+   "128": 1782202419,
+   "256": 953148352
+  }
+ },
+ "kv": {
+  "tokens": 409600,
+  "mqa_layers": 12,
+  "kv_bytes_per_token_fp8": 6144,
+  "kv_bytes_per_token_bf16": 12288,
+  "indexer_bytes_per_token_fp8": 1536,
+  "mtp_kv_bytes_per_token_bf16": 1024,
+  "mtp_indexer_bytes_per_token_fp8": 128,
+  "per_session_fp8": 3145728000,
+  "per_session_bf16": 5662310400,
+  "per_session_fp8_plus_mtp": 3617587200
+ },
+ "sessions": {
+  "1": {
+   "kv_fp8": 3145728000,
+   "kv_fp8_plus_mtp": 3617587200,
+   "kv_bf16": 5662310400,
+   "recurrent_bf16": 32972800,
+   "recurrent_fp32": 65945600,
+   "weights_rank0_plus_kv_fp8": 91007773074,
+   "weights_rank0_plus_kv_fp8_plus_mtp": 91479632274
+  },
+  "2": {
+   "kv_fp8": 6291456000,
+   "kv_fp8_plus_mtp": 7235174400,
+   "kv_bf16": 11324620800,
+   "recurrent_bf16": 65945600,
+   "recurrent_fp32": 131891200,
+   "weights_rank0_plus_kv_fp8": 94153501074,
+   "weights_rank0_plus_kv_fp8_plus_mtp": 95097219474
+  },
+  "4": {
+   "kv_fp8": 12582912000,
+   "kv_fp8_plus_mtp": 14470348800,
+   "kv_bf16": 22649241600,
+   "recurrent_bf16": 131891200,
+   "recurrent_fp32": 263782400,
+   "weights_rank0_plus_kv_fp8": 100444957074,
+   "weights_rank0_plus_kv_fp8_plus_mtp": 102332393874
+  },
+  "8": {
+   "kv_fp8": 25165824000,
+   "kv_fp8_plus_mtp": 28940697600,
+   "kv_bf16": 45298483200,
+   "recurrent_bf16": 263782400,
+   "recurrent_fp32": 527564800,
+   "weights_rank0_plus_kv_fp8": 113027869074,
+   "weights_rank0_plus_kv_fp8_plus_mtp": 116802742674
+  }
+ },
+ "recurrent_state": {
+  "gdp_layers": 40,
+  "conv_dim": 28160,
+  "elements_per_seq": 16486400,
+  "bytes_per_seq_bf16": 32972800,
+  "bytes_per_seq_fp32": 65945600,
+  "note": "state_shape/state_dtype are in gdp.py, not in my inputs"
+ },
+ "scratch": {
+  "topk_indices_buffer_8192tok": 67108864,
+  "wide_residual_bytes_per_token": 33792,
+  "logits_fp32_bytes_per_token": 1048576,
+  "router_logits_fp32_bytes_per_token": 2048,
+  "gdp_in_proj_bytes_per_token": 61840
+ },
+ "three_rank_plan": {
+  "per_rank_static_bytes": [
+   87862045074,
+   87485123576,
+   86391262072
+  ],
+  "per_rank_replicated_bytes": [
+   1740497238,
+   1740497238,
+   1740497238
+  ],
+  "imbalance_max_over_min": 1.017025,
+  "gdp_head_split": [
+   14,
+   13,
+   13
+  ],
+  "mqa_head_split": [
+   11,
+   11,
+   10
+  ],
+  "expert_inter_split": [
+   2400,
+   2400,
+   2368
+  ],
+  "notes": {
+   "replicated": 720,
+   "row(head)": 493,
+   "col(head)": 53,
+   "row": 41,
+   "col": 41,
+   "replicated(n_kv_heads=1)": 26,
+   "row(inter)": 37888,
+   "col(inter)": 37888,
+   "flat": 280,
+   "row(vocab)": 2
+  }
+ },
+ "negative_control": [
+  {
+   "claim": "422B params x 2 bytes = 844 GB on disk",
+   "rejected_by": "sum(tensor bytes) == 258,257,436,246",
+   "value": 844000000000,
+   "actual": 258257436246
+  },
+  {
+   "claim": "422B params x 0.5 bytes (all MXFP4) = 211 GB",
+   "rejected_by": "trunk is BF16: 0 qscale tensors, 1,619 BF16 tensors",
+   "value": 211000000000,
+   "actual": 258257436246
+  },
+  {
+   "claim": "92 weight-bearing layers",
+   "rejected_by": "36 of the 92 sublayers own zero tensors",
+   "value": 92,
+   "actual": 56
+  },
+  {
+   "claim": "3 matrices per expert (gated MLP)",
+   "rejected_by": "expert tensor count 36x512x2, and ckpt_names=(w1,w2,None)",
+   "value": 55296,
+   "actual": 36864
+  },
+  {
+   "claim": "tied embeddings",
+   "rejected_by": "tok_embeddings.weight and output.weight both present, 2,952,790,016 bytes each; params.json tied_embeddings=false",
+   "value": 1,
+   "actual": 2
+  },
+  {
+   "claim": "MXFP8 trunk with qscale_weight scales",
+   "rejected_by": "0 qscale tensors in 77,432",
+   "value": 1,
+   "actual": 0
+  }
+ ],
+ "invariants": [
+  {
+   "check": "sum(tensor bytes) == index metadata.total_size",
+   "pass": true,
+   "detail": "258257436246 vs 258257436246"
+  },
+  {
+   "check": "every header tensor is in the index with the same shard",
+   "pass": true,
+   "detail": "77432 tensors"
+  },
+  {
+   "check": "index has no tensor absent from the headers",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "per-shard data ranges contiguous, non-overlapping, size-exact",
+   "pass": true,
+   "detail": "[]"
+  },
+  {
+   "check": "no qscale_weight tensor anywhere (trunk is BF16, not MXFP8)",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "packed expert shapes are exactly half the logical shapes",
+   "pass": true,
+   "detail": "{(7168, 768): 18944, (1536, 3584): 18944}"
+  },
+  {
+   "check": "expert scale width is logical_cols/32",
+   "pass": true,
+   "detail": "{(7168, 48): 18944, (1536, 224): 18944}"
+  },
+  {
+   "check": "trunk routed experts = 36 layers x 512 experts x 2 matrices",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "MTP routed experts = 1 x 512 x 2",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "router_biases F32, 36 trunk + 1 MTP",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "56 trunk checkpoint groups collapse to 52 blocks",
+   "pass": true,
+   "detail": "groups 56 blocks 52"
+  },
+  {
+   "check": "exactly 4 blocks receive 2 groups (mixer + dense FFN)",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "executed sublayers == 92",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "pattern counts M40 E36 *12 -4",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "every tensor classified",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "every tensor has a 3-rank placement",
+   "pass": true,
+   "detail": "[]"
+  },
+  {
+   "check": "per-rank static bytes == total + 2 x replicated (replication is 3x)",
+   "pass": true,
+   "detail": "261738430722 vs 261738430722"
+  },
+  {
+   "check": "one expert is w1+w2+2 scales = 11,698,176 bytes",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "check": "GDP head split is identical for every GDP tensor",
+   "pass": true,
+   "detail": ""
+  }
+ ]
+}

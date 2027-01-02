@@ -1,0 +1,346 @@
+--- a/hip/grouped.hpp
++++ b/hip/grouped.hpp
+@@ -72,10 +72,31 @@
+ 
+ struct ExpertTile {
+     unsigned id, begin, rows;
++    // Chain head that stages this tile's expert weights. The tiles of one
++    // expert are contiguous, so a chain is Chain tiles counted from the
++    // expert's first tile. UINT32_MAX until grouped_schedule stamps it.
++    unsigned head;
+ };
+ 
+ HM_GROUPED ExpertTile expert_tile(unsigned id, unsigned begin, unsigned end, unsigned rows) {
+-    return {id, begin, end - begin < rows ? end - begin : rows};
++    return {id, begin, end - begin < rows ? end - begin : rows, UINT32_MAX};
++}
++
++// Head of the chain serving the offset-th tile of the expert that starts at
++// first. Every tile of the expert belongs to exactly one chain, so no tile is
++// staged twice and none is skipped.
++HM_GROUPED unsigned chain_head(unsigned first, unsigned offset, unsigned chain) {
++    return first + offset / chain * chain;
++}
++
++// A chain never crosses an expert and never runs past the tile count.
++HM_GROUPED unsigned chain_length(const ExpertTile *tiles, unsigned count, unsigned head,
++                                 unsigned chain) {
++    if (head >= count) return 0;
++    unsigned length = 1;
++    while (length < chain && head + length < count && tiles[head + length].id == tiles[head].id)
++        ++length;
++    return length;
+ }
+ 
+ // Each worker owns its initial (tile, column) pair. Even an extremely
+--- a/hip/linear.hip
++++ b/hip/linear.hip
+@@ -1453,8 +1453,13 @@
+ }
+ 
+ namespace {
++// Tiles of one expert that share a single weight staging. Two removes the
++// duplicate fetch for every expert whose job run needs two tiles while
++// keeping the extra accumulator state at projections * columns * 8 VGPRs.
++constexpr unsigned grouped_chain = 2;
+ // One block validates the CSR before following any indirect pointer. A
+ // duplicate slot necessarily leaves a missing slot, caught by expert_order.
++template <unsigned Chain>
+ __global__ void grouped_schedule(auto p, unsigned *err) {
+     GroupedScratch s(p);
+     unsigned t = threadIdx.x;
+@@ -1480,8 +1485,12 @@
+     sync_lds();
+     unsigned at = incl - number;
+     for (unsigned w = 0; w < t / 32; ++w) at += wave_count[w];
+-    for (unsigned pos = begin; pos < end; pos += rows)
+-        s.tiles[at++] = expert_tile(t, pos, end, rows);
++    unsigned first = at;
++    for (unsigned offset = 0, pos = begin; pos < end; pos += rows, ++offset) {
++        ExpertTile tile = expert_tile(t, pos, end, rows);
++        tile.head = chain_head(first, offset, Chain);
++        s.tiles[at++] = tile;
++    }
+     for (unsigned pos = begin; pos < end; ++pos) {
+         unsigned j = p.jobs[pos];
+         if (j < p.m * 6) atomicExch(s.ids + j, t);
+@@ -1576,13 +1585,24 @@
+ template <bool First, bool Shared, unsigned Rows, Panel Layout>
+ constexpr unsigned grouped_bn = !First && Layout == Panel::padded && Rows <= 32 ? 128 : 64;
+ 
+-template <bool First, bool Shared, unsigned Rows, Panel Layout>
++template <bool First, bool Shared, unsigned Rows, Panel Layout, unsigned Chain = 1>
+ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsigned index,
+-                                            unsigned start) {
++                                             unsigned start, unsigned total) {
+     GroupedScratch s(p);
+-    ExpertTile tile = Shared ? ExpertTile{p.experts, Rows * index, min(Rows, p.m - Rows * index)}
+-                             : s.tiles[index];
+-    auto w = expert<Shared>(p, tile.id);
++    // One weight staging serves every tile of a chain. The panel fetch stays
++    // in the K loop, so a chain costs one fetch per K step instead of one per
++    // (tile, K step).
++    unsigned length =
++        Shared ? min(Chain, total - index) : chain_length(s.tiles, total, index, Chain);
++    ExpertTile chain[Chain];
++#pragma unroll
++    for (unsigned c = 0; c < Chain; ++c) {
++        if (c >= length) break;
++        unsigned at = index + c;
++        chain[c] = Shared ? ExpertTile{p.experts, Rows * at, min(Rows, p.m - Rows * at), index}
++                          : s.tiles[at];
++    }
++    auto w = expert<Shared>(p, chain[0].id);
+     unsigned t = threadIdx.x;
+     // Recompute lane addresses per tile so they do not stay live for
+     // the entire queue. This is a compiler constraint, no ISA is issued.
+@@ -1610,11 +1630,8 @@
+     const auto *input = First ? s.out : s.mid;
+     const auto *scales = First ? reinterpret_cast<float *>(s.out + size_t(p.m) * p.k) : s.mid_scale;
+     if constexpr (First && Shared) scales += size_t(p.m) * p.k / 32;
+-    size_t src = tile.begin + row;
+-    if constexpr (First && !Shared) {
+-        if (row < tile.rows) src = p.jobs[src] / 6;
+-    } else if constexpr (!First && Shared)
+-        src += 6 * p.m;
++    // The activation row source depends on the tile; load_activations
++    // resolves it for one chain entry.
+     constexpr unsigned projections = First ? 2 : 1;
+     constexpr unsigned loaders = !Shared && Layout == Panel::compact_bk64 ? 2 : 4;
+     constexpr unsigned depth = WeightPanel<Shared, loaders>::depth;
+@@ -1636,7 +1653,7 @@
+     constexpr unsigned planes = phased_weights ? 1 : projections;
+     __shared__ A a[depth];
+     __shared__ W weights[planes][depth];
+-    Acc result[projections][columns]{};
++    Acc result[Chain][projections][columns]{};
+     WeightLoad next_w[projections][loads];
+     auto fetch_plane = [&](unsigned q, unsigned z) {
+         if constexpr (workers > bn * loaders)
+@@ -1678,27 +1695,36 @@
+             }
+         }
+     };
+-    fetch_panel(0);
+-    for (unsigned z = 0; z < blocks; z += depth) {
+-        // Issue activation loads while finishing the previous tile, then
+-        // decode the prefetched weights before consuming the activations.
+-        Eight next_x[depth];
+-        float next_scale[depth];
++    auto load_activations = [&](unsigned c, unsigned z, Eight *next_x, float *next_scale) {
++        size_t src = chain[c].begin + row;
++        if constexpr (First && !Shared) {
++            if (row < chain[c].rows) src = p.jobs[src] / 6;
++        } else if constexpr (!First && Shared)
++            src += 6 * p.m;
+ #pragma unroll
+         for (unsigned b = 0; b < depth; ++b) {
+-            bool valid = row < tile.rows && z + b < blocks;
++            bool valid = row < chain[c].rows && z + b < blocks;
+             size_t i = src * blocks + z + b;
+             next_x[b] = valid ? load<Eight>(input + i * 32 + 8 * strip) : Eight{};
+             next_scale[b] = valid ? scales[i] : 0.f;
+         }
+-        if (z) sync_lds();
++    };
++    // One body per (K step, tile). The next panel is fetched on the last tile
++    // of the chain, after every earlier tile has staged this step's weights.
++    auto tile_body = [&](unsigned c, unsigned z) {
++        // Issue activation loads while finishing the previous tile, then
++        // decode the prefetched weights before consuming the activations.
++        Eight next_x[depth];
++        float next_scale[depth];
++        load_activations(c, z, next_x, next_scale);
++        if (z || c) sync_lds();
+         if constexpr (phased_weights) {
+             auto phase = [&]<unsigned Q>() {
+                 stage_plane(Q, 0, z);
+                 if constexpr (!Q) stage_activations(next_x, next_scale);
+                 sync_lds();
+-                if (z + depth < blocks) fetch_plane(Q, z + depth);
+-                if (active_wave && base < tile.rows && col < n) {
++                if (c + 1 == length && z + depth < blocks) fetch_plane(Q, z + depth);
++                if (active_wave && base < chain[c].rows && col < n) {
+ #pragma unroll
+                     for (unsigned b = 0; b < depth; ++b) {
+                         if (z + b >= blocks) break;
+@@ -1707,7 +1733,7 @@
+                         const float *sp = &a[b].scale[half][base >> 1];
+                         float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+                         Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+-                        grouped_columns2<Shared>(result[Q][0], result[Q][1], lo, hi, sx,
++                        grouped_columns2<Shared>(result[c][Q][0], result[c][Q][1], lo, hi, sx,
+                                                  weights[0][b], bc + lane, bc + 16 + lane, b);
+                     }
+                 }
+@@ -1720,8 +1746,8 @@
+             for (unsigned q = 0; q < projections; ++q) stage_plane(q, q, z);
+             stage_activations(next_x, next_scale);
+             sync_lds();
+-            if (z + depth < blocks) fetch_panel(z + depth);
+-            if (!active_wave || base >= tile.rows || col >= n) continue;
++            if (c + 1 == length && z + depth < blocks) fetch_panel(z + depth);
++            if (!active_wave || base >= chain[c].rows || col >= n) return;
+ #pragma unroll
+             for (unsigned b = 0; b < depth; ++b) {
+                 if (z + b >= blocks) break;
+@@ -1733,7 +1759,7 @@
+                 if constexpr (columns == 2) {
+ #pragma unroll
+                     for (unsigned q = 0; q < projections; ++q)
+-                        grouped_columns2<Shared>(result[q][0], result[q][1], lo, hi, sx,
++                        grouped_columns2<Shared>(result[c][q][0], result[c][q][1], lo, hi, sx,
+                                                  weights[q][b], bc + lane, bc + 16 + lane, b);
+                 } else {
+ #pragma unroll
+@@ -1742,17 +1768,24 @@
+                         for (unsigned j = 0; j < columns; ++j) {
+                             if constexpr (wide_n && columns == 4)
+                                 if (j == 2) __builtin_amdgcn_sched_barrier(0);
+-                            grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
++                            grouped_dot<Shared>(result[c][q][j], lo, hi, sx, weights[q][b],
+                                                 bc + 16 * j + lane, b);
+                         }
+                 }
+             }
+         }
+-    }
++    };
++    fetch_panel(0);
++    for (unsigned z = 0; z < blocks; z += depth)
++        for (unsigned c = 0; c < length; ++c) tile_body(c, z);
+     if constexpr (narrow || split_first) {
+         // Adjacent waves own 16 columns each and agree on one activation
+         // scale per 32 columns, even on a short final tile.
+         __shared__ float peaks[workers / 32][16];
++        for (unsigned c = 0; c < length; ++c) {
++        // A chained tile reuses the peak buffer behind a barrier.
++        if (c) sync_lds();
++        const ExpertTile &tile = chain[c];
+         Acc mid{};
+         if (active_wave) {
+ #pragma unroll
+@@ -1762,12 +1795,12 @@
+                 if (r >= tile.rows || col >= n) continue;
+                 unsigned job = p.jobs[tile.begin + r];
+                 if constexpr (First) {
+-                    mid[d] = finish_hidden(result[0][0][d], result[1][0][d], p.routes[job], err);
++                    mid[d] = finish_hidden(result[c][0][0][d], result[c][1][0][d], p.routes[job], err);
+                     if (!isfinite(mid[d])) reject(err);
+                     float high = maximum<16>(fabsf(mid[d]));
+                     if (!lane) peaks[wave][r_local] = high;
+                 } else
+-                    store(s.out, HM_BF16, size_t(job) * n + col + lane, result[0][0][d], err);
++                    store(s.out, HM_BF16, size_t(job) * n + col + lane, result[c][0][0][d], err);
+             }
+         }
+         if constexpr (First) {
+@@ -1786,9 +1819,12 @@
+                 }
+             }
+         }
++        }
+         return;
+     }
+     if (col >= n) return;
++    for (unsigned c = 0; c < length; ++c) {
++    const ExpertTile &tile = chain[c];
+ #pragma unroll
+     for (unsigned d = 0; d < 8; ++d) {
+         unsigned r = base + 2 * d + half;
+@@ -1797,8 +1833,8 @@
+         unsigned pos = tile.begin + r;
+         if constexpr (First) {
+             float route = Shared ? 1.f : p.routes[p.jobs[pos]];
+-            float lo = finish_hidden(result[0][0][d], result[1][0][d], route, err);
+-            float hi = finish_hidden(result[0][1][d], result[1][1][d], route, err);
++            float lo = finish_hidden(result[c][0][0][d], result[c][1][0][d], route, err);
++            float hi = finish_hidden(result[c][0][1][d], result[c][1][1][d], route, err);
+             if (!isfinite(lo) || !isfinite(hi)) reject(err);
+             float peak = maximum<16>(fmaxf(fabsf(lo), fabsf(hi)));
+             float sc = activation_scale(fmaxf(peak, 1.e-4f));
+@@ -1819,7 +1855,7 @@
+                         size_t(6 * pos + ((order >> (3 * e)) & 7)) * p.k + col + 16 * j + lane;
+                     sum += expand(s.out[src_i]);
+                 }
+-                float v = expand(bf16(result[0][j][d]));
++                float v = expand(bf16(result[c][0][j][d]));
+                 if (!isfinite(v)) reject(err);
+                 store(p.y, HM_FP32, i + 16 * j, sum + v, err);
+             }
+@@ -1828,11 +1864,12 @@
+ #pragma unroll
+             for (unsigned j = 0; j < columns; ++j)
+                 if (col + 16 * j + lane < n)
+-                    store(s.out, HM_BF16, row_base + 16 * j, result[0][j][d], err);
++                    store(s.out, HM_BF16, row_base + 16 * j, result[c][0][j][d], err);
+         }
+     }
++    }
+ }
+-template <bool First, bool Shared, unsigned Rows, Panel Layout>
++template <bool First, bool Shared, unsigned Rows, Panel Layout, unsigned Chain = 1>
+ __global__ __launch_bounds__((grouped_threads<Rows, Layout>))
+ void grouped_project(auto p, unsigned *err) {
+     GroupedScratch s(p);
+@@ -1840,8 +1877,17 @@
+     if (!count) return;
+     constexpr unsigned bn = grouped_bn<First, Shared, Rows, Layout>;
+     if constexpr (Shared || Layout == Panel::padded) {
+-        if (Shared || blockIdx.y < count)
+-            grouped_tile<First, Shared, Rows, Layout>(p, err, blockIdx.y, bn * blockIdx.x);
++        if constexpr (Shared) {
++            unsigned total = (p.m + Rows - 1) / Rows;
++            if (blockIdx.y * Chain < total)
++                grouped_tile<First, true, Rows, Layout, Chain>(p, err, blockIdx.y * Chain,
++                                                              bn * blockIdx.x, total);
++        } else {
++            // Only a chain head claims its expert's tiles; the rest retire.
++            if (blockIdx.y < count && s.tiles[blockIdx.y].head == blockIdx.y)
++                grouped_tile<First, false, Rows, Layout, Chain>(p, err, blockIdx.y,
++                                                               bn * blockIdx.x, count);
++        }
+     } else {
+         // One reservation per whole CTA, including the column index.
+         // Publishing the reservation also protects reuse of the LDS panel.
+@@ -1849,7 +1895,7 @@
+         unsigned cols = ((First ? p.hidden : p.k) + bn - 1) / bn;
+         for (unsigned task = blockIdx.x; task < count * cols; task = next) {
+             auto item = grouped_task(task, cols);
+-            grouped_tile<First, false, Rows, Layout>(p, err, item.row, bn * item.col);
++            grouped_tile<First, false, Rows, Layout>(p, err, item.row, bn * item.col, count);
+             if (!threadIdx.x) next = gridDim.x + atomicAdd(s.cursor(First), 1u);
+             sync_lds();
+         }
+@@ -1863,7 +1909,7 @@
+         !aligned(p.expert, alignof(hm_expert)) || !aligned(p.offsets, 4) || !aligned(p.jobs, 4) ||
+         !aligned(p.routes, 4) || !aligned(p.y, 4))
+         return HM_INVALID_ARGUMENT;
+-    grouped_schedule<<<1, 512, 0, stream(c)>>>(p, c.device_error);
++    grouped_schedule<grouped_chain><<<1, 512, 0, stream(c)>>>(p, c.device_error);
+     if (launched() != HM_OK) return HM_HIP_ERROR;
+     grouped_quant<<<(size_t(p.m) * p.k + 255) / 256, 256, 0, stream(c)>>>(p, c.device_error);
+     if (launched() != HM_OK) return HM_HIP_ERROR;
+@@ -1872,16 +1918,19 @@
+             constexpr unsigned bn = grouped_bn<First, Shared, Rows, Layout>;
+             unsigned cols = ((First ? p.hidden : p.k) + bn - 1) / bn;
+             constexpr unsigned threads = grouped_threads<Rows, Layout>;
+-            dim3 grid(cols, Shared ? (p.m + Rows - 1) / Rows : tile_limit(p.m, p.experts));
++            // The queued compact path keeps one tile per staging.
++            constexpr unsigned chain = Layout == Panel::padded ? grouped_chain : 1;
++            unsigned tiles = (p.m + Rows - 1) / Rows;
++            dim3 grid(cols, Shared ? (tiles + chain - 1) / chain : tile_limit(p.m, p.experts));
+             if constexpr (!Shared && Layout != Panel::padded) {
+                 constexpr unsigned per_wgp = Rows == 64 ? 5 : First ? 6 : 10;
+                 grid = dim3(grouped_blocks(p.m, Rows, cols, HM_TARGET_WGPS * per_wgp));
+             }
+             if constexpr (Shared)
+-                grouped_project<First, true, Rows, Layout>
++                grouped_project<First, true, Rows, Layout, chain>
+                     <<<grid, threads, 0, stream(c)>>>(static_cast<hm_moe_grouped>(p), c.device_error);
+             else
+-                grouped_project<First, false, Rows, Layout>
++                grouped_project<First, false, Rows, Layout, chain>
+                     <<<grid, threads, 0, stream(c)>>>(p, c.device_error);
+         };
+         auto launch = [&]<unsigned Rows>() {

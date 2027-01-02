@@ -1,0 +1,226 @@
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index d371491..47744e8 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -181,7 +181,6 @@ static void poison_fatal_signals(Engine &e) {
+ }
+ 
+ static void wipe_seq_state(SeqState &s) {
+-    explicit_bzero(&s.suffix_stats, sizeof(s.suffix_stats));
+     explicit_bzero(&s.suffix_hit, sizeof(s.suffix_hit));
+     explicit_bzero(&s.ema_accept, sizeof(s.ema_accept));
+     explicit_bzero(&s.reject_streak, sizeof(s.reject_streak));
+@@ -1156,11 +1155,6 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
+     uint32_t decodes = 0, prefill = 0;
+     unsigned active = std::count_if(batch.slots,batch.slots+batch.n_slots,
+                                     [](auto &slot) { return !slot.kind; });
+-    const bool trim = e.adaptive && active >= 2 && active <= 3 && active == batch.n_slots &&
+-        std::all_of(batch.slots,batch.slots+active,[&](const auto &slot) {
+-            auto *s = seq_lookup(e,slot.seq_id,false);
+-            return s && s->sp.temperature == 0.f;
+-        });
+     bool any = false;
+     for (unsigned i = 0; i < batch.n_slots; ++i) {
+         const auto &slot = batch.slots[i];
+@@ -1179,7 +1173,7 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
+         // requests. The nonadaptive control keeps its all-or-nothing policy.
+         bool enabled = s->sp.flags & 1u;
+         if (!enabled && !e.adaptive) return HM_ENGINE_OK;
+-        auto count = enabled ? std::min(s->verify_drafts(trim,active),
++        auto count = enabled ? std::min(s->available_drafts(),
+                                         s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k)) : 0u;
+         auto plan = spec_verify_plan(count,s->pending_drafts,s->processed,s->emitted,s->sp.max_tokens);
+         if (!plan.rows) return HM_ENGINE_E_CAPACITY;
+@@ -1323,7 +1317,7 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
+         if ((batch_verify && !slot.kind) || (slot.kind == 0 && batch.n_slots == 1 && slot.token_count == 1 &&
+                              (s->sp.flags & 1u) && s->available_drafts() > 0)) {
+             uint32_t count = batch_verify ? counts[si] :
+-                spec_verify_plan(s->verify_drafts(e.adaptive), s->pending_drafts, start_pos,
++                spec_verify_plan(s->available_drafts(), s->pending_drafts, start_pos,
+                                  s->emitted, s->sp.max_tokens).rows;
+             if (!count) return HM_ENGINE_E_CAPACITY;
+             plan.spec_verify = 1;
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index e0dbe00..39e3666 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1966,10 +1966,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
+                     !(dq.sum_q > 0.0))
+                     return HM_ENGINE_E_PROTOCOL;
+                 const double p_d =
+-                    std::isfinite(ps.draft_logit)
+-                        ? std::exp(double(ps.draft_logit) * double(qr.inv_t_p) - double(ps.max_v)) /
+-                              ps.sum_v
+-                        : 0.0;
++                    sharded_softmax_prob(ps.draft_logit, qr.inv_t_p, ps.max_v, ps.sum_v);
+                 const double u = vrng.uniform01();
+                 if (u * dq.q_d < p_d) {
+                     out.tokens[out.count++] = d;
+@@ -2652,11 +2649,6 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
+                 if (st != HM_ENGINE_OK) return st;
+             }
+-            if (!prefill && greedy && sp.temperature == 0.f && count > 1 &&
+-                plan.slots[run.slot_index].draft_source &&
+-                !emitted_tokens.empty() &&
+-                !(sp.eos_token_id && emitted_tokens.back() == sp.eos_token_id))
+-                s->suffix_stats.observe(count,valid_rows);
+             if (!prefill) s->observe(count,valid_rows);
+             s->processed += valid_rows;
+             for (uint32_t tok_id : emitted_tokens) {
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 69468b5..416ec96 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -482,40 +482,6 @@ struct Captures {
+     const Capture *end() const { return begin()+size; }
+ };
+ 
+-struct SuffixStats {
+-    float accepted = 0, rejected = 0;
+-
+-    // The bonus is not a proposal. A full run is right-censored.
+-    void observe(unsigned rows, unsigned emitted) {
+-        accepted = accepted*0.75f + float(emitted-1);
+-        rejected = rejected*0.75f + float(emitted < rows);
+-    }
+-
+-    unsigned trim(unsigned ready, unsigned active) const {
+-        // Equal-width slots and independent uniform top-k routes. Price only
+-        // the extra distinct experts when all active slots add a row.
+-        constexpr double unseen = 1.0-double(kTopK)/kExperts;
+-        const double decay = active == 1 ? unseen : active == 2 ? unseen*unseen : unseen*unseen*unseen;
+-        const double p = (1.0+accepted)/(1.0+accepted+rejected);
+-        // Preserve longer copies once survival outpaces marginal cost.
+-        if (accepted >= 31 && p >= decay) return ready;
+-        double extra = kLayers*kExperts*18800640.0*(1-decay);
+-        double cost = 14505089344.0 + extra;
+-        double reward = 1, survival = p;
+-        unsigned k = 0;
+-        while (k < std::min(ready,31u)) {
+-            extra *= decay;
+-            // Marginal Dinkelbach test. Keep one probe for recovery.
+-            if (k && survival*cost <= reward*extra) break;
+-            reward += survival;
+-            cost += extra;
+-            survival *= p;
+-            ++k;
+-        }
+-        return k;
+-    }
+-};
+-
+ struct SeqState {
+     uint32_t seq_id = 0;
+     int slot = -1;
+@@ -553,7 +519,6 @@ struct SeqState {
+     bool dfly_prev_valid = false;
+     float ema_accept = 3.f;
+     bool suffix_hit = false;
+-    SuffixStats suffix_stats;
+     uint16_t reject_streak = 0;
+     uint16_t backoff_steps = 0;
+     bool backed_off() const {
+@@ -613,12 +578,6 @@ struct SeqState {
+         SampleParams sp;
+     } offer{};
+     unsigned available_drafts() const { return offer.count ? offer.count : pending_draft_count; }
+-    unsigned verify_drafts(bool adaptive, unsigned active = 1) const {
+-        unsigned ready = available_drafts();
+-        // Sample draws include step_id. Keep their original grouping.
+-        if (!adaptive || !suffix_hit || sp.temperature != 0.f || offer.count) return ready;
+-        return suffix_stats.trim(ready,active);
+-    }
+     uint32_t pending_draft_count = 0;
+     uint32_t pending_drafts[kSpecCompMaxRows] = {};
+     bool pending_q_deterministic = false;
+@@ -1335,6 +1294,14 @@ inline bool spec_unfiltered(const SampleParams &sp) {
+ inline float spec_inv_temp(float temperature) {
+     return 1.f / std::max(temperature, 1e-5f);
+ }
++// Match k_logits_softmax_stats / k_logits_verify_stats float32 scaling (-ffp-contract=off)
++// so dominant logits never overshoot 1.0 when max_v was rounded in float32.
++inline double sharded_softmax_prob(float logit, float inv_t, float max_v, double sum_v) {
++    if (!std::isfinite(logit) || !std::isfinite(max_v) || !(sum_v > 0.0)) return 0.0;
++    const float scaled = logit * inv_t;
++    if (!std::isfinite(scaled)) return 0.0;
++    return std::exp(double(scaled) - double(max_v)) / sum_v;
++}
+ void spec_q_release(Engine &e, SeqState &s);
+ int spec_q_alloc_row(Engine &e);
+ enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
+diff --git a/kernels/runtime/src/spec.cpp b/kernels/runtime/src/spec.cpp
+index 5f5d047..bf844ed 100644
+--- a/kernels/runtime/src/spec.cpp
++++ b/kernels/runtime/src/spec.cpp
+@@ -167,11 +167,8 @@ static hm_engine_status_t draft_sample_sharded_depth(Engine &e, const float *loc
+     if (st != HM_ENGINE_OK) return st;
+ 
+     for (uint32_t k = 0; k < n_sh; ++k) {
+-        double qd = std::isfinite(out_logits[k])
+-                        ? std::exp(double(out_logits[k]) * double(inv_t[k]) -
+-                                   double(globals[k].max_v)) /
+-                              globals[k].sum_v
+-                        : 0.0;
++        double qd = sharded_softmax_prob(out_logits[k], inv_t[k], globals[k].max_v,
++                                         globals[k].sum_v);
+         if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
+         auto &seq = *sh_seq[k];
+         auto &dq = seq.pending_q_sharded_rows[draft_idx];
+diff --git a/kernels/runtime/tests/test_runtime.cpp b/kernels/runtime/tests/test_runtime.cpp
+index 929c169..07e47fd 100644
+--- a/kernels/runtime/tests/test_runtime.cpp
++++ b/kernels/runtime/tests/test_runtime.cpp
+@@ -6876,6 +6876,20 @@ static void test_sharded_gpu_spec_sampling() {
+             CHECK(exchange_residual_sums(e, &neg_rs, 1, tmp_rs) == HM_ENGINE_E_HIP);
+         }
+     }
++
++    /* 6. Sharp-peak float32 scaling parity: non-power-of-two temperatures must never overshoot 1.0. */
++    for (float temp : {0.1f, 0.3f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.2f}) {
++        const float inv_t = spec_inv_temp(temp);
++        for (float peak : {20.0f, 25.0f, 40.0f}) {
++            const float max_v = peak * inv_t;
++            CHECK(sharded_softmax_prob(peak, inv_t, max_v, 1.0) == 1.0);
++        }
++    }
++    CHECK(sharded_softmax_prob(NAN, 1.666f, 10.f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(-INFINITY, 1.666f, 10.f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(INFINITY, 1.666f, 10.f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(1e35f, 1e5f, 1e38f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(20.0f, spec_inv_temp(0.6f), 33.333332f, 0.0) == 0.0);
+ }
+ 
+ static void test_suffix_backoff() {
+@@ -6933,28 +6947,15 @@ static void test_suffix_backoff() {
+         burst.observe(17, 17);
+     }
+ 
+-    // 5. Sampled suffix streams keep verify_drafts untrimmed while draft_cap backs off.
++    // 5. Sampled suffix streams keep available_drafts untrimmed while draft_cap backs off.
+     SeqState sampled;
+     sampled.sp.temperature = 0.7f;
+     sampled.suffix_hit = true;
+     sampled.pending_draft_count = 16;
+-    for (unsigned i = 0; i < kDraftBackoffRejects; ++i) {
+-        sampled.suffix_stats.observe(17, 1);
+-        sampled.observe(17, 1);
+-    }
+-    CHECK(sampled.verify_drafts(true, 8) == 16u);
++    for (unsigned i = 0; i < kDraftBackoffRejects; ++i) sampled.observe(17, 1);
++    CHECK(sampled.available_drafts() == 16u);
+     CHECK(sampled.draft_cap(8, true) == 0u);
+ 
+-    for (float temperature : {0.7f, -1.f, NAN}) {
+-        sampled.sp.temperature = temperature;
+-        CHECK(sampled.verify_drafts(true, 2) == 16u);
+-    }
+-    sampled.sp.temperature = 0.f;
+-    CHECK(sampled.verify_drafts(true, 2) < 16u);
+-    CHECK(sampled.verify_drafts(false, 2) == 16u);
+-    sampled.offer.count = 5;
+-    CHECK(sampled.verify_drafts(true, 2) == 5u);
+-
+     // 6. plan_drafts clears suffix flags on cooldown, emits 1 on probe, and recovers.
+     Engine e;
+     e.adaptive = true;

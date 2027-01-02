@@ -1,0 +1,658 @@
+diff --git a/kernels/hip/linear.hip b/kernels/hip/linear.hip
+index e0b42d7..b7ebbad 100644
+--- a/kernels/hip/linear.hip
++++ b/kernels/hip/linear.hip
+@@ -1976,19 +1976,19 @@ __global__ void small_schedule(auto p, unsigned *err) {
+     build_schedule<16, true, Short>(p, ids, p.routes, err);
+ }
+ 
+-template <bool Split = false, unsigned Short = 3>
++template <bool Split = false, unsigned Short = 3, unsigned TopK = 6>
+ __global__ void route_schedule(auto p, const float *logits, const float *bias,
+                                unsigned *ids, float *routes, bool rounded, unsigned *err) {
+     unsigned t = threadIdx.x, r = t / 32;
+-    __shared__ float raw[8][512], weights[16 * 6];
+-    __shared__ unsigned selected[16 * 6];
++    __shared__ float raw[8][512], weights[16 * TopK];
++    __shared__ unsigned selected[16 * TopK];
+     for (unsigned row = r; row < p.m; row += 8)
+-        route_row<false>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r], err,
+-                         rounded);
++        route_row<false, TopK>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r],
++                               err, rounded);
+     // The schedule's first LDS barrier publishes all active waves' routes.
+     // Write the caller's outputs once, without reading them back here.
+     build_schedule<16, Split, Short>(p, selected, weights, err);
+-    if (t < 6 * p.m) {
++    if (t < TopK * p.m) {
+         ids[t] = selected[t];
+         routes[t] = weights[t];
+     }
+@@ -2018,19 +2018,19 @@ __global__ void dedup_schedule_and_quant(auto p, unsigned *err) {
+ }
+ 
+ // F5 (route + schedule + quant opt-in, raw & U2).
+-template <bool Split = false, unsigned Short = 3>
++template <bool Split = false, unsigned Short = 3, unsigned TopK = 6>
+ __global__ void route_schedule_and_quant(auto p, const float *logits, const float *bias,
+                                          unsigned *ids, float *routes, bool rounded,
+                                          unsigned *err) {
+-    __shared__ float raw[8][512], weights[16 * 6];
+-    __shared__ unsigned selected[16 * 6];
++    __shared__ float raw[8][512], weights[16 * TopK];
++    __shared__ unsigned selected[16 * TopK];
+     if (blockIdx.x == 0) {
+         unsigned t = threadIdx.x, r = t / 32;
+         for (unsigned row = r; row < p.m; row += 8)
+-            route_row<false>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r], err,
+-                             rounded);
++            route_row<false, TopK>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r],
++                                   err, rounded);
+         build_schedule<16, Split, Short>(p, selected, weights, err);
+-        if (t < 6 * p.m) {
++        if (t < TopK * p.m) {
+             ids[t] = selected[t];
+             routes[t] = weights[t];
+         }
+@@ -2367,7 +2367,7 @@ size_t hm_moe_decode_dedup_scratch_bytes(unsigned m, unsigned k, unsigned h, uns
+            (jobs * h + m * k) / 32 * sizeof(Group);
+ }
+ 
+-template <bench::Load Policy>
++template <bench::Load Policy, unsigned TopK = 6>
+ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = nullptr,
+                                const float *bias = nullptr, unsigned *ids = nullptr,
+                                float *routes = nullptr, bool rounded = false, bool allow_split = false,
+@@ -2391,7 +2391,7 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
+             constexpr unsigned sched_waves = sched_threads / 32;
+             const unsigned quant_blocks = (p.m * (p.k / 32) + sched_waves - 1) / sched_waves;
+             if (logits)
+-                route_schedule_and_quant<split, short_cap>
++                route_schedule_and_quant<split, short_cap, TopK>
+                     <<<1 + (p.m * (p.k / 32) + 7) / 8, 256, 0, stream(c)>>>(
+                         p, logits, bias, ids, routes, rounded, c.device_error);
+             else
+@@ -2400,7 +2400,7 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
+             if (launched() != HM_OK) return HM_HIP_ERROR;
+         } else {
+             if (logits)
+-                route_schedule<split, short_cap><<<1, 256, 0, stream(c)>>>(
++                route_schedule<split, short_cap, TopK><<<1, 256, 0, stream(c)>>>(
+                     p, logits, bias, ids, routes, rounded, c.device_error);
+             else if constexpr (M <= 2)
+                 small_schedule<M><<<1, 64, 0, stream(c)>>>(p, c.device_error);
+@@ -2496,6 +2496,29 @@ hm_status_t hm_topk6_dedup_schedule_u2(hm_context c, const float *logits, const
+                                          routes, round_bf16, false, true);
+ }
+ 
++hm_status_t hm_topk3_dedup_schedule(hm_context c, const float *logits, const float *bias,
++                                   unsigned *ids, float *routes, hm_moe_dedup p, int round_bf16) {
++    if (!p.m || p.m > 16 || p.topk != 3 || !aligned(logits, 4) || !aligned(bias, 4) ||
++        (round_bf16 != 0 && round_bf16 != 1))
++        return HM_INVALID_ARGUMENT;
++    p.ids = ids;
++    p.routes = routes;
++    return launch_dedup<bench::Load::nt, 3>(c, p, logits, bias, ids, routes, round_bf16);
++}
++
++hm_status_t hm_topk3_dedup_schedule_u2(hm_context c, const float *logits, const float *bias,
++                                      unsigned *ids, float *routes, hm_moe_dedup_u2 p,
++                                      int round_bf16) {
++    if (!HM_TIER1_EAGER_FUSIONS || !p.base.m || p.base.m > 16 || p.base.topk != 3 ||
++        !aligned(logits, 4) || !aligned(bias, 4) || !aligned(p.routed, alignof(hm_expert_u2)) ||
++        (round_bf16 != 0 && round_bf16 != 1))
++        return HM_INVALID_ARGUMENT;
++    p.base.ids = ids;
++    p.base.routes = routes;
++    return launch_dedup<bench::Load::nt, 3>(c, U2<hm_moe_dedup>{p.base, p.routed}, logits, bias,
++                                            ids, routes, round_bf16, false, true);
++}
++
+ hm_status_t hm::bench::dedup(hm_context c, hm_moe_dedup p, Load mode, bool split_k) {
+     if (p.m > 16 || uint64_t(p.k) * p.hidden > UINT32_MAX) return HM_INVALID_ARGUMENT;
+     return with_load(mode, [&]<Load Policy>() {
+diff --git a/kernels/hip/router.hpp b/kernels/hip/router.hpp
+index 3ff34f0..b6e7b3c 100644
+--- a/kernels/hip/router.hpp
++++ b/kernels/hip/router.hpp
+@@ -5,11 +5,12 @@
+ namespace hm {
+ // One wave owns a row. Bias participates only in selection. The winner's
+ // unadjusted score participates in the sum in descending selection order.
+-template <bool Bucket>
++template <bool Bucket, unsigned TopK = 6>
+ __device__ __forceinline__ void route_row(const float *x, const float *bias, unsigned *ids,
+                                           float *weights, unsigned *counts, unsigned r,
+                                           unsigned experts, float *raw, unsigned *err,
+                                           bool rounded = false) {
++    static_assert(TopK >= 1 && TopK <= 8);
+     unsigned lane = threadIdx.x % 32;
+     float score[16];
+ #pragma unroll
+@@ -30,7 +31,7 @@ __device__ __forceinline__ void route_row(const float *x, const float *bias, uns
+     }
+     __builtin_amdgcn_wave_barrier();
+     float total = 0, mine = 0;
+-    for (unsigned slot = 0; slot < 6; slot++) {
++    for (unsigned slot = 0; slot < TopK; slot++) {
+         float best = -INFINITY;
+         unsigned id = UINT32_MAX;
+ #pragma unroll
+@@ -50,7 +51,7 @@ __device__ __forceinline__ void route_row(const float *x, const float *bias, uns
+         float value = raw[chosen];
+         total += value;
+         if (lane == slot) {
+-            ids[r * 6 + slot] = chosen;
++            ids[r * TopK + slot] = chosen;
+             if constexpr (Bucket) atomicAdd(counts + chosen, 1u);
+             mine = value;
+         }
+@@ -58,6 +59,6 @@ __device__ __forceinline__ void route_row(const float *x, const float *bias, uns
+         for (unsigned i = 0; i < 16; i++)
+             if (lane + i * 32 == chosen) score[i] = -INFINITY;
+     }
+-    if (lane < 6) weights[r * 6 + lane] = route_weight(mine, total, rounded);
++    if (lane < TopK) weights[r * TopK + lane] = route_weight(mine, total, rounded);
+ }
+ } // namespace hm
+diff --git a/kernels/include/halomesh_kernels.h b/kernels/include/halomesh_kernels.h
+index 64d37c5..18f42c3 100644
+--- a/kernels/include/halomesh_kernels.h
++++ b/kernels/include/halomesh_kernels.h
+@@ -361,6 +361,12 @@ hm_status_t hm_topk6_dedup_schedule(hm_context, const float *logits, const float
+ hm_status_t hm_topk6_dedup_schedule_u2(hm_context, const float *logits, const float *bias,
+                                       uint32_t *ids, float *routes, hm_moe_dedup_u2 p,
+                                       int round_bf16);
++// Decode M=1..16, topk=3 specialization for the speculative drafter's top-3 MoE.
++hm_status_t hm_topk3_dedup_schedule(hm_context, const float *logits, const float *bias,
++                                   uint32_t *ids, float *routes, hm_moe_dedup p, int round_bf16);
++hm_status_t hm_topk3_dedup_schedule_u2(hm_context, const float *logits, const float *bias,
++                                      uint32_t *ids, float *routes, hm_moe_dedup_u2 p,
++                                      int round_bf16);
+ 
+ // Dense scores only, from flat keys or any paged source. Each row has
+ // its own length and page table. Supply a separate, 4-byte aligned
+diff --git a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+index 2a7e59e..70c8a0b 100644
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -112,16 +112,20 @@ static void mark_retired_through(Engine &e, uint64_t gen) {
+     if (e.retired_consume_gen >= e.consume_gen && e.consume_gen > 0) e.consuming = false;
+ }
+ 
+-bool sync_producer(Engine &e, unsigned count) {
++static bool sync_producer_impl(Engine &e, unsigned count, bool *mirrored) {
++    if (mirrored) *mirrored = false;
+     const uint64_t gen_before = e.consume_gen;
+     if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && count <= 65536) {
+         using Clock = std::chrono::steady_clock;
+         const auto seq = ++e.gpu_sync_seq;
+-        if (!ops::signal_seq(e.stream,e.gpu_sync_flag,seq)) return false;
++        if (!ops::signal_seq(e.stream, e.gpu_sync_flag, seq, e.device_error,
++                             e.device_error_mirror))
++            return false;
+         const auto deadline = Clock::now()+std::chrono::milliseconds(20);
+         do {
+             for (unsigned i = 0; i < 64; ++i) {
+                 if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq) {
++                    if (mirrored && e.device_error_mirror) *mirrored = true;
+                     mark_retired_through(e, gen_before);
+                     return true;
+                 }
+@@ -137,6 +141,10 @@ bool sync_producer(Engine &e, unsigned count) {
+     return true;
+ }
+ 
++bool sync_producer(Engine &e, unsigned count) {
++    return sync_producer_impl(e, count, nullptr);
++}
++
+ hm_engine_status_t retire_all_consumed(Engine &e) {
+     if (!e.consuming) return HM_ENGINE_OK;
+     uint32_t latest_slot = UINT32_MAX;
+@@ -956,6 +964,9 @@ hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, ui
+ }
+ 
+ void clear_device_error(Engine &e) {
++    if (e.device_error_mirror) {
++        __atomic_store_n(e.device_error_mirror, 0u, __ATOMIC_RELEASE);
++    }
+     if (e.device_error_mapped && e.device_error_host) {
+         __atomic_store_n(e.device_error_host, 0u, __ATOMIC_RELEASE);
+     } else if (e.device_error && e.stream) {
+@@ -965,15 +976,28 @@ void clear_device_error(Engine &e) {
+ 
+ hm_engine_status_t check_device_error(Engine &e) {
+     if (!e.device_error) return HM_ENGINE_OK;
+-    if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
+-        return HM_ENGINE_E_HIP;
+     uint32_t err = 0;
+     if (e.device_error_mapped && e.device_error_host) {
++        if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
++            return HM_ENGINE_E_HIP;
+         err = __atomic_load_n(e.device_error_host, __ATOMIC_ACQUIRE);
+-    } else {
++        return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++    }
++    if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && e.device_error_mirror) {
++        bool mirrored = false;
++        if (!sync_producer_impl(e, 0, &mirrored)) return HM_ENGINE_E_HIP;
++        if (mirrored) {
++            err = __atomic_load_n(e.device_error_mirror, __ATOMIC_ACQUIRE);
++            return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++        }
+         if (hipMemcpy(&err, e.device_error, 4, hipMemcpyDeviceToHost) != hipSuccess)
+             return HM_ENGINE_E_HIP;
++        return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+     }
++    if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
++        return HM_ENGINE_E_HIP;
++    if (hipMemcpy(&err, e.device_error, 4, hipMemcpyDeviceToHost) != hipSuccess)
++        return HM_ENGINE_E_HIP;
+     return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+ 
+diff --git a/kernels/runtime/src/dspine2.cpp b/kernels/runtime/src/dspine2.cpp
+index 635b96f..91a0742 100644
+--- a/kernels/runtime/src/dspine2.cpp
++++ b/kernels/runtime/src/dspine2.cpp
+@@ -71,11 +71,13 @@ hm_engine_status_t dspine2_moe_top3(Engine &e, const ModelWeights::LayerW &L, ui
+                                     const uint16_t *x_norm, const uint16_t **result) {
+     hm_context ctx = dctx(e);
+     if (!rows || rows > kDspine2Slots * kDspine2Block) return HM_ENGINE_E_INVALID;
+-    if (!L.gate_w.replicated) return HM_ENGINE_E_LOAD;
++    if (!L.gate_w.replicated || !L.gate_bias_all) return HM_ENGINE_E_LOAD;
+     hm_engine_status_t st = linear_bf16_to_f32(e, x_norm, L.gate_w, rows, e.gate_logits);
+     if (st != HM_ENGINE_OK) return st;
+-    ops::moe_route(e.gate_logits, L.gate_bias_all, L.gate_bias_vl_all, nullptr, rows, kMtpExperts,
+-                   kMtpTopK, e.gate_ids, e.gate_routes);
++    const bool fused_top3 = rows <= 16u && (e.tier1_fusions || !L.experts_u2_dev);
++    if (!fused_top3)
++        ops::moe_route(e.gate_logits, L.gate_bias_all, L.gate_bias_vl_all, nullptr, rows,
++                       kMtpExperts, kMtpTopK, e.gate_ids, e.gate_routes);
+     OutputReduction reduction;
+     st = reduction.begin(e, rows * kHidden, true);
+     if (st != HM_ENGINE_OK) return st;
+@@ -96,8 +98,15 @@ hm_engine_status_t dspine2_moe_top3(Engine &e, const ModelWeights::LayerW &L, ui
+                         kMoeInter / 3,
+                         kMtpExperts,
+                         kMtpTopK};
+-        auto rc = L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
+-                                   : hm_moe_decode_dedup(ctx, md);
++        auto rc = fused_top3
++            ? (L.experts_u2_dev
++                   ? hm_topk3_dedup_schedule_u2(ctx, e.gate_logits, L.gate_bias_all,
++                                                e.gate_ids, e.gate_routes,
++                                                {md, L.experts_u2_dev}, 0)
++                   : hm_topk3_dedup_schedule(ctx, e.gate_logits, L.gate_bias_all,
++                                             e.gate_ids, e.gate_routes, md, 0))
++            : (L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
++                                : hm_moe_decode_dedup(ctx, md));
+         if (rc != HM_OK) return HM_ENGINE_E_HIP;
+     }
+     return reduction.finish(e, out, e.ffn_out_x, result);
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 0b5e913..8889f41 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -248,8 +248,11 @@ void workspace_free(Engine &e) {
+     e.cp.reset();
+     for (auto &graph : e.graphs) graph.reset();
+     e.graphs.clear();
++    for (auto &graph : e.long_attn_graphs) graph.reset();
++    e.long_attn_graphs.clear();
+     std::fill_n(e.warmed,std::size(kDecodeRows),false);
+     std::fill_n(e.ffn_warmed,std::size(kDecodeRows),false);
++    std::fill_n(e.long_attn_warmed,std::size(kDecodeRows),false);
+     e.decode = nullptr;
+     if (e.produced) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.produced)));
+     if (e.consumed) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.consumed)));
+@@ -284,6 +287,7 @@ void workspace_free(Engine &e) {
+     if (e.host_job_rows) { report_cleanup(hipHostFree(e.host_job_rows)); e.host_job_rows = nullptr; }
+     if (e.host_job_routes) { report_cleanup(hipHostFree(e.host_job_routes)); e.host_job_routes = nullptr; }
+     if (e.gpu_sync_flag) { report_cleanup(hipHostFree(e.gpu_sync_flag)); e.gpu_sync_flag = nullptr; }
++    e.device_error_mirror = nullptr;
+     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
+     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
+     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
+@@ -797,6 +801,11 @@ hm_engine_status_t init_gpu_sync(Engine &e) {
+     e.gpu_sync_flag = static_cast<uint64_t *>(coherent_alloc(4096,nullptr));
+     if (!e.gpu_sync_flag) return HM_ENGINE_E_HIP;
+     __atomic_store_n(e.gpu_sync_flag,e.gpu_sync_seq,__ATOMIC_RELEASE);
++    // Keep device_error in cached VRAM (MTYPE_NC); mirror errors into a separate
++    // cache line inside the already-allocated coherent page.
++    e.device_error_mirror = reinterpret_cast<uint32_t *>(
++        reinterpret_cast<uint8_t *>(e.gpu_sync_flag) + 64);
++    __atomic_store_n(e.device_error_mirror, 0u, __ATOMIC_RELEASE);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -835,6 +844,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
+         if (status != HM_ENGINE_OK) return status;
+     } else if (e.hip_graphs) {
+         e.graphs.resize(std::size(kDecodeRows)*2*kLayers*rc.slots);
++        e.long_attn_graphs.resize(std::size(kDecodeRows)*kLayers*rc.slots);
+     }
+     rc.max_payload_bytes = uint32_t(kRdmaMaxPayload);
+     rc.qps_per_peer = cfg.qps_per_peer;
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index 9d29367..dcb9844 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -702,7 +702,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+                                       uint32_t rows, const uint16_t *x_norm,
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+-                                      OutputReduction *reserved, ProjectionSlice slice, bool second) {
++                                      OutputReduction *reserved, ProjectionSlice slice, bool second,
++                                      bool long_attn = false) {
+     if (!slice.original) slice.original = rows;
+     bool graph = reserved != nullptr;
+     hm_context ctx = ctx_of(e);
+@@ -978,10 +979,14 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             }
+         }
+         if (graph) {
+-            // All short-context keys are in identity order. Mask unused columns
+-            // with -1 exactly as in the final partial tile of eager attention.
++            if (long_attn && (idx_src || kv_src)) return HM_ENGINE_E_PROTOCOL;
++            // Short-context keys stay in identity order; long-context non-indexer
++            // layers gather sparse e.topk_pos through the full page table.
+             int stage = ext_draft_pick_stage(e.weights(), layer);
+-            ops::decode_gather(e,layer,src,cnt,stage,e.kv_unpack_reuse && layer > 2 && !idx_src);
++            const bool sparse_long = long_attn && cr > 0;
++            const bool reuse = e.kv_unpack_reuse && layer > 2 && !idx_src &&
++                               !(long_attn && is_index_source(layer - 1));
++            ops::decode_gather(e,layer,src,cnt,stage,reuse,sparse_long);
+             hm_attention pa{};
+             pa.q = e.q_buf;
+             pa.kv = e.attn_kv;
+@@ -991,8 +996,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             pa.output = e.attn_packed;
+             pa.m = cnt;
+             pa.heads = local_heads;
+-            pa.width = decode_width(cr);
+-            pa.n = pa.width+cnt-1;
++            pa.width = sparse_long ? decode_sparse_width(cr) : decode_width(cr);
++            pa.n = sparse_long ? (kWindow + cnt - 1u + cnt * uint32_t(kIndexTopK))
++                               : (pa.width + cnt - 1u);
+             pa.layer = layer;
+             if (hm_sparse_mla(ctx,pa) != HM_OK) return HM_ENGINE_E_HIP;
+             continue;
+@@ -1375,7 +1381,7 @@ struct TargetBatch {
+ // while persistent state, HC mixes and the output head retain step row indices.
+ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const YocoPlan &yoco,
+         EngramPrefetch::Job &prefetch, int shape, int layer, bool ffn,
+-        bool long_ffn_graph = false) {
++        bool long_graph = false) {
+     auto &w = e.weights();
+     auto &L = w.layers[layer];
+     auto ctx = ctx_of(e);
+@@ -1456,12 +1462,15 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+             }
+             st = normalize();
+             if (st != HM_ENGINE_OK) return st;
++            const bool long_attn = long_graph && !ffn && !is_index_source(layer);
+             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
+-                                            !e.pipe && batch.start && e.plan.slots.size() == 1);
++                                            !e.pipe && batch.start && e.plan.slots.size() == 1,
++                                            long_attn);
+         };
+         hm_engine_status_t st;
+-        const int stage_shape = (long_ffn_graph && !ffn) ? -1 : shape;
++        const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);
++        const int stage_shape = (long_graph && !ffn && is_index_source(layer)) ? -1 : shape;
+         if (stage_shape < 0) {
+             st = launch(nullptr);
+         } else {
+@@ -1474,12 +1483,17 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                 st = launch(&reduction);
+             } else {
+                 const auto &slot = reduction.slot;
+-                constexpr unsigned stride = std::size(kDecodeRows)*kLayers*2;
+-                if (slot.slot >= e.graphs.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
+-                auto &graph = e.graphs[slot.slot*stride + (stage_shape*kLayers+layer)*2 + ffn];
++                constexpr unsigned short_stride = std::size(kDecodeRows)*kLayers*2;
++                constexpr unsigned long_stride = std::size(kDecodeRows)*kLayers;
++                auto &gvec = stage_long_attn ? e.long_attn_graphs : e.graphs;
++                const unsigned stride = stage_long_attn ? long_stride : short_stride;
++                if (slot.slot >= gvec.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
++                auto &graph = stage_long_attn
++                    ? gvec[slot.slot*long_stride + stage_shape*kLayers + layer]
++                    : gvec[slot.slot*short_stride + (stage_shape*kLayers+layer)*2 + ffn];
+                 const bool is_warm = ffn
+                     ? (e.ffn_warmed[stage_shape] || e.warmed[stage_shape])
+-                    : e.warmed[stage_shape];
++                    : (stage_long_attn ? e.long_attn_warmed[stage_shape] : e.warmed[stage_shape]);
+                 if (!is_warm) {
+                     st = launch(&reduction);
+                 } else {
+@@ -1619,14 +1633,14 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     const bool dual = split_prefill(e,rows);
+     const auto parts = prompt_partition(e.plan,runs,rows,dual);
+     int shape = graph_shape(e,rows,runs);
+-    // FFN/MoE stages are independent of pos, KV pages, and top-k indices, so
+-    // non-CP HIP graphs can capture and replay all 40 FFN stages past 512 tokens.
+-    bool long_ffn_graph = false;
++    // Past 512 tokens, non-CP HIP graphs capture all 40 FFN/MoE stages plus the
++    // 32 non-indexer attention stages (consuming eager e.topk_pos via kPageTableStride).
++    bool long_graph = false;
+     if (shape < 0 && !e.cp_graph && graph_eligible(e,rows,runs)) {
+         shape = decode_row_shape(rows);
+-        long_ffn_graph = shape >= 0;
++        long_graph = shape >= 0;
+     }
+-    if (shape >= 0 && !long_ffn_graph) {
++    if (shape >= 0) {
+         const auto &run = runs.front();
+         auto &seq = *e.slot_seq[run.seqslot];
+         auto st = ensure_pages(e,seq,run.p0,rows);
+@@ -1648,10 +1662,10 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     TargetBatch batches[] = {{e,runs,0,parts.cut},{e,runs,parts.cut,rows-parts.cut}};
+     auto execute = [&] {
+         return schedule.execute([&](int layer, bool ffn, unsigned b) {
+-            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn,long_ffn_graph);
++            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn,long_graph);
+         });
+     };
+-    if (shape >= 0 && !long_ffn_graph && e.cp_graph) {
++    if (shape >= 0 && !long_graph && e.cp_graph) {
+         if (!e.cp) return HM_ENGINE_E_PROTOCOL;
+         auto &cp = *e.cp;
+         auto &graph = cp.graphs[shape];
+@@ -1698,7 +1712,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     if (status != HM_ENGINE_OK) return status;
+     if (shape >= 0) {
+         e.ffn_warmed[shape] = true;
+-        if (!long_ffn_graph) e.warmed[shape] = true;
++        if (long_graph) e.long_attn_warmed[shape] = true;
++        else e.warmed[shape] = true;
+     }
+     return drain_reduction(e);
+ }
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 58318fb..cccd2f9 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -993,6 +993,9 @@ inline int decode_shape(unsigned rows, unsigned pos) {
+     return uint64_t(pos)+rows <= kIndexTopK ? decode_row_shape(rows) : -1;
+ }
+ inline unsigned decode_width(unsigned cr) { return kWindow + (cr ? kIndexTopK/cr : 0); }
++inline unsigned decode_sparse_width(unsigned cr) { return kWindow + (cr ? kIndexTopK : 0); }
++static_assert(size_t(kWindow - 1) + 16u * size_t(1 + kIndexTopK) <= size_t(kSoloKvWidth));
++static_assert(16u * size_t(kWindow + kIndexTopK) * 4u <= kAttnIdxBatchBytes);
+ 
+ // One serialized stream owns the descriptor. Slot pointers and pair parity
+ // change between steps, while the address read by graph nodes stays fixed.
+@@ -1291,11 +1294,14 @@ struct Engine {
+     bool cp_capture() const { return cp && cp->capturing; }
+     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
+     uint64_t *gpu_sync_flag = nullptr;
++    uint32_t *device_error_mirror = nullptr;
+     uint64_t gpu_sync_seq = 0, gpu_sync_timeouts = 0;
+     DecodeState *decode = nullptr;
+     std::vector<DecodeGraph> graphs;
++    std::vector<DecodeGraph> long_attn_graphs;
+     bool warmed[std::size(kDecodeRows)]{};
+     bool ffn_warmed[std::size(kDecodeRows)]{};
++    bool long_attn_warmed[std::size(kDecodeRows)]{};
+     uint64_t last_rng_seq = 0;
+     uint64_t boot_ns = 0;
+ };
+@@ -1923,7 +1929,9 @@ void scatter_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t cols,
+ void cast_f32_bf16(const float *src, uint16_t *dst, size_t n);
+ void cast_bf16_f32(const uint16_t *src, float *dst, size_t n);
+ void fill_zero(void *dst, size_t bytes);
+-bool signal_seq(void *stream, uint64_t *flag, uint64_t seq);
++bool signal_seq(void *stream, uint64_t *flag, uint64_t seq,
++                const uint32_t *device_error = nullptr,
++                uint32_t *device_error_mirror = nullptr);
+ bool wait_flag(void *stream, const uint64_t *flag, uint64_t seq, uint32_t *device_error);
+ void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n_rows,
+              uint32_t col_off, uint32_t out_cols, float *out, float *partial,
+@@ -2009,7 +2017,8 @@ __attribute__((host,device))
+ #endif
+ constexpr bool valid_latent_scale(unsigned code) { return code > 0 && code < 127; }
+ void decode_groups(Engine &e, unsigned cr, unsigned groups);
+-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse = false);
++void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage,
++                   bool reuse = false, bool sparse = false);
+ void pack_q_index(const uint16_t *q, uint8_t *out, uint32_t rows);
+ void table_fill_rows(uint32_t *dst, const uint32_t *src, uint32_t rows, uint32_t stride, unsigned used);
+ void fill_index_lengths(const uint32_t *positions, uint32_t cr, uint32_t rows, uint32_t *lengths);
+diff --git a/kernels/runtime/src/runtime_ops.hip b/kernels/runtime/src/runtime_ops.hip
+index 16157f8..1aa241c 100644
+--- a/kernels/runtime/src/runtime_ops.hip
++++ b/kernels/runtime/src/runtime_ops.hip
+@@ -882,7 +882,15 @@ __global__ void k_shared_kv_indices(int32_t *out, const uint32_t *positions, uin
+     if (index == kInvalidScale) hm::reject(err);
+     out[size_t(r)*width+c] = index < 0 ? -1 : index;
+ }
+-__global__ void k_signal_seq(uint64_t *flag, uint64_t seq) {
++__global__ void k_signal_seq(uint64_t *flag, uint64_t seq, const uint32_t *device_error,
++                             uint32_t *device_error_mirror) {
++    if (device_error && device_error_mirror) {
++        uint32_t err = __hip_atomic_load(device_error, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
++        if (err) {
++            __hip_atomic_store(device_error_mirror, err, __ATOMIC_RELAXED,
++                               __HIP_MEMORY_SCOPE_SYSTEM);
++        }
++    }
+     __threadfence_system();
+     __hip_atomic_store(flag,seq,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
+ }
+@@ -1354,7 +1362,7 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
+     uint32_t row = blockIdx.x;
+     if constexpr (Decode) {
+         win_count = desc->span;
+-        topk_n = desc->groups(cr);
++        topk_n = topk ? desc->rows * (cr ? uint32_t(kIndexTopK) : 0u) : desc->groups(cr);
+         if (row >= win_count+(reuse ? 0 : topk_n)) return;
+         table = desc->table;
+     }
+@@ -1376,17 +1384,31 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
+         return;
+     }
+     int32_t pos = topk ? topk[j] : int32_t(j);
+-    if (pos < 0) {
++    if (Decode && topk) {
++        uint32_t qrow = j / uint32_t(kIndexTopK);
++        uint32_t col = j % uint32_t(kIndexTopK);
++        uint32_t avail = cr ? (desc->p0 + qrow + 1u) / cr : 0u;
++        if (col >= avail || pos == -1) {
++            zero_kv_row(d, idx + row);
++            return;
++        }
++        if (pos < -1 || uint32_t(pos) >= avail) {
++            if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
++            zero_kv_row(d, idx + row);
++            return;
++        }
++    } else if (pos < 0) {
+         zero_kv_row(d, idx + row);
+         return;
+     }
+-    gather_latent(pages,table,page_count,source,pos,d,idx+row,row,err,!Decode && !topk);
++    gather_latent(pages,table,page_count,source,uint32_t(pos),d,idx+row,row,err,!Decode && !topk);
+ }
+ /* Consecutive queries share one unpacked window span, followed by private top-k rows. */
+ // Every old window read has completed before this launch overwrites the ring.
+ __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned cr, unsigned width,
+                                 const uint8_t *packed, const int32_t *index, int32_t *out,
+-                                int stage, int32_t *saved, uint8_t *journal) {
++                                int stage, int32_t *saved, uint8_t *journal,
++                                const uint32_t *topk = nullptr) {
+     unsigned r = blockIdx.x, t = threadIdx.x, pos = d->p0+r;
+     if (t < kWindowBytes/4) {
+         auto *dst = d->ring+(layer*kWindow+pos%kWindow)*kWindowBytes;
+@@ -1397,8 +1419,27 @@ __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned c
+         }
+         reinterpret_cast<uint32_t *>(dst)[t] = reinterpret_cast<const uint32_t *>(packed+r*kWindowBytes)[t];
+     }
+-    for (unsigned i = t; i < width; i += blockDim.x)
+-        out[r*width+i] = shared_kv_index(pos,i,d->start,d->span,cr,nullptr,index);
++    if (topk) {
++        uint32_t lo = pos >= kWindow - 1u ? pos - (kWindow - 1u) : 0u;
++        uint32_t wcount = pos + 1u - lo;
++        uint32_t avail = cr ? (pos + 1u) / cr : 0u;
++        const uint32_t *row_picks = topk + size_t(r) * kIndexTopK;
++        const int32_t *row_idx = index + d->span + size_t(r) * kIndexTopK;
++        for (unsigned i = t; i < width; i += blockDim.x) {
++            if (i < wcount) {
++                out[r*width+i] = int32_t(lo - d->start + i);
++            } else {
++                uint32_t c = i - wcount;
++                int32_t idx_val = -1;
++                if (c < uint32_t(kIndexTopK) && c < avail && row_picks[c] < avail)
++                    idx_val = row_idx[c];
++                out[r*width+i] = idx_val < 0 ? -1 : idx_val;
++            }
++        }
++    } else {
++        for (unsigned i = t; i < width; i += blockDim.x)
++            out[r*width+i] = shared_kv_index(pos,i,d->start,d->span,cr,nullptr,index);
++    }
+     if (stage >= 0) {
+         auto *picks = d->rows == 1 ? d->picks+stage*kIndexTopK
+                                   : saved+(stage*kSpecCompMaxRows+r)*kIndexTopK;
+@@ -4504,8 +4545,10 @@ __global__ void k_dspine2_cand_score_shard_compact(const hm::ZipStrip *x, const
+ static thread_local hipStream_t g_stream = nullptr;
+ static thread_local uint32_t *g_err = nullptr;
+ 
+-bool signal_seq(void *stream, uint64_t *flag, uint64_t seq) {
+-    k_signal_seq<<<1,1,0,static_cast<hipStream_t>(stream)>>>(flag,seq);
++bool signal_seq(void *stream, uint64_t *flag, uint64_t seq,
++                const uint32_t *device_error, uint32_t *device_error_mirror) {
++    k_signal_seq<<<1,1,0,static_cast<hipStream_t>(stream)>>>(
++        flag, seq, device_error, device_error_mirror);
+     return hipGetLastError() == hipSuccess;
+ }
+ 
+@@ -5301,13 +5344,21 @@ void decode_groups(Engine &e, unsigned cr, unsigned groups) {
+                                         e.group_last_dev,e.group_start_dev,e.seq_page_table_tmp);
+ }
+ 
+-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse) {
+-    unsigned cr = compress_ratio(layer), width = decode_width(cr);
+-    k_attn_kv_build<true><<<(reuse ? kWindow : width)+rows-1,256,0,g_stream>>>(
+-        e.packed_qkv,0,e.kv_pages,nullptr,e.kv_page_slot_count,source,nullptr,0,
++void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage,
++                   bool reuse, bool sparse) {
++    unsigned cr = compress_ratio(layer);
++    unsigned width = sparse ? decode_sparse_width(cr) : decode_width(cr);
++    const unsigned topk_blocks = sparse && cr ? rows * uint32_t(kIndexTopK) : 0u;
++    const unsigned grid = (sparse ? kWindow : (reuse ? kWindow : width)) + rows - 1u +
++                          (reuse ? 0u : topk_blocks);
++    const int32_t *topk_i32 = sparse && cr ? reinterpret_cast<const int32_t *>(e.topk_pos) : nullptr;
++    const uint32_t *topk_u32 = sparse && cr ? e.topk_pos : nullptr;
++    k_attn_kv_build<true><<<grid,256,0,g_stream>>>(
++        e.packed_qkv,0,e.kv_pages,nullptr,e.kv_page_slot_count,source,topk_i32,0,
+         e.attn_kv,e.attn_idx,e.decode,layer,cr,reuse,g_err);
+     k_decode_update<<<rows,256,0,g_stream>>>(e.decode,layer,cr,width,e.packed_qkv,e.attn_idx,
+-                                            e.attn_idx_batch,stage,e.dfly_topk_save,e.spec_snap);
++                                            e.attn_idx_batch,stage,e.dfly_topk_save,e.spec_snap,
++                                            topk_u32);
+ }
+ 
+ void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,

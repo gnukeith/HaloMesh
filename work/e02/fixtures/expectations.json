@@ -1,0 +1,244 @@
+{
+  "corruptions": {
+    "corrupt_abliterated_tag": {
+      "expect_mismatch": [
+        "native_weights_gate"
+      ]
+    },
+    "corrupt_add_bos": {
+      "expect_mismatch": [
+        "add_bos"
+      ]
+    },
+    "corrupt_add_eos": {
+      "expect_mismatch": [
+        "add_eos"
+      ]
+    },
+    "corrupt_beta_fast": {
+      "expect_mismatch": [
+        "positional_beta_fast"
+      ]
+    },
+    "corrupt_block_size": {
+      "expect_mismatch": [
+        "mtp_block_size"
+      ]
+    },
+    "corrupt_bos_id": {
+      "expect_mismatch": [
+        "tokenizer_bos_id"
+      ]
+    },
+    "corrupt_conv_kernel": {
+      "expect_mismatch": [
+        "recurrence_conv_kernel"
+      ]
+    },
+    "corrupt_decay_min": {
+      "expect_mismatch": [
+        "recurrence_decay_min"
+      ]
+    },
+    "corrupt_declared_finetune": {
+      "expect_mismatch": [
+        "native_weights_gate"
+      ]
+    },
+    "corrupt_dtype_hist": {
+      "expect_mismatch": [
+        "dtype_histogram"
+      ]
+    },
+    "corrupt_eos_id": {
+      "expect_mismatch": [
+        "tokenizer_eos_id"
+      ]
+    },
+    "corrupt_group_count": {
+      "expect_mismatch": [
+        "recurrence_group_count"
+      ]
+    },
+    "corrupt_hc": {
+      "expect_mismatch": [
+        "recurrence_hyper_connection_count"
+      ]
+    },
+    "corrupt_head_dim": {
+      "expect_mismatch": [
+        "positional_head_dim"
+      ]
+    },
+    "corrupt_id_shift": {
+      "expect_mismatch": [
+        "id_shift_vs_tekken"
+      ]
+    },
+    "corrupt_inner_size": {
+      "expect_mismatch": [
+        "recurrence_inner_size"
+      ]
+    },
+    "corrupt_markov_rank": {
+      "expect_mismatch": [
+        "mtp_markov_rank"
+      ]
+    },
+    "corrupt_max_pos": {
+      "expect_mismatch": [
+        "positional_max_position_embeddings"
+      ]
+    },
+    "corrupt_merges_array": {
+      "expect_mismatch": [
+        "merges_array"
+      ]
+    },
+    "corrupt_mtp_depth": {
+      "expect_mismatch": [
+        "mtp_declared_depth"
+      ]
+    },
+    "corrupt_mtp_namespace": {
+      "expect_mismatch": [
+        "mtp_mtp_namespace"
+      ]
+    },
+    "corrupt_mtp_stages": {
+      "expect_mismatch": [
+        "mtp_declared_stages"
+      ]
+    },
+    "corrupt_n_heads": {
+      "expect_mismatch": [
+        "positional_n_heads"
+      ]
+    },
+    "corrupt_noise_token": {
+      "expect_mismatch": [
+        "mtp_noise_token_id"
+      ]
+    },
+    "corrupt_pad_id": {
+      "expect_mismatch": [
+        "tokenizer_pad_id"
+      ]
+    },
+    "corrupt_pre": {
+      "expect_mismatch": [
+        "tokenizer_pre"
+      ]
+    },
+    "corrupt_rope_factor": {
+      "expect_mismatch": [
+        "positional_rope_factor"
+      ]
+    },
+    "corrupt_rope_head_dim": {
+      "expect_mismatch": [
+        "positional_rope_head_dim"
+      ]
+    },
+    "corrupt_rope_theta": {
+      "expect_mismatch": [
+        "positional_rope_theta"
+      ]
+    },
+    "corrupt_state_size": {
+      "expect_mismatch": [
+        "recurrence_state_size"
+      ]
+    },
+    "corrupt_target_layers": {
+      "expect_mismatch": [
+        "mtp_target_layer_ids"
+      ]
+    },
+    "corrupt_tensor_names": {
+      "expect_mismatch": [
+        "tensor_names"
+      ]
+    },
+    "corrupt_time_step_rank": {
+      "expect_mismatch": [
+        "recurrence_time_step_rank"
+      ]
+    },
+    "corrupt_token_array": {
+      "expect_mismatch": [
+        "token_array"
+      ]
+    },
+    "corrupt_token_count": {
+      "expect_mismatch": [
+        "token_count"
+      ]
+    },
+    "corrupt_unk_id": {
+      "expect_mismatch": [
+        "tokenizer_unk_id"
+      ]
+    },
+    "corrupt_vocab_size": {
+      "expect_mismatch": [
+        "vocab_size"
+      ]
+    },
+    "corrupt_window": {
+      "expect_mismatch": [
+        "positional_window_size"
+      ]
+    },
+    "unknown_rope_theta": {
+      "expect_mismatch": [],
+      "expect_unknown": [
+        "positional_rope_theta"
+      ]
+    },
+    "unknown_token_array": {
+      "expect_mismatch": [],
+      "expect_unknown": [
+        "token_array"
+      ]
+    }
+  },
+  "native": {
+    "native_dspark_has_indexer": {
+      "stage_must_not_have[attn.indexer.wq_b.weight]": "MISMATCH"
+    },
+    "native_dspark_missing_markov": {
+      "last_stage_only[markov_head.embed.weight]": "MATCH",
+      "last_stage_only[markov_head.head.weight]": "MISMATCH"
+    },
+    "native_dspark_ok": {
+      "dspark_expert_count": "MATCH",
+      "first_stage_only[main_proj.weight]": "MATCH",
+      "last_stage_only[confidence_head.proj.weight]": "MATCH",
+      "last_stage_only[markov_head.head.weight]": "MATCH",
+      "namespace": "MATCH",
+      "noise_token_in_vocab_range": "MATCH",
+      "stage_must_not_have[attn.indexer.wq_b.weight]": "MATCH",
+      "stage_tensor[attn.wkv.weight]": "MATCH",
+      "trunk_shared[head.weight]": "MATCH"
+    },
+    "native_dspark_wrong_experts": {
+      "dspark_expert_count": "MISMATCH"
+    },
+    "native_mistral_ok": {
+      "depth_declared": "MATCH",
+      "mtp_expert_count": "MATCH",
+      "namespace": "MATCH",
+      "norm_strategy": "MATCH",
+      "single_mtp_layer": "MATCH",
+      "tensor[mtp_linear.weight]": "MATCH",
+      "tensor[mtp_norm_e.weight]": "MATCH"
+    },
+    "native_mistral_two_layers": {
+      "single_mtp_layer": "MISMATCH"
+    },
+    "native_no_mtp": {
+      "mtp_tensors": "MISMATCH"
+    }
+  }
+}

@@ -1,0 +1,54 @@
+--- linear.hip.orig	2026-12-30 09:33:03.573744684 +0000
++++ linear.hip	2026-12-30 09:33:18.211254118 +0000
+@@ -790,6 +790,51 @@
+     }
+     return total;
+ }
++// X04 (unqualified sketch, not built, not deployed): consume the W13
++// intermediate in rounds of eight quantization groups instead of waiting for
++// the whole 768-wide tile.
++//
++// projection<Shared, Fast> already gives each of eight lanes the ascending
++// chain {lane, lane+8, lane+16} over the 24 groups, then sum_wave<8>. Groups
++// arrive in ascending order, so waiting only for the round a lane needs next
++// reproduces that chain bit for bit: no addition moves and no lane changes
++// owner. Waiting for the whole tile, which is what today's launch boundary
++// enforces, is strictly stronger than the arithmetic requires.
++//
++// This helper alone does not remove the barrier. The producer must publish a
++// per-job completed-group counter and both halves must be co-resident, which
++// is what `persistent` gets from hipLaunchCooperativeKernel. REPORT.md
++// quantifies the traffic and grid cost of doing that.
++template <bool Shared>
++__device__ float projection_rounds(const Group *x, const auto &w, unsigned col, unsigned blocks,
++                                   const unsigned *ready, unsigned poll_limit, unsigned *err) {
++    float total = 0;
++    for (unsigned round = 0; round * 8 < blocks; ++round) {
++        // Round r covers groups 8r..8r+7. Every lane of this column group
++        // owns exactly one group per round, and needs the rounds in order.
++        unsigned spins = 0;
++        for (;;) {
++            if (__any(__hip_atomic_load(err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT))) return 0.f;
++            if (__all(__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) >=
++                      8 * (round + 1)))
++                break;
++            if (++spins == poll_limit) {
++                reject(err, HM_TIMEOUT);
++                return 0.f;
++            }
++        }
++        unsigned b = round * 8 + threadIdx.x % 8;
++        if (b >= blocks) continue;
++        if constexpr (Shared)
++            total += dot<true, false, true>(x[b], w, col, blocks, b, err);
++        else
++            total += dot_mxfp4_loaded(
++                x[b], weight_load<bench::Load::nt, Words4>(w.data, (size_t(col) * blocks + b) * 16),
++                factor<false>(w, col, blocks, b, err));
++    }
++    return sum_wave<8>(total);
++}
++
+ __device__ float finish_hidden(float gate, float up, float route, unsigned *err) {
+     if (!isfinite(expand(bf16(gate))) || !isfinite(expand(bf16(up)))) reject(err);
+     return expand(bf16(projected_swiglu(gate, up) * route));

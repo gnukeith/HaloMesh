@@ -1,0 +1,1233 @@
+diff --git a/control-plane/src/ffi.rs b/control-plane/src/ffi.rs
+index f375b2f..c501630 100644
+--- a/control-plane/src/ffi.rs
++++ b/control-plane/src/ffi.rs
+@@ -20,8 +20,7 @@ use tokio::sync::Notify;
+ 
+ use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+ use crate::session::{
+-    DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
+-    session_ttl,
++    DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_ttl,
+ };
+ use crate::speculation::{SpecScope, SuffixSpeculator};
+ use crate::template::DsmlTemplatePlan;
+@@ -1829,6 +1828,15 @@ struct WorkerConfig {
+     session_ttl: Duration,
+ }
+ 
++fn concurrent_suffix_limit(match_len: usize, wide: bool) -> usize {
++    match match_len {
++        0..=5 => 0,
++        6..=9 if wide => 31,
++        6..=9 => 8,
++        _ => 32,
++    }
++}
++
+ struct ActiveSeq {
+     job: Job,
+     seq_id: u32,
+@@ -1935,6 +1943,22 @@ struct ParkedSeq {
+     last_used: Instant,
+ }
+ 
++impl ParkedSeq {
++    fn verified_prefix(
++        &self,
++        scope: u64,
++        tokens: &[u32],
++        has_images: bool,
++    ) -> Option<SessionHasher> {
++        if self.scope_hash != scope || has_images || self.total_len >= tokens.len() {
++            return None;
++        }
++        let mut hasher = SessionHasher::new(scope);
++        hasher.extend(&tokens[..self.total_len]);
++        (hasher.hash() == self.state_hash).then_some(hasher)
++    }
++}
++
+ #[derive(Clone, Copy)]
+ enum StepTiming {
+     None,
+@@ -2493,7 +2517,7 @@ impl EngineWorker {
+         }
+     }
+ 
+-    fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize) {
++    fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize, wide: bool) {
+         let Some(seed) = self.ext.seed_drafts else {
+             return;
+         };
+@@ -2520,10 +2544,7 @@ impl EngineWorker {
+                 return;
+             }
+             if active_decodes >= 2 {
+-                if plan.match_len < 6 {
+-                    return;
+-                }
+-                max_k = max_k.min(if plan.match_len < 10 { 8 } else { 32 });
++                max_k = max_k.min(concurrent_suffix_limit(plan.match_len, wide));
+             }
+             drafts = plan.draft_tokens;
+             source = HM_DRAFT_SOURCE_SUFFIX;
+@@ -2604,30 +2625,29 @@ impl EngineWorker {
+             }
+             let session = request.session.clone();
+             let mut resumed_seq_id: Option<u32> = None;
+-            let mut matched_prefix: Option<usize> = None;
++            let mut verified_hasher = None;
+             let mut emitted_base = 0u64;
+             if let Some(sreq) = &session
+                 && let Some(parked) = self.parked.remove(&sreq.key)
+             {
+-                let prefix_len = parked.total_len;
+-                let matches = parked.scope_hash == request.scope_hash
+-                    && request.images.is_empty()
+-                    && prefix_len < request.input_tokens.len()
+-                    && session_state_hash(request.scope_hash, &request.input_tokens[..prefix_len])
+-                        == parked.state_hash;
+-                if matches {
++                verified_hasher = parked.verified_prefix(
++                    request.scope_hash,
++                    &request.input_tokens,
++                    !request.images.is_empty(),
++                );
++                if verified_hasher.is_some() {
+                     if let Some(new_lease) = job.lease.take() {
+                         new_lease.release();
+                     }
+                     job.lease = parked.lease;
+                     resumed_seq_id = Some(parked.seq_id);
+-                    matched_prefix = Some(prefix_len);
+                     emitted_base = parked.emitted_total;
+                 } else {
+                     self.orphan_cancels.push((parked.seq_id, parked.last_pos));
+                     drop(parked.lease);
+                 }
+             }
++            let matched_prefix = verified_hasher.as_ref().map(|h| h.len() as usize);
+             let resumed = resumed_seq_id.is_some();
+             let seq_id = match resumed_seq_id {
+                 Some(id) => id,
+@@ -2789,8 +2809,9 @@ impl EngineWorker {
+             let session_key = session.as_ref().map(|sreq| sreq.key);
+             let park_on_finish = session.as_ref().is_some_and(|sreq| sreq.park_on_finish);
+             let session_hasher = session.as_ref().map(|_| {
+-                let mut hasher = SessionHasher::new(request.scope_hash);
+-                hasher.extend(&request.input_tokens);
++                let mut hasher =
++                    verified_hasher.unwrap_or_else(|| SessionHasher::new(request.scope_hash));
++                hasher.extend(&request.input_tokens[matched_prefix.unwrap_or(0)..]);
+                 hasher
+             });
+             let (tail, template) = if self.speculator.is_some() {
+@@ -2946,9 +2967,15 @@ impl EngineWorker {
+         self.decode_indices
+             .sort_by_key(|&index| (active[index].cohort, index));
+         let n_decodes = self.decode_indices.len();
++        // A sampled peer must keep the same step boundaries and RNG counters.
++        let wide = (2..=3).contains(&n_decodes)
++            && self
++                .decode_indices
++                .iter()
++                .all(|&i| active[i].job.request.sampling.temperature == 0.0);
+         for slot_index in 0..n_decodes {
+             let seq_index = self.decode_indices[slot_index];
+-            self.seed_drafts_for(&active[seq_index], n_decodes);
++            self.seed_drafts_for(&active[seq_index], n_decodes, wide);
+         }
+         let step_id = match self.peek_step_id() {
+             Ok(step_id) => step_id,
+@@ -3073,7 +3100,7 @@ impl EngineWorker {
+         let n_decodes = self.decode_indices.len();
+         for slot_index in 0..n_decodes {
+             let seq_index = self.decode_indices[slot_index];
+-            self.seed_drafts_for(&active[seq_index], n_decodes);
++            self.seed_drafts_for(&active[seq_index], n_decodes, false);
+         }
+         let seq_id = active[chosen].seq_id;
+         *cursor = seq_id.wrapping_add(1).max(1);
+@@ -4942,6 +4969,45 @@ mod tests {
+         assert!(cancel.is_cancelled());
+     }
+ 
++    #[test]
++    fn parked_hash_requires_a_matching_text_prefix_and_extends_once() {
++        use crate::session::session_state_hash;
++        let mut tokens: Vec<u32> = (0..409_603).map(|i| i % 1024).collect();
++        for n in [0, 1023, 1024, 1025, 409_472, 409_600] {
++            let parked = ParkedSeq {
++                scope_hash: 7,
++                seq_id: 1,
++                last_pos: 0,
++                total_len: n,
++                emitted_total: 0,
++                state_hash: session_state_hash(7, &tokens[..n]),
++                lease: None,
++                last_used: Instant::now(),
++            };
++            let mut h = parked.verified_prefix(7, &tokens, false).unwrap();
++            assert_eq!(h.len(), n as u64);
++            h.extend(&tokens[n..]);
++            assert_eq!(h.hash(), session_state_hash(7, &tokens));
++            assert!(parked.verified_prefix(8, &tokens, false).is_none());
++            assert!(parked.verified_prefix(7, &tokens, true).is_none());
++            assert!(parked.verified_prefix(7, &tokens[..n], false).is_none());
++            if n > 0 {
++                assert!(parked.verified_prefix(7, &tokens[..n - 1], false).is_none());
++                tokens[n - 1] ^= 1;
++                assert!(parked.verified_prefix(7, &tokens, false).is_none());
++                tokens[n - 1] ^= 1;
++            }
++        }
++    }
++
++    #[test]
++    fn concurrent_suffix_widths() {
++        for (len, narrow, wide) in [(5, 0, 0), (6, 8, 31), (9, 8, 31), (10, 32, 32)] {
++            assert_eq!(concurrent_suffix_limit(len, false), narrow);
++            assert_eq!(concurrent_suffix_limit(len, true), wide);
++        }
++    }
++
+     #[test]
+     fn ffi_constants_match_abi_v3_and_256_agent_limits() {
+         assert_eq!(HM_ENGINE_ABI_VERSION, 3);
+diff --git a/control-plane/src/scheduler.rs b/control-plane/src/scheduler.rs
+index 74122b9..ed3aa67 100644
+--- a/control-plane/src/scheduler.rs
++++ b/control-plane/src/scheduler.rs
+@@ -30,7 +30,7 @@ use crate::template::DsmlTemplatePlan;
+ /// Per-active-sequence resident state (sliding-window ring + compressor state).
+ pub const ACTIVE_SEQ_STATE_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
+ pub const DRR_QUANTUM_TOKENS: u32 = 256;
+-/// ABI `hm_step_slot_t::token_count` for verify slots is at most 8.
++/// DRR reservation for learned proposals. Native suffix verification has its own budget.
+ pub const MAX_VERIFY_TOKENS_PER_SLOT: u32 = 8;
+ pub const MAX_VERIFY_TOKENS_PER_BATCH: u32 = 512;
+ pub const MAX_SPEC_K: u32 = MAX_VERIFY_TOKENS_PER_SLOT;
+@@ -497,7 +497,7 @@ impl DrrPlanner {
+         }
+ 
+         // 2. Distribute remaining rows to speculative verify per sequence,
+-        //    capped by ABI width (`<= 8` verify tokens per slot), budget, and
++        //    capped by the DRR reservation, budget, and
+         //    the bounded token-lead fairness cap across ready decoders.
+         let verify_cap = spec_max_k.min(MAX_VERIFY_TOKENS_PER_SLOT);
+         let projected_after_mandatory: HashMap<u32, u64> = decode_active
+diff --git a/kernels/hip/index.hip b/kernels/hip/index.hip
+index be5088d..7c95178 100644
+--- a/kernels/hip/index.hip
++++ b/kernels/hip/index.hip
+@@ -619,8 +619,14 @@ static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *m
+         // non-cooperative kernels so concurrent HIP streams (DualPipe prefill)
+         // can never deadlock the gfx1151 cooperative queue against LDS-heavy
+         // kernels. Streaming select_local<512, 0> wins up to 40K or when rows
+-        // already fill the WGPs; tiled select_pass wins for small-batch >= 64K.
+-        if (combined && (p.n <= 40960u || 2u * p.m >= HM_TARGET_WGPS)) {
++        // fill enough WGPs to avoid single-WGP bottlenecks: >=40% WGPs (M>=4)
++        // through 65K+512, >=60% WGPs (M>=6) through 131K+512, and >=100% WGPs
++        // (M>=10) at any context length.
++        if (combined &&
++            (p.n <= 40960u ||
++             (p.n <= 65536u + HM_TOP_TOKENS && 5u * p.m >= HM_TARGET_WGPS) ||
++             (p.n <= 131072u + HM_TOP_TOKENS && 10u * p.m >= 3u * HM_TARGET_WGPS) ||
++             2u * p.m >= HM_TARGET_WGPS)) {
+             Selection s{p, p.n, 0, 0, HM_TOP_TOKENS, maxima};
+             dim3 rows(2, p.m);
+             if (p.n <= 4096)
+diff --git a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+index 29fe879..a037f06 100644
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -101,15 +101,22 @@ static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t
+     return st;
+ }
+ 
+-bool sync_producer(Engine &e, unsigned count) {
++static bool sync_producer_impl(Engine &e, unsigned count, bool *mirrored) {
++    if (mirrored) *mirrored = false;
+     if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && count <= 65536) {
+         using Clock = std::chrono::steady_clock;
+         const auto seq = ++e.gpu_sync_seq;
+-        if (!ops::signal_seq(e.stream,e.gpu_sync_flag,seq)) return false;
++        if (!ops::signal_seq(e.stream, e.gpu_sync_flag, seq,
++                             mirrored ? e.device_error : nullptr,
++                             mirrored ? e.device_error_mirror : nullptr))
++            return false;
+         const auto deadline = Clock::now()+std::chrono::milliseconds(20);
+         do {
+             for (unsigned i = 0; i < 64; ++i) {
+-                if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq) return true;
++                if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq) {
++                    if (mirrored) *mirrored = true;
++                    return true;
++                }
+ #if defined(__x86_64__)
+                 _mm_pause();
+ #endif
+@@ -120,6 +127,10 @@ bool sync_producer(Engine &e, unsigned count) {
+     return hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) == hipSuccess;
+ }
+ 
++bool sync_producer(Engine &e, unsigned count) {
++    return sync_producer_impl(e, count, nullptr);
++}
++
+ static hm_engine_status_t take_slot(Engine &e, uint32_t payload, uint32_t mode,
+                                     hm_rdma_collective_t &c) {
+     auto status = hm_rdma_engine_acquire_ex(e.fabric.rdma, payload, mode, 0, 0, 0, &c);
+@@ -827,6 +838,9 @@ hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, ui
+ }
+ 
+ void clear_device_error(Engine &e) {
++    if (e.device_error_mirror) {
++        __atomic_store_n(e.device_error_mirror, 0u, __ATOMIC_RELEASE);
++    }
+     if (e.device_error_mapped && e.device_error_host) {
+         __atomic_store_n(e.device_error_host, 0u, __ATOMIC_RELEASE);
+     } else if (e.device_error && e.stream) {
+@@ -836,15 +850,25 @@ void clear_device_error(Engine &e) {
+ 
+ hm_engine_status_t check_device_error(Engine &e) {
+     if (!e.device_error) return HM_ENGINE_OK;
+-    if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
+-        return HM_ENGINE_E_HIP;
+     uint32_t err = 0;
+     if (e.device_error_mapped && e.device_error_host) {
+-        err = __atomic_load_n(e.device_error_host, __ATOMIC_ACQUIRE);
+-    } else {
+-        if (hipMemcpy(&err, e.device_error, 4, hipMemcpyDeviceToHost) != hipSuccess)
++        if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
+             return HM_ENGINE_E_HIP;
++        err = __atomic_load_n(e.device_error_host, __ATOMIC_ACQUIRE);
++        return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+     }
++    if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && e.device_error_mirror) {
++        bool mirrored = false;
++        if (!sync_producer_impl(e, 0, &mirrored)) return HM_ENGINE_E_HIP;
++        if (mirrored) {
++            err = __atomic_load_n(e.device_error_mirror, __ATOMIC_ACQUIRE);
++            return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++        }
++    } else if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess) {
++        return HM_ENGINE_E_HIP;
++    }
++    if (hipMemcpy(&err, e.device_error, 4, hipMemcpyDeviceToHost) != hipSuccess)
++        return HM_ENGINE_E_HIP;
+     return err == 0 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+ 
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 745c9fa..47744e8 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -180,6 +180,13 @@ static void poison_fatal_signals(Engine &e) {
+     }
+ }
+ 
++static void wipe_seq_state(SeqState &s) {
++    explicit_bzero(&s.suffix_hit, sizeof(s.suffix_hit));
++    explicit_bzero(&s.ema_accept, sizeof(s.ema_accept));
++    explicit_bzero(&s.reject_streak, sizeof(s.reject_streak));
++    explicit_bzero(&s.backoff_steps, sizeof(s.backoff_steps));
++}
++
+ void workspace_free(Engine &e) {
+     e.snapshots.reset();
+     e.snapshot_files.reset();
+@@ -248,7 +255,10 @@ void workspace_free(Engine &e) {
+     e.cp.reset();
+     for (auto &graph : e.graphs) graph.reset();
+     e.graphs.clear();
++    for (auto &graph : e.long_attn_graphs) graph.reset();
++    e.long_attn_graphs.clear();
+     std::fill_n(e.warmed,std::size(kDecodeRows),false);
++    std::fill_n(e.long_attn_warmed,std::size(kDecodeRows),false);
+     e.decode = nullptr;
+     if (e.produced) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.produced)));
+     if (e.consumed) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.consumed)));
+@@ -257,7 +267,10 @@ void workspace_free(Engine &e) {
+         std::vector<SeqState *> all;
+         for (auto &kv : e.seqs) all.push_back(kv.second);
+         e.seqs.clear();
+-        for (SeqState *s : all) delete s;
++        for (SeqState *s : all) {
++            wipe_seq_state(*s);
++            delete s;
++        }
+     }
+     if (e.experts_u2_dev) { report_cleanup(hipFree(e.experts_u2_dev)); e.experts_u2_dev = nullptr; }
+     if (e.experts_dev) { report_cleanup(hipFree(e.experts_dev)); e.experts_dev = nullptr; }
+@@ -273,6 +286,7 @@ void workspace_free(Engine &e) {
+     if (e.host_job_rows) { report_cleanup(hipHostFree(e.host_job_rows)); e.host_job_rows = nullptr; }
+     if (e.host_job_routes) { report_cleanup(hipHostFree(e.host_job_routes)); e.host_job_routes = nullptr; }
+     if (e.gpu_sync_flag) { report_cleanup(hipHostFree(e.gpu_sync_flag)); e.gpu_sync_flag = nullptr; }
++    e.device_error_mirror = nullptr;
+     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
+     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
+     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
+@@ -555,6 +569,7 @@ void seq_reset(Engine &e, SeqState &s) {
+         e.slot_seq[s.slot] = nullptr;
+     auto it = e.seqs.find(s.seq_id);
+     if (it != e.seqs.end() && it->second == &s) e.seqs.erase(it);
++    wipe_seq_state(s);
+     delete &s;
+ }
+ 
+@@ -756,6 +771,11 @@ hm_engine_status_t init_gpu_sync(Engine &e) {
+     e.gpu_sync_flag = static_cast<uint64_t *>(coherent_alloc(4096,nullptr));
+     if (!e.gpu_sync_flag) return HM_ENGINE_E_HIP;
+     __atomic_store_n(e.gpu_sync_flag,e.gpu_sync_seq,__ATOMIC_RELEASE);
++    // Keep device_error in cached VRAM (MTYPE_NC); mirror errors into a separate
++    // cache line inside the already-allocated coherent page.
++    e.device_error_mirror = reinterpret_cast<uint32_t *>(
++        reinterpret_cast<uint8_t *>(e.gpu_sync_flag) + 64);
++    __atomic_store_n(e.device_error_mirror, 0u, __ATOMIC_RELEASE);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -783,6 +803,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
+         if (status != HM_ENGINE_OK) return status;
+     } else if (e.hip_graphs) {
+         e.graphs.resize(std::size(kDecodeRows)*2*kLayers*rc.slots);
++        e.long_attn_graphs.resize(std::size(kDecodeRows)*kLayers*rc.slots);
+     }
+     rc.max_payload_bytes = uint32_t(kRdmaMaxPayload);
+     rc.qps_per_peer = cfg.qps_per_peer;
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index b636a01..39e3666 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -532,11 +532,13 @@ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base
+                                 candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
+         return HM_ENGINE_OK;
+     }
++    if (!count) return HM_ENGINE_OK;
+     const unsigned cap = index_chunk_rows(n,compact,cr);
+     if (!cap) return HM_ENGINE_E_CAPACITY;
++    const unsigned step = index_chunk_step(count,cap);
+     auto ctx = ctx_of(e);
+-    for (unsigned off = 0; off < count; off += cap) {
+-        const unsigned m = std::min(cap,count-off), first = row+off;
++    for (unsigned off = 0; off < count; off += step) {
++        const unsigned m = std::min(step,count-off), first = row+off;
+         if (batch) ops::multi_tables(e,batch,first,m,stride,false);
+         else ops::table_fill_rows(e.seq_page_table_tmp,e.page_table_dev+slot*kPageTableStride,
+                                   m,stride,stride);
+@@ -682,7 +684,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+                                       uint32_t rows, const uint16_t *x_norm,
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+-                                      OutputReduction *reserved, ProjectionSlice slice, bool second) {
++                                      OutputReduction *reserved, ProjectionSlice slice, bool second,
++                                      bool long_attn) {
+     if (!slice.original) slice.original = rows;
+     bool graph = reserved != nullptr;
+     hm_context ctx = ctx_of(e);
+@@ -875,8 +878,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             ops::window_ring_update(ring, e.packed_qkv + size_t(r0) * kWindowBytes, p0, cnt);
+         }
+         uint32_t src_kind = src;
+-        // All graph shapes but M=1 have an even number of rows, hence a fixed
+-        // pair count. The M=1 incomplete pair writes only the scratch page.
++        // Capture ceil(M/2) pairs. On even starts an odd last row has no
++        // partner yet, so decode_groups directs that pair to the scratch page.
+         unsigned gcount = !cr ? 0 : cr == 1 ? cnt :
+             graph ? (cnt+1)/2 : (p0+cnt)/2-p0/2;
+         if (cr > 0 && kv_src) {
+@@ -958,10 +961,14 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             }
+         }
+         if (graph) {
+-            // All short-context keys are in identity order. Mask unused columns
+-            // with -1 exactly as in the final partial tile of eager attention.
++            if (long_attn && (idx_src || kv_src)) return HM_ENGINE_E_PROTOCOL;
++            // Short-context keys stay in identity order; long-context non-indexer
++            // layers gather sparse e.topk_pos through the full page table.
+             int stage = e.weights().dfly && (layer == 28 || layer == 32 || layer == 36) ? (layer-28)/4 : -1;
+-            ops::decode_gather(e,layer,src,cnt,stage,e.kv_unpack_reuse && layer > 2 && !idx_src);
++            const bool sparse_long = long_attn && cr > 0;
++            const bool reuse = e.kv_unpack_reuse && layer > 2 && !idx_src &&
++                               !(long_attn && is_index_source(layer - 1));
++            ops::decode_gather(e,layer,src,cnt,stage,reuse,sparse_long);
+             hm_attention pa{};
+             pa.q = e.q_buf;
+             pa.kv = e.attn_kv;
+@@ -971,8 +978,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             pa.output = e.attn_packed;
+             pa.m = cnt;
+             pa.heads = local_heads;
+-            pa.width = decode_width(cr);
+-            pa.n = pa.width+cnt-1;
++            pa.width = sparse_long ? decode_sparse_width(cr) : decode_width(cr);
++            pa.n = sparse_long ? (kWindow + cnt - 1u + cnt * uint32_t(kIndexTopK))
++                               : (pa.width + cnt - 1u);
+             pa.layer = layer;
+             if (hm_sparse_mla(ctx,pa) != HM_OK) return HM_ENGINE_E_HIP;
+             continue;
+@@ -1325,9 +1333,8 @@ static int graph_shape(const Engine &e, unsigned rows, std::span<const Run> runs
+     if (!e.hip_graphs || runs.size() != 1 || e.plan.slots.size() != 1 ||
+         e.plan.slots.front().kind || e.plan.n_image_rows || e.plan.spec_verify != (rows > 1) ||
+         e.slot_seq[runs.front().seqslot]->captures.size) return -1;
+-    int shape = decode_shape(rows,runs.front().p0);
+-    if (shape < 0) return -1;
+-    if (!replicated_decode(e.w)) return -1;
++    int shape = e.cp_graph ? decode_shape(rows,runs.front().p0) : decode_row_shape(rows);
++    if (shape < 0 || !replicated_decode(e.w)) return -1;
+     return shape;
+ }
+ 
+@@ -1352,7 +1359,8 @@ struct TargetBatch {
+ // never swap an individual row. Lane-local scratch always starts at row zero,
+ // while persistent state, HC mixes and the output head retain step row indices.
+ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const YocoPlan &yoco,
+-        EngramPrefetch::Job &prefetch, int shape, int layer, bool ffn) {
++        EngramPrefetch::Job &prefetch, int shape, int layer, bool ffn,
++        bool long_graph = false) {
+     auto &w = e.weights();
+     auto &L = w.layers[layer];
+     auto ctx = ctx_of(e);
+@@ -1400,6 +1408,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+         }
+         const uint16_t *result = nullptr;
+         auto **direct = &result;
++        const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);
+         auto launch = [&](OutputReduction *reserved) -> hm_engine_status_t {
+             if (!ffn && !w.dfly && layer >= 37)
+                 ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
+@@ -1428,10 +1437,12 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+             if (st != HM_ENGINE_OK) return st;
+             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
+-                                            !e.pipe && batch.start && e.plan.slots.size() == 1);
++                                            !e.pipe && batch.start && e.plan.slots.size() == 1,
++                                            stage_long_attn);
+         };
+         hm_engine_status_t st;
+-        if (shape < 0) {
++        const int stage_shape = (long_graph && !ffn && is_index_source(layer)) ? -1 : shape;
++        if (stage_shape < 0) {
+             st = launch(nullptr);
+         } else {
+             // acquire waits for the previous post reader. No transport call,
+@@ -1443,10 +1454,18 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                 st = launch(&reduction);
+             } else {
+                 const auto &slot = reduction.slot;
+-                constexpr unsigned stride = std::size(kDecodeRows)*kLayers*2;
+-                if (slot.slot >= e.graphs.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
+-                auto &graph = e.graphs[slot.slot*stride + (shape*kLayers+layer)*2 + ffn];
+-                if (!e.warmed[shape]) {
++                constexpr unsigned short_stride = std::size(kDecodeRows)*kLayers*2;
++                constexpr unsigned long_stride = std::size(kDecodeRows)*kLayers;
++                auto &gvec = stage_long_attn ? e.long_attn_graphs : e.graphs;
++                const unsigned stride = stage_long_attn ? long_stride : short_stride;
++                if (slot.slot >= gvec.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
++                auto &graph = stage_long_attn
++                    ? gvec[slot.slot*long_stride + stage_shape*kLayers + layer]
++                    : gvec[slot.slot*short_stride + (stage_shape*kLayers+layer)*2 + ffn];
++                const bool is_warm = ffn
++                    ? (e.long_attn_warmed[stage_shape] || e.warmed[stage_shape])
++                    : (stage_long_attn ? e.long_attn_warmed[stage_shape] : e.warmed[stage_shape]);
++                if (!is_warm) {
+                     st = launch(&reduction);
+                 } else {
+                     if (!graph.exec) {
+@@ -1586,7 +1605,9 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     if (e.lane_b) e.lane_b->unpacked = {};
+     const bool dual = split_prefill(e,rows);
+     const auto parts = prompt_partition(e.plan,runs,rows,dual);
+-    int shape = graph_shape(e,rows,runs);
++    const int shape = graph_shape(e,rows,runs);
++    // Long graphs keep index sources eager and consume their sparse picks.
++    const bool long_graph = shape >= 0 && decode_shape(rows,runs.front().p0) < 0;
+     if (shape >= 0) {
+         const auto &run = runs.front();
+         auto &seq = *e.slot_seq[run.seqslot];
+@@ -1609,7 +1630,7 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     TargetBatch batches[] = {{e,runs,0,parts.cut},{e,runs,parts.cut,rows-parts.cut}};
+     auto execute = [&] {
+         return schedule.execute([&](int layer, bool ffn, unsigned b) {
+-            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn);
++            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn,long_graph);
+         });
+     };
+     if (shape >= 0 && e.cp_graph) {
+@@ -1657,7 +1678,10 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     }
+     status = execute();
+     if (status != HM_ENGINE_OK) return status;
+-    if (shape >= 0) e.warmed[shape] = true;
++    if (shape >= 0) {
++        if (long_graph) e.long_attn_warmed[shape] = true;
++        else e.warmed[shape] = true;
++    }
+     return drain_reduction(e);
+ }
+ 
+@@ -1942,10 +1966,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
+                     !(dq.sum_q > 0.0))
+                     return HM_ENGINE_E_PROTOCOL;
+                 const double p_d =
+-                    std::isfinite(ps.draft_logit)
+-                        ? std::exp(double(ps.draft_logit) * double(qr.inv_t_p) - double(ps.max_v)) /
+-                              ps.sum_v
+-                        : 0.0;
++                    sharded_softmax_prob(ps.draft_logit, qr.inv_t_p, ps.max_v, ps.sum_v);
+                 const double u = vrng.uniform01();
+                 if (u * dq.q_d < p_d) {
+                     out.tokens[out.count++] = d;
+@@ -2321,9 +2342,23 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         }
+     }
+     if (rows == 0) return HM_ENGINE_OK;
+-    /* Device row metadata */
+-    std::array<uint32_t,kMaxRows> pos, tok, erow;
+-    std::array<uint8_t,kMaxRows> kind, valid;
++    /* Device row metadata: stage into disjoint pinned arg_host_buf tail when
++     * rows <= kAttnBatchRows so decode/verify avoid 5 pageable stack H2Ds. */
++    static_assert(sizeof(DecodeState) <= 128u);
++    static_assert(sizeof(DecodeState) <= kDecodeMetaOff);
++    std::array<uint32_t,kMaxRows> pos_stack, tok_stack, erow_stack;
++    std::array<uint8_t,kMaxRows> kind_stack, valid_stack;
++    const bool pinned_meta = e.arg_host_buf && rows <= kAttnBatchRows;
++    uint32_t *pos = pos_stack.data(), *tok = tok_stack.data(), *erow = erow_stack.data();
++    uint8_t *kind = kind_stack.data(), *valid = valid_stack.data();
++    if (pinned_meta) {
++        auto *meta_base = reinterpret_cast<uint8_t *>(e.arg_host_buf) + kDecodeMetaOff;
++        pos = reinterpret_cast<uint32_t *>(meta_base);
++        tok = pos + rows;
++        erow = tok + rows;
++        kind = reinterpret_cast<uint8_t *>(erow + rows);
++        valid = kind + rows;
++    }
+     for (uint32_t r = 0; r < rows; ++r) {
+         if (plan.rows[r].token_id >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
+         pos[r] = plan.rows[r].abs_pos;
+@@ -2333,11 +2368,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         valid[r] = plan.rows[r].kind == 0 ? 1 : 0;
+     }
+     auto stream = static_cast<hipStream_t>(e.stream);
+-    if (hipMemcpyAsync(e.row_pos_dev, pos.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_token_dev, tok.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_kind_dev, kind.data(), rows, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_embed_row_dev, erow.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_mask_dev, valid.data(), rows, hipMemcpyHostToDevice, stream) != hipSuccess)
++    if (hipMemcpyAsync(e.row_pos_dev, pos, size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_token_dev, tok, size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_kind_dev, kind, rows, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_embed_row_dev, erow, size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_mask_dev, valid, rows, hipMemcpyHostToDevice, stream) != hipSuccess)
+         return HM_ENGINE_E_HIP;
+ 
+     /* Engram n-gram hashes for layers 1 and 14 over the row stream. */
+@@ -2602,8 +2637,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+                                        s->pages[p]);
+                 }
+                 if (e.eng_reader[0] && e.eng_reader[1] && e.engram_token_map)
+-                    eng_hist_rollback(s->eng_hist, snap.hist, tok.data()+run.row0, valid.data()+run.row0,
+-                                      valid_rows, e.engram_token_map);
++                    eng_hist_rollback(s->eng_hist, snap.hist,
++                                      std::span(plan.rows).subspan(run.row0, valid_rows), e.engram_token_map);
+                 else
+                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
+             }
+diff --git a/kernels/runtime/src/math.cpp b/kernels/runtime/src/math.cpp
+index b5dd598..0977bb1 100644
+--- a/kernels/runtime/src/math.cpp
++++ b/kernels/runtime/src/math.cpp
+@@ -696,11 +696,11 @@ void eng_hist_step(int64_t hist[3], int64_t comp) {
+     hist[0] = comp;
+ }
+ 
+-void eng_hist_rollback(int64_t hist[3], const int64_t snap[3], const uint32_t *tokens,
+-                       const uint8_t *valid, uint32_t rows, const uint32_t *engram_token_map) {
++void eng_hist_rollback(int64_t hist[3], const int64_t snap[3], std::span<const RowPlan> rows,
++                       const uint32_t *engram_token_map) {
+     for (int i = 0; i < 3; ++i) hist[i] = snap[i];
+-    for (uint32_t r = 0; r < rows; ++r)
+-        eng_hist_step(hist, engram_comp_id(tokens[r], valid[r] != 0, engram_token_map));
++    for (const auto &row : rows)
++        eng_hist_step(hist, engram_comp_id(row.token_id, row.kind == 0, engram_token_map));
+ }
+ 
+ double mono_ns() {
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 70ba522..416ec96 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -69,6 +69,18 @@ constexpr int kMaxRows = HM_STEP_PREFILL_RING_TOKENS;
+ constexpr int kMaxSeqSlots = HM_STEP_MAX_SLOTS;
+ constexpr uint32_t kAttnBatchRows = kMaxRows / 2; // largest collective is 4096 x 5120 FP32
+ constexpr uint32_t kSpecBatchRows = 576;
++/* arg_host_buf holds kMaxRows * 2 uint32_t (65,536 B):
++ *   [0, 128)         DecodeState H2D staging
++ *   [0, 4,608)       greedy head readback for <= kSpecBatchRows (8 B/row)
++ *   [8,192, 65,536)  pinned row metadata for <= kAttnBatchRows (14 B/row)
++ *   [32,768, 65,536) post-sync sharded verify h_in/h_out (disjoint for <= 1,755 rows) */
++constexpr size_t kDecodeMetaOff = 8192u;
++static_assert(kDecodeMetaOff >= size_t(kSpecBatchRows) * 8u);
++static_assert(kDecodeMetaOff % alignof(uint32_t) == 0u);
++static_assert(kDecodeMetaOff + size_t(kSpecBatchRows) * 14u <=
++              size_t(kMaxRows) * sizeof(uint32_t));
++static_assert(kDecodeMetaOff + size_t(kAttnBatchRows) * 14u <=
++              size_t(kMaxRows) * 2u * sizeof(uint32_t));
+ constexpr uint32_t kSpecMaxDrafts = 512;
+ constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
+ /* Adaptive multi-sequence drafting throttles on accepted drafts, not emitted
+@@ -229,6 +241,11 @@ inline uint32_t index_chunk_rows(uint32_t n, bool compact, unsigned cr = 1) {
+     return uint32_t(std::min<size_t>({kAttnBatchRows,kSeqPageTableTmpBytes/(4*index_stride(n,cr)),
+                                       kIndexLogitsBytes/(width*4),kIndexScratchBytes/scratch}));
+ }
++inline unsigned index_chunk_step(unsigned count, unsigned cap) {
++    if (!count || !cap) return 0;
++    const unsigned n_chunks = 1u + (count - 1u) / cap;
++    return 1u + (count - 1u) / n_chunks;
++}
+ constexpr size_t kSpecSnapWinBytes = size_t(kLayers) * kWindow * kWindowBytes;
+ constexpr size_t kJournalBytes = size_t(kLayers) * kSpecBatchRows * kWindowBytes;
+ constexpr size_t kSpecSnapCompBytes = size_t(3) * 4 * kKVDim * 4;
+@@ -534,14 +551,18 @@ struct SeqState {
+     uint32_t draft_cap(unsigned active, bool adaptive,
+                        unsigned max_active = 3, unsigned multi_k = 2) const {
+         if (!adaptive || active <= 1) return kSpecMaxDrafts;
+-        if (suffix_hit) return active <= max_active ? kSpecMaxDrafts : 16u;
++        const bool probe_due = backoff_steps % kDraftProbeSteps == kDraftProbeSteps - 1;
++        if (suffix_hit) {
++            if (backed_off()) return probe_due ? 1u : 0u;
++            return active <= max_active ? kSpecMaxDrafts : 16u;
++        }
+         if (active > max_active) return 0u;
+         unsigned limit = std::min(unsigned(kMtpBlock), multi_k);
+         if (!limit) return 0u;
+         if (backed_off()) {
+             // Probe with one draft every kDraftProbeSteps so a stream that
+             // turns repetitive (prose -> code) recovers without guessing.
+-            return backoff_steps % kDraftProbeSteps == kDraftProbeSteps - 1 ? 1u : 0u;
++            return probe_due ? 1u : 0u;
+         }
+         // ema_accept counts the always-emitted bonus token (1.0 == zero
+         // accepted drafts). The batch allocator shares remaining rows by EMA.
+@@ -907,14 +928,17 @@ private:
+     std::atomic<uint32_t> request{0};
+ };
+ 
+-inline constexpr unsigned kDecodeRows[] = {1,6,8,12,16};
++inline constexpr unsigned kDecodeRows[] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
++inline int decode_row_shape(unsigned rows) {
++    return rows && rows <= std::size(kDecodeRows) ? int(rows-1) : -1;
++}
+ inline int decode_shape(unsigned rows, unsigned pos) {
+-    if (uint64_t(pos)+rows <= kIndexTopK)
+-        for (unsigned i = 0; i < std::size(kDecodeRows); ++i)
+-            if (rows == kDecodeRows[i]) return int(i);
+-    return -1;
++    return uint64_t(pos)+rows <= kIndexTopK ? decode_row_shape(rows) : -1;
+ }
+ inline unsigned decode_width(unsigned cr) { return kWindow + (cr ? kIndexTopK/cr : 0); }
++inline unsigned decode_sparse_width(unsigned cr) { return kWindow + (cr ? kIndexTopK : 0); }
++static_assert(size_t(kWindow - 1) + 16u * size_t(1 + kIndexTopK) <= size_t(kSoloKvWidth));
++static_assert(16u * size_t(kWindow + kIndexTopK) * 4u <= kAttnIdxBatchBytes);
+ 
+ // One serialized stream owns the descriptor. Slot pointers and pair parity
+ // change between steps, while the address read by graph nodes stays fixed.
+@@ -1195,10 +1219,13 @@ struct Engine {
+     bool cp_capture() const { return cp && cp->capturing; }
+     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
+     uint64_t *gpu_sync_flag = nullptr;
++    uint32_t *device_error_mirror = nullptr;
+     uint64_t gpu_sync_seq = 0, gpu_sync_timeouts = 0;
+     DecodeState *decode = nullptr;
+     std::vector<DecodeGraph> graphs;
++    std::vector<DecodeGraph> long_attn_graphs;
+     bool warmed[std::size(kDecodeRows)]{};
++    bool long_attn_warmed[std::size(kDecodeRows)]{};
+     uint64_t last_rng_seq = 0;
+     uint64_t boot_ns = 0;
+ };
+@@ -1267,6 +1294,14 @@ inline bool spec_unfiltered(const SampleParams &sp) {
+ inline float spec_inv_temp(float temperature) {
+     return 1.f / std::max(temperature, 1e-5f);
+ }
++// Match k_logits_softmax_stats / k_logits_verify_stats float32 scaling (-ffp-contract=off)
++// so dominant logits never overshoot 1.0 when max_v was rounded in float32.
++inline double sharded_softmax_prob(float logit, float inv_t, float max_v, double sum_v) {
++    if (!std::isfinite(logit) || !std::isfinite(max_v) || !(sum_v > 0.0)) return 0.0;
++    const float scaled = logit * inv_t;
++    if (!std::isfinite(scaled)) return 0.0;
++    return std::exp(double(scaled) - double(max_v)) / sum_v;
++}
+ void spec_q_release(Engine &e, SeqState &s);
+ int spec_q_alloc_row(Engine &e);
+ enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
+@@ -1319,8 +1354,8 @@ inline uint32_t spec_valid_rows(uint32_t rows, uint32_t emitted) {
+ }
+ int64_t engram_comp_id(uint32_t token, bool valid, const uint32_t *engram_token_map);
+ void eng_hist_step(int64_t hist[3], int64_t comp);
+-void eng_hist_rollback(int64_t hist[3], const int64_t snap[3], const uint32_t *tokens,
+-                       const uint8_t *valid, uint32_t rows, const uint32_t *engram_token_map);
++void eng_hist_rollback(int64_t hist[3], const int64_t snap[3], std::span<const RowPlan> rows,
++                       const uint32_t *engram_token_map);
+ /* Engine-wide / module functions. */
+ void report_cleanup(int status);
+ bool runtime_options(Engine &e);
+@@ -1596,7 +1631,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+                                       uint32_t rows, const uint16_t *x_norm,
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+-                                      OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false);
++                                      OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false,
++                                      bool long_attn = false);
+ 
+ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
+ void engine_release_fabric(Engine &e);
+@@ -1735,7 +1771,9 @@ void scatter_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t cols,
+ void cast_f32_bf16(const float *src, uint16_t *dst, size_t n);
+ void cast_bf16_f32(const uint16_t *src, float *dst, size_t n);
+ void fill_zero(void *dst, size_t bytes);
+-bool signal_seq(void *stream, uint64_t *flag, uint64_t seq);
++bool signal_seq(void *stream, uint64_t *flag, uint64_t seq,
++                const uint32_t *device_error = nullptr,
++                uint32_t *device_error_mirror = nullptr);
+ bool wait_flag(void *stream, const uint64_t *flag, uint64_t seq, uint32_t *device_error);
+ void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n_rows,
+              uint32_t col_off, uint32_t out_cols, float *out, float *partial,
+@@ -1815,13 +1853,15 @@ void compression_step(const float *kv_cur, const float *gate_cur, uint32_t rows,
+                       uint32_t start_pos, float *state_kv, float *state_gate, float *kv_pairs,
+                       float *gate_pairs, const DecodeState *decode = nullptr, unsigned compressor = 0);
+ constexpr unsigned kDecodePages = kIndexTopK/kWindow;
++static_assert(std::size(kDecodeRows)*kDecodePages <= 64); // k_decode_groups launch
+ constexpr int32_t kInvalidScale = -2;
+ #if defined(__HIP__)
+ __attribute__((host,device))
+ #endif
+ constexpr bool valid_latent_scale(unsigned code) { return code > 0 && code < 127; }
+ void decode_groups(Engine &e, unsigned cr, unsigned groups);
+-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse = false);
++void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage,
++                   bool reuse = false, bool sparse = false);
+ void pack_q_index(const uint16_t *q, uint8_t *out, uint32_t rows);
+ void table_fill_rows(uint32_t *dst, const uint32_t *src, uint32_t rows, uint32_t stride, unsigned used);
+ void fill_index_lengths(const uint32_t *positions, uint32_t cr, uint32_t rows, uint32_t *lengths);
+diff --git a/kernels/runtime/src/runtime_ops.hip b/kernels/runtime/src/runtime_ops.hip
+index be79396..c72a00d 100644
+--- a/kernels/runtime/src/runtime_ops.hip
++++ b/kernels/runtime/src/runtime_ops.hip
+@@ -753,10 +753,6 @@ __global__ void k_compress_step(const float *kv, const float *gate, uint32_t row
+         start_pos = decode->p0;
+         state_kv = decode->state + compressor*4*kKVDim;
+         state_gate = state_kv + 2*kKVDim;
+-        if (rows == 1 && !(start_pos & 1)) {
+-            kv_pairs[d] = kv_pairs[kKVDim+d] = 0.f;
+-            gate_pairs[d] = gate_pairs[kKVDim+d] = 0.f;
+-        }
+     }
+     // Only block zero reads an incoming half pair. It also commits the
+     // final state so no other block can overwrite that half before it is read.
+@@ -767,6 +763,10 @@ __global__ void k_compress_step(const float *kv, const float *gate, uint32_t row
+         gate_pairs[to] = end ? gate[from-kKVDim] : state_gate[d];
+         kv_pairs[to+kKVDim] = kv[from];
+         gate_pairs[to+kKVDim] = gate[from];
++    } else if (decode) {
++        unsigned to = 2*g*kKVDim+d;
++        kv_pairs[to] = kv_pairs[to+kKVDim] = 0.f;
++        gate_pairs[to] = gate_pairs[to+kKVDim] = 0.f;
+     }
+     if (g == 0) {
+         for (unsigned r = rows > 1 ? rows-2 : 0; r < rows; ++r) {
+@@ -837,9 +837,14 @@ __global__ void k_fill_group_bounds(uint32_t p0, uint32_t cr, uint32_t gcount, u
+ __global__ void k_decode_groups(const DecodeState *d, unsigned cr, unsigned count, unsigned scratch,
+                                 unsigned *last, unsigned *start, unsigned *tables) {
+     unsigned t = threadIdx.x;
+-    bool empty = cr == 2 && d->rows == 1 && !(d->p0 & 1);
+-    if (t < count) group_bounds(empty ? 0 : d->p0,cr,t,last,start);
+-    if (t < count*kDecodePages) tables[t] = empty ? scratch : d->table[t%kDecodePages];
++    unsigned live = cr == 2 ? (d->rows+(d->p0&1u))/2 : count;
++    if (t < live) group_bounds(d->p0,cr,t,last,start);
++    else if (t < count) {
++        last[t] = 1;
++        start[t] = 0;
++    }
++    if (t < count*kDecodePages)
++        tables[t] = t < live*kDecodePages ? d->table[t%kDecodePages] : scratch;
+ }
+ 
+ __global__ void k_shared_kv_indices(int32_t *out, const uint32_t *positions, uint32_t width,
+@@ -852,7 +857,13 @@ __global__ void k_shared_kv_indices(int32_t *out, const uint32_t *positions, uin
+     if (index == kInvalidScale) hm::reject(err);
+     out[size_t(r)*width+c] = index < 0 ? -1 : index;
+ }
+-__global__ void k_signal_seq(uint64_t *flag, uint64_t seq) {
++__global__ void k_signal_seq(uint64_t *flag, uint64_t seq, const uint32_t *device_error,
++                             uint32_t *device_error_mirror) {
++    if (device_error && device_error_mirror) {
++        uint32_t err = __hip_atomic_load(device_error, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
++        __hip_atomic_store(device_error_mirror, err, __ATOMIC_RELAXED,
++                           __HIP_MEMORY_SCOPE_SYSTEM);
++    }
+     __threadfence_system();
+     __hip_atomic_store(flag,seq,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
+ }
+@@ -1324,7 +1335,7 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
+     uint32_t row = blockIdx.x;
+     if constexpr (Decode) {
+         win_count = desc->span;
+-        topk_n = desc->groups(cr);
++        topk_n = topk ? desc->rows * (cr ? uint32_t(kIndexTopK) : 0u) : desc->groups(cr);
+         if (row >= win_count+(reuse ? 0 : topk_n)) return;
+         table = desc->table;
+     }
+@@ -1346,17 +1357,31 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
+         return;
+     }
+     int32_t pos = topk ? topk[j] : int32_t(j);
+-    if (pos < 0) {
++    if (Decode && topk) {
++        uint32_t qrow = j / uint32_t(kIndexTopK);
++        uint32_t col = j % uint32_t(kIndexTopK);
++        uint32_t avail = cr ? (desc->p0 + qrow + 1u) / cr : 0u;
++        if (col >= avail || pos == -1) {
++            zero_kv_row(d, idx + row);
++            return;
++        }
++        if (pos < -1 || uint32_t(pos) >= avail) {
++            if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
++            zero_kv_row(d, idx + row);
++            return;
++        }
++    } else if (pos < 0) {
+         zero_kv_row(d, idx + row);
+         return;
+     }
+-    gather_latent(pages,table,page_count,source,pos,d,idx+row,row,err,!Decode && !topk);
++    gather_latent(pages,table,page_count,source,uint32_t(pos),d,idx+row,row,err,!Decode && !topk);
+ }
+ /* Consecutive queries share one unpacked window span, followed by private top-k rows. */
+ // Every old window read has completed before this launch overwrites the ring.
+ __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned cr, unsigned width,
+                                 const uint8_t *packed, const int32_t *index, int32_t *out,
+-                                int stage, int32_t *saved, uint8_t *journal) {
++                                int stage, int32_t *saved, uint8_t *journal,
++                                const uint32_t *topk = nullptr) {
+     unsigned r = blockIdx.x, t = threadIdx.x, pos = d->p0+r;
+     if (t < kWindowBytes/4) {
+         auto *dst = d->ring+(layer*kWindow+pos%kWindow)*kWindowBytes;
+@@ -1367,8 +1392,27 @@ __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned c
+         }
+         reinterpret_cast<uint32_t *>(dst)[t] = reinterpret_cast<const uint32_t *>(packed+r*kWindowBytes)[t];
+     }
+-    for (unsigned i = t; i < width; i += blockDim.x)
+-        out[r*width+i] = shared_kv_index(pos,i,d->start,d->span,cr,nullptr,index);
++    if (topk) {
++        uint32_t lo = pos >= kWindow - 1u ? pos - (kWindow - 1u) : 0u;
++        uint32_t wcount = pos + 1u - lo;
++        uint32_t avail = cr ? (pos + 1u) / cr : 0u;
++        const uint32_t *row_picks = topk + size_t(r) * kIndexTopK;
++        const int32_t *row_idx = index + d->span + size_t(r) * kIndexTopK;
++        for (unsigned i = t; i < width; i += blockDim.x) {
++            if (i < wcount) {
++                out[r*width+i] = int32_t(lo - d->start + i);
++            } else {
++                uint32_t c = i - wcount;
++                int32_t idx_val = -1;
++                if (c < uint32_t(kIndexTopK) && c < avail && row_picks[c] < avail)
++                    idx_val = row_idx[c];
++                out[r*width+i] = idx_val < 0 ? -1 : idx_val;
++            }
++        }
++    } else {
++        for (unsigned i = t; i < width; i += blockDim.x)
++            out[r*width+i] = shared_kv_index(pos,i,d->start,d->span,cr,nullptr,index);
++    }
+     if (stage >= 0) {
+         auto *picks = d->rows == 1 ? d->picks+stage*kIndexTopK
+                                   : saved+(stage*kSpecCompMaxRows+r)*kIndexTopK;
+@@ -3549,8 +3593,10 @@ __global__ void k_shortlist(const float *logits, unsigned n, unsigned k, uint32_
+ static thread_local hipStream_t g_stream = nullptr;
+ static thread_local uint32_t *g_err = nullptr;
+ 
+-bool signal_seq(void *stream, uint64_t *flag, uint64_t seq) {
+-    k_signal_seq<<<1,1,0,static_cast<hipStream_t>(stream)>>>(flag,seq);
++bool signal_seq(void *stream, uint64_t *flag, uint64_t seq,
++                const uint32_t *device_error, uint32_t *device_error_mirror) {
++    k_signal_seq<<<1,1,0,static_cast<hipStream_t>(stream)>>>(
++        flag, seq, device_error, device_error_mirror);
+     return hipGetLastError() == hipSuccess;
+ }
+ 
+@@ -4148,13 +4194,21 @@ void decode_groups(Engine &e, unsigned cr, unsigned groups) {
+                                         e.group_last_dev,e.group_start_dev,e.seq_page_table_tmp);
+ }
+ 
+-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse) {
+-    unsigned cr = compress_ratio(layer), width = decode_width(cr);
+-    k_attn_kv_build<true><<<(reuse ? kWindow : width)+rows-1,256,0,g_stream>>>(
+-        e.packed_qkv,0,e.kv_pages,nullptr,e.kv_page_slot_count,source,nullptr,0,
++void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage,
++                   bool reuse, bool sparse) {
++    unsigned cr = compress_ratio(layer);
++    unsigned width = sparse ? decode_sparse_width(cr) : decode_width(cr);
++    const unsigned topk_blocks = sparse && cr ? rows * uint32_t(kIndexTopK) : 0u;
++    const unsigned grid = (sparse ? kWindow : (reuse ? kWindow : width)) + rows - 1u +
++                          (reuse ? 0u : topk_blocks);
++    const int32_t *topk_i32 = sparse && cr ? reinterpret_cast<const int32_t *>(e.topk_pos) : nullptr;
++    const uint32_t *topk_u32 = sparse && cr ? e.topk_pos : nullptr;
++    k_attn_kv_build<true><<<grid,256,0,g_stream>>>(
++        e.packed_qkv,0,e.kv_pages,nullptr,e.kv_page_slot_count,source,topk_i32,0,
+         e.attn_kv,e.attn_idx,e.decode,layer,cr,reuse,g_err);
+     k_decode_update<<<rows,256,0,g_stream>>>(e.decode,layer,cr,width,e.packed_qkv,e.attn_idx,
+-                                            e.attn_idx_batch,stage,e.dfly_topk_save,e.spec_snap);
++                                            e.attn_idx_batch,stage,e.dfly_topk_save,e.spec_snap,
++                                            topk_u32);
+ }
+ 
+ void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
+diff --git a/kernels/runtime/src/spec.cpp b/kernels/runtime/src/spec.cpp
+index e1fcdde..bf844ed 100644
+--- a/kernels/runtime/src/spec.cpp
++++ b/kernels/runtime/src/spec.cpp
+@@ -167,11 +167,8 @@ static hm_engine_status_t draft_sample_sharded_depth(Engine &e, const float *loc
+     if (st != HM_ENGINE_OK) return st;
+ 
+     for (uint32_t k = 0; k < n_sh; ++k) {
+-        double qd = std::isfinite(out_logits[k])
+-                        ? std::exp(double(out_logits[k]) * double(inv_t[k]) -
+-                                   double(globals[k].max_v)) /
+-                              globals[k].sum_v
+-                        : 0.0;
++        double qd = sharded_softmax_prob(out_logits[k], inv_t[k], globals[k].max_v,
++                                         globals[k].sum_v);
+         if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
+         auto &seq = *sh_seq[k];
+         auto &dq = seq.pending_q_sharded_rows[draft_idx];
+@@ -1087,6 +1084,10 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
+                 s->pending_q_deterministic = s->suffix_hit = true;
+                 unsigned cap = s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k);
+                 s->pending_draft_count = std::min({n,remaining,cap});
++                if (!s->pending_draft_count) {
++                    s->pending_q_deterministic = s->suffix_hit = false;
++                    continue;
++                }
+                 quotas[i] = DraftQuota(*s,s->pending_draft_count,e.adaptive);
+                 continue;
+             }
+diff --git a/kernels/runtime/tests/test_runtime.cpp b/kernels/runtime/tests/test_runtime.cpp
+index baa65c4..07e47fd 100644
+--- a/kernels/runtime/tests/test_runtime.cpp
++++ b/kernels/runtime/tests/test_runtime.cpp
+@@ -3772,9 +3772,9 @@ static void test_device_graphs() {
+                 CHECK(hipMemcpy(table,e.seq_page_table_tmp,groups*16,hipMemcpyDeviceToHost) == hipSuccess);
+                 CHECK(hipMemcpy(last,e.group_last_dev,groups*4,hipMemcpyDeviceToHost) == hipSuccess);
+                 for (unsigned i = 0; i < groups; ++i) {
+-                    bool empty = cr == 2 && m == 1 && !(pos%2);
++                    bool empty = i >= (pos+m)/cr-pos/cr;
+                     CHECK(last[i] == (empty ? 1 : (pos/cr+i+1)*cr-1));
+-                    CHECK((table[i*4] == 4) == empty);
++                    for (unsigned j = 0; j < 4; ++j) CHECK((table[i*4+j] == 4) == empty);
+                 }
+             }
+             if (layer == 36) {
+@@ -3791,14 +3791,36 @@ static void test_device_graphs() {
+     CHECK(hipStreamDestroy(stream) == hipSuccess);
+ }
+ 
++static void test_balanced_index_chunks() {
++    CHECK(index_chunk_step(0,63) == 0 && index_chunk_step(64,0) == 0);
++    CHECK(index_chunk_step(72,63) == 36 && index_chunk_step(128,127) == 64);
++    for (unsigned cap : {1u, 63u, 81u, 127u, kAttnBatchRows}) {
++        for (unsigned count = 1; count <= kAttnBatchRows; ++count) {
++            unsigned step = index_chunk_step(count,cap);
++            CHECK(step && step <= cap);
++            CHECK((count+step-1)/step == (count+cap-1)/cap);
++        }
++    }
++}
++
+ static void test_decode_graphs() {
+-    bool used[5] = {};
++    CHECK(decode_row_shape(0) == -1 && decode_row_shape(17) == -1);
++    bool used[std::size(kDecodeRows)] = {};
+     for (unsigned m = 0; m <= kSpecMaxRows; ++m) {
+         int shape = decode_shape(m,0);
+-        CHECK((shape >= 0) == (m == 1 || m == 6 || m == 8 || m == 12 || m == 16));
++        CHECK((shape >= 0) == (m >= 1 && m <= 16));
+         if (shape < 0) continue;
+-        CHECK(shape < 5 && !used[shape]);
++        CHECK(unsigned(shape) < std::size(used) && kDecodeRows[shape] == m && !used[shape]);
+         used[shape] = true;
++        for (unsigned p : {131072u, 409600u, 524288u}) {
++            CHECK(decode_shape(m,p) == -1 && decode_row_shape(m) == shape);
++            CHECK(decode_sparse_width(0) == kWindow);
++            for (unsigned cr : {1u, 2u})
++                CHECK(decode_sparse_width(cr) == kWindow + kIndexTopK);
++            for (unsigned start : {p, p+1})
++                for (unsigned g = 0; g < (m+1)/2; ++g)
++                    CHECK((ops::pair_end(start,g) < m) == (g < (start+m)/2-start/2));
++        }
+         CHECK(decode_shape(m,kIndexTopK-m+1) < 0);
+         for (unsigned p = 0; p+m <= kIndexTopK; ++p) {
+             CHECK(decode_shape(m,p) == shape);
+@@ -5857,6 +5879,11 @@ static void test_eng_hist_rollback() {
+     }
+     const int64_t snap[3] = {5, 6, 7};
+     int64_t seq_ref[3] = {5, 6, 7};
++    RowPlan rows[kSpecMaxRows]{};
++    for (uint32_t r = 0; r < kSpecMaxRows; ++r) {
++        rows[r].token_id = tokens[r];
++        rows[r].kind = valid[r] ? 0 : 2;
++    }
+     int64_t expected[kSpecMaxRows+1][3];
+     for (int i = 0; i < 3; ++i) expected[0][i] = snap[i];
+     for (uint32_t r = 0; r < kSpecMaxRows; ++r) {
+@@ -5865,14 +5892,14 @@ static void test_eng_hist_rollback() {
+     }
+     for (uint32_t valid_rows = 0; valid_rows <= kSpecMaxRows; ++valid_rows) {
+         int64_t hist[3] = {0, 0, 0};
+-        eng_hist_rollback(hist, snap, tokens, valid, valid_rows, map);
++        eng_hist_rollback(hist, snap, {rows, valid_rows}, map);
+         for (int i = 0; i < 3; ++i) CHECK(hist[i] == expected[valid_rows][i]);
+     }
+     /* Invalid row produces DEAD (-1); valid row shifts the exact compressed id. */
+     int64_t hist[3] = {1, 2, 3};
+-    eng_hist_rollback(hist, snap, tokens, valid, 1, map);
++    eng_hist_rollback(hist, snap, {rows, 1}, map);
+     CHECK(hist[0] == int64_t(103) && hist[1] == 5 && hist[2] == 6);
+-    eng_hist_rollback(hist, snap, tokens, valid, 4, map);
++    eng_hist_rollback(hist, snap, {rows, 4}, map);
+     CHECK(hist[0] == -1 && hist[1] == int64_t(100) && hist[2] == int64_t(106));
+     CHECK(engram_comp_id(3, true, map) == 109 && engram_comp_id(3, false, map) == -1);
+ }
+@@ -6849,6 +6876,114 @@ static void test_sharded_gpu_spec_sampling() {
+             CHECK(exchange_residual_sums(e, &neg_rs, 1, tmp_rs) == HM_ENGINE_E_HIP);
+         }
+     }
++
++    /* 6. Sharp-peak float32 scaling parity: non-power-of-two temperatures must never overshoot 1.0. */
++    for (float temp : {0.1f, 0.3f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.2f}) {
++        const float inv_t = spec_inv_temp(temp);
++        for (float peak : {20.0f, 25.0f, 40.0f}) {
++            const float max_v = peak * inv_t;
++            CHECK(sharded_softmax_prob(peak, inv_t, max_v, 1.0) == 1.0);
++        }
++    }
++    CHECK(sharded_softmax_prob(NAN, 1.666f, 10.f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(-INFINITY, 1.666f, 10.f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(INFINITY, 1.666f, 10.f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(1e35f, 1e5f, 1e38f, 1.0) == 0.0);
++    CHECK(sharded_softmax_prob(20.0f, spec_inv_temp(0.6f), 33.333332f, 0.0) == 0.0);
++}
++
++static void test_suffix_backoff() {
++    // 1. Reproduce the 10-round false-suffix storm at active=8.
++    SeqState s;
++    for (uint32_t i = 0; i < 409308; ++i) s.history.append(777);
++    for (uint32_t i = 0; i < 10; ++i) {
++        for (uint32_t j = 0; j < 12; ++j) s.history.append(100 + i + j);
++        for (uint32_t j = 0; j < 16; ++j) s.history.append(900 + i);
++    }
++    for (uint32_t j = 0; j < 12; ++j) s.history.append(100 + j);
++
++    const uint32_t want_n[10] = {128, 128, 128, 128, 128, 128, 118, 91, 64, 37};
++    const bool want_back[10] = {false, false, false, true, true, true, true, true, true, true};
++    const uint32_t want_offer[10] = {16, 16, 16, 0, 0, 0, 1, 0, 0, 0};
++    uint32_t drafts[128]{};
++    unsigned total = 0, post_backoff = 0;
++    for (uint32_t i = 0; i < 10; ++i) {
++        const uint32_t n = ngram_draft(s.history, drafts, 128, 4);
++        CHECK(n == want_n[i]);
++        s.suffix_hit = true;
++        CHECK(s.backed_off() == want_back[i]);
++        const uint32_t cap = s.draft_cap(8, true);
++        const uint32_t offer = std::min(n, cap);
++        CHECK(cap == want_offer[i] && offer == want_offer[i]);
++        total += offer;
++        if (s.backed_off()) post_backoff += offer;
++        s.observe(offer + 1, 1);
++        s.history.append(112 + i);
++    }
++    CHECK(total == 49u && post_backoff == 1u);
++
++    // 2. Single accepted probe exits backoff and restores full suffix burst.
++    CHECK(s.backed_off() && s.backoff_steps == 3u);
++    CHECK(s.draft_cap(8, true) == 1u);
++    s.observe(2, 2);
++    CHECK(!s.backed_off() && s.reject_streak == 0u && s.backoff_steps == 0u);
++    CHECK(s.draft_cap(8, true) == 16u);
++    CHECK(s.draft_cap(3, true) == kSpecMaxDrafts);
++
++    // 3. Learned (non-suffix) cap remains 0 above max_active even on a probe step.
++    SeqState learned;
++    for (unsigned i = 0; i < kDraftBackoffRejects; ++i) learned.observe(2, 1);
++    for (unsigned i = 0; i < kDraftProbeSteps - 1u; ++i) learned.observe(1, 1);
++    CHECK(learned.backed_off() && learned.backoff_steps == kDraftProbeSteps - 1u);
++    CHECK(learned.draft_cap(8, true, 3, 2) == 0u);
++    learned.suffix_hit = true;
++    CHECK(learned.draft_cap(8, true, 3, 2) == 1u);
++
++    // 4. Legitimate file-editing burst keeps full 16 drafts at active=8.
++    SeqState burst;
++    burst.suffix_hit = true;
++    for (int i = 0; i < 8; ++i) {
++        CHECK(!burst.backed_off() && burst.draft_cap(8, true) == 16u);
++        burst.observe(17, 17);
++    }
++
++    // 5. Sampled suffix streams keep available_drafts untrimmed while draft_cap backs off.
++    SeqState sampled;
++    sampled.sp.temperature = 0.7f;
++    sampled.suffix_hit = true;
++    sampled.pending_draft_count = 16;
++    for (unsigned i = 0; i < kDraftBackoffRejects; ++i) sampled.observe(17, 1);
++    CHECK(sampled.available_drafts() == 16u);
++    CHECK(sampled.draft_cap(8, true) == 0u);
++
++    // 6. plan_drafts clears suffix flags on cooldown, emits 1 on probe, and recovers.
++    Engine e;
++    e.adaptive = true;
++    e.spec_max_active = 3;
++    e.spec_multi_k = kMtpBlock;
++    e.suffix_limit = 128;
++    e.suffix_min = 4;
++    std::vector<SeqState> seq(8);
++    DraftRequest req[8];
++    for (unsigned i = 0; i < 8; ++i) {
++        seq[i].slot = int(i);
++        seq[i].seq_id = i + 1;
++        seq[i].processed = 128;
++        seq[i].sp.flags = 1;
++        seq[i].sp.temperature = 0;
++        req[i] = {&seq[i], 400 + i};
++    }
++    for (unsigned i = 0; i < 60; ++i) seq[7].history.append(i % 20);
++    for (unsigned i = 0; i < kDraftBackoffRejects; ++i) seq[7].observe(17, 1);
++    DraftBatch b;
++    CHECK(plan_drafts(e, {req, 8}, 8, b) == HM_ENGINE_OK && b.size == 0 && b.rows == 0);
++    CHECK(!seq[7].suffix_hit && !seq[7].pending_q_deterministic && !seq[7].pending_draft_count);
++    for (unsigned i = 0; i < kDraftProbeSteps - 1u; ++i) seq[7].observe(1, 1);
++    CHECK(plan_drafts(e, {req, 8}, 8, b) == HM_ENGINE_OK && b.size == 0 && b.rows == 0);
++    CHECK(seq[7].suffix_hit && seq[7].pending_q_deterministic && seq[7].pending_draft_count == 1u);
++    seq[7].observe(2, 2);
++    CHECK(plan_drafts(e, {req, 8}, 8, b) == HM_ENGINE_OK && b.size == 0 && b.rows == 0);
++    CHECK(seq[7].suffix_hit && seq[7].pending_draft_count == 16u);
+ }
+ 
+ int main(int argc, char **argv) {
+@@ -6896,6 +7031,7 @@ int main(int argc, char **argv) {
+     test_spec_verify_plan();
+     test_batched_spec();
+     test_mixed_batch();
++    test_balanced_index_chunks();
+     test_decode_graphs();
+     test_device_graphs();
+     test_dfly_groups();
+@@ -6976,6 +7112,7 @@ int main(int argc, char **argv) {
+     test_prefix_cache();
+     for (uint32_t rows : {49u, 128u, 129u, 257u, 513u}) test_verify_pages(rows);
+     test_eng_hist_rollback();
++    test_suffix_backoff();
+     test_dfly_pages();
+     test_dfly_device_pages();
+     test_device_predecessor();

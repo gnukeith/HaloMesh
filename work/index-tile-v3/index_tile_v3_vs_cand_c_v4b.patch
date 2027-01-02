@@ -1,0 +1,291 @@
+--- a/kernels/hip/index.hip
++++ b/kernels/hip/index.hip
+@@ -91,14 +91,11 @@
+ // A 64-key slice never crosses a physical page (64 or 128 source rows).
+ // Keep the expanded signed IU8 fragments in LDS, shared by all query rows.
+ // Each pair of waves owns 16 columns and the original two groups of heads.
+-template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
+-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
+-void index_tile(hm_index p, auto... outputs) {
++template <unsigned Rows, bool Compact, bool Emit>
++__device__ __forceinline__ void index_tile_legacy(hm_index p, unsigned *targets[],
++                                                  unsigned *err) {
+     // Omit the unused maxima argument on full compact tiles so the error
+     // pointer loads together with the tail of the descriptor.
+-    static_assert(sizeof...(outputs) == (Compact && Rows == 16 ? 1 : 2));
+-    unsigned *targets[]{outputs...};
+-    unsigned *err = targets[sizeof...(outputs) - 1];
+     static_assert(!Compact || !Emit);
+     constexpr unsigned chunks = Compact ? 8 : 1, span = 64 / chunks;
+     unsigned width = score_width(p.n, Compact);
+@@ -230,6 +227,251 @@
+     }
+ }
+ 
++// 128 keys x 32 rows per CTA: each wave owns 16 keys and both 16-head groups,
++// so totals stay in registers (no partial LDS, no cross-wave handoff). Pairs of
++// query rows share one barrier via a double-buffered pair slot; key fragments
++// load straight into VGPRs once per row block and reload only on map changes.
++__device__ __forceinline__ void load_query_raw(const hm_index &p, unsigned row, bool valid,
++                                               unsigned h, unsigned j, uint32_t qr[2],
++                                               uint32_t &sc, float &wt) {
++    if (!valid) {
++        qr[0] = qr[1] = sc = 0;
++        wt = 0.0f;
++        return;
++    }
++    const uint8_t *q = p.q + (row * 32 + h) * HM_KEY_BYTES;
++    qr[0] = uint32_t(load<uint16_t>(q + j * 8)) |
++            (uint32_t(load<uint16_t>(q + j * 8 + 2)) << 16);
++    qr[1] = uint32_t(load<uint16_t>(q + j * 8 + 4)) |
++            (uint32_t(load<uint16_t>(q + j * 8 + 6)) << 16);
++    sc = j < 4 ? load<uint8_t>(q + 64 + j) : 0u;
++    wt = j == 0 ? p.weights[row * 32 + h] : 0.0f;
++}
++
++__device__ __forceinline__ void reload_keys(const uint8_t *src, unsigned cnt,
++                                            unsigned col_in_sub, Bytes key_reg[8],
++                                            float ks_reg[4]) {
++    if (src && col_in_sub < cnt) {
++        const uint8_t *v = src + size_t(col_in_sub) * HM_KEY_BYTES;
++#pragma unroll
++        for (unsigned f = 0; f < 8; ++f) key_reg[f] = fragment(v + f * 8);
++#pragma unroll
++        for (unsigned b = 0; b < 4; ++b) ks_reg[b] = scale(v[64 + b]);
++    } else {
++#pragma unroll
++        for (unsigned f = 0; f < 8; ++f) key_reg[f] = Bytes{};
++#pragma unroll
++        for (unsigned b = 0; b < 4; ++b) ks_reg[b] = 0.0f;
++    }
++}
++
++template <bool Emit>
++__device__ __forceinline__ void index_tile16_v3(hm_index p, unsigned *targets[],
++                                                unsigned *err) {
++    unsigned width = p.n;
++    unsigned t = threadIdx.x;
++    unsigned wave = t >> 5, lane = t & 15, half = (t >> 4) & 1, h = t & 31;
++    unsigned first = blockIdx.y * 32, start = blockIdx.x * 128;
++    unsigned rows = min(32u, p.m - first);
++    unsigned sub = wave >> 2;
++    unsigned col_in_sub = (wave & 3) * 16 + lane;
++    unsigned col = wave * 16 + lane;
++    unsigned qg = h >> 4, qhalf = h & 1, qi = (h & 15) >> 1;
++    __shared__ const uint8_t *base[2][32];
++    __shared__ unsigned lengths[2][32];
++    __shared__ Bytes query[2][2][8][32];
++    __shared__ __align__(16) float qs[2][2][4][2][2][8];
++    __shared__ __align__(16) float weights[2][2][2][2][8];
++
++    uint32_t qr[2][2];
++    uint32_t sc[2];
++    float wt[2];
++    load_query_raw(p, first, true, h, wave, qr[0], sc[0], wt[0]);
++    load_query_raw(p, first + 1, rows > 1, h, wave, qr[1], sc[1], wt[1]);
++    if (t < rows * 2) {
++        unsigned r = t >> 1, sb = t & 1;
++        unsigned row = first + r, len = p.lengths[row];
++        if (len > p.n && !start && !sb) reject(err, HM_INVALID_ARGUMENT);
++        len = min(len, p.n);
++        unsigned pos = start + sb * 64;
++        unsigned cnt = pos < len ? min(64u, len - pos) : 0u;
++        const uint8_t *ptr = nullptr;
++        if (cnt) {
++            if (p.keys)
++                ptr = p.keys + size_t(pos) * HM_KEY_BYTES;
++            else {
++                PageRow page;
++                if (locate(p.pages, row, pos, page))
++                    ptr = p.pages.data + page.key;
++                else {
++                    reject(err, HM_INVALID_ARGUMENT);
++                    cnt = 0;
++                }
++            }
++        }
++        lengths[sb][r] = cnt;
++        base[sb][r] = ptr;
++    }
++#pragma unroll
++    for (unsigned rr = 0; rr < 2; ++rr) {
++        if (rr < rows) {
++            Bytes packed;
++            packed[0] = index_bytes(qr[rr][0] & 0xffffu);
++            packed[1] = index_bytes(qr[rr][0] >> 16);
++            packed[2] = index_bytes(qr[rr][1] & 0xffffu);
++            packed[3] = index_bytes(qr[rr][1] >> 16);
++            query[0][rr][wave][h] = packed;
++            if (wave < 4) qs[0][rr][wave][qg][qhalf][qi] = scale(sc[rr]) * 0.25f;
++            if (!wave) weights[0][rr][qg][qhalf][qi] = wt[rr];
++        }
++    }
++    sync_lds();
++    if (!half) {
++        for (unsigned r = 0; r < rows; ++r) {
++            if (base[0][r] || base[1][r]) continue;
++            unsigned pos = start + col;
++            if (pos >= width) continue;
++            p.logits[size_t(first + r) * width + pos] = -INFINITY;
++            if constexpr (Emit) {
++                if (!(col & 7)) {
++                    unsigned len = min(p.lengths[first + r], p.n);
++                    targets[0][size_t(first + r) * ((width + 7) / 8) + pos / 8] =
++                        emitted_key(0, pos / 8, len);
++                }
++            }
++        }
++    }
++    const uint8_t *cached = nullptr;
++    unsigned cached_len = 0;
++    Bytes key_reg[8];
++    float ks_reg[4];
++#pragma unroll
++    for (unsigned f = 0; f < 8; ++f) key_reg[f] = Bytes{};
++#pragma unroll
++    for (unsigned b = 0; b < 4; ++b) ks_reg[b] = 0.0f;
++    unsigned pb = 0;
++    for (unsigned r0 = 0; r0 < rows; r0 += 2) {
++        unsigned nb = r0 + 2;
++        bool has_next = nb < rows;
++        load_query_raw(p, first + nb, has_next, h, wave, qr[0], sc[0], wt[0]);
++        load_query_raw(p, first + nb + 1, nb + 1 < rows, h, wave, qr[1], sc[1], wt[1]);
++#pragma unroll
++        for (unsigned pr = 0; pr < 2; ++pr) {
++            unsigned r = r0 + pr;
++            if (r >= rows) continue;
++            if (!(base[0][r] || base[1][r])) continue;
++            const uint8_t *src = base[sub][r];
++            unsigned cnt = lengths[sub][r];
++            if (!src || src != cached || cnt > cached_len) {
++                reload_keys(src, cnt, col_in_sub, key_reg, ks_reg);
++                cached = src;
++                cached_len = cnt;
++            }
++            float total[2];
++#pragma unroll
++            for (unsigned g = 0; g < 2; ++g) {
++                float sum[8]{};
++#pragma unroll
++                for (unsigned b = 0; b < 4; ++b) {
++                    Dot d{};
++                    unsigned f0 = 2 * b;
++                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
++                        true, query[pb][pr][f0][g * 16 + lane], true, key_reg[f0], d, false);
++                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
++                        true, query[pb][pr][f0 + 1][g * 16 + lane], true, key_reg[f0 + 1], d,
++                        false);
++                    float ksb = ks_reg[b];
++                    float4 qlo = load<float4>(&qs[pb][pr][b][g][half][0]);
++                    sum[0] += float(d[0]) * qlo.x * ksb;
++                    sum[1] += float(d[1]) * qlo.y * ksb;
++                    sum[2] += float(d[2]) * qlo.z * ksb;
++                    sum[3] += float(d[3]) * qlo.w * ksb;
++                    float4 qhi = load<float4>(&qs[pb][pr][b][g][half][4]);
++                    sum[4] += float(d[4]) * qhi.x * ksb;
++                    sum[5] += float(d[5]) * qhi.y * ksb;
++                    sum[6] += float(d[6]) * qhi.z * ksb;
++                    sum[7] += float(d[7]) * qhi.w * ksb;
++                }
++                float tg = 0;
++                bool invalid = false;
++                float4 wlo = load<float4>(&weights[pb][pr][g][half][0]);
++                invalid |= !isfinite(sum[0]);
++                tg += fmaxf(sum[0], 0.f) * wlo.x;
++                invalid |= !isfinite(sum[1]);
++                tg += fmaxf(sum[1], 0.f) * wlo.y;
++                invalid |= !isfinite(sum[2]);
++                tg += fmaxf(sum[2], 0.f) * wlo.z;
++                invalid |= !isfinite(sum[3]);
++                tg += fmaxf(sum[3], 0.f) * wlo.w;
++                float4 whi = load<float4>(&weights[pb][pr][g][half][4]);
++                invalid |= !isfinite(sum[4]);
++                tg += fmaxf(sum[4], 0.f) * whi.x;
++                invalid |= !isfinite(sum[5]);
++                tg += fmaxf(sum[5], 0.f) * whi.y;
++                invalid |= !isfinite(sum[6]);
++                tg += fmaxf(sum[6], 0.f) * whi.z;
++                invalid |= !isfinite(sum[7]);
++                tg += fmaxf(sum[7], 0.f) * whi.w;
++                if (invalid && col_in_sub < cnt) reject(err);
++                tg += exchange<16>(tg);
++                total[g] = tg;
++            }
++            float out = total[1] + total[0];
++            if (!half) {
++                unsigned pos = start + col;
++                float o = -INFINITY;
++                if (pos < width && col_in_sub < cnt) {
++                    o = out;
++                    if (!isfinite(o)) reject(err);
++                }
++                if (pos < width) p.logits[size_t(first + r) * width + pos] = o;
++                if constexpr (Emit) {
++                    unsigned high = score_key(o);
++                    high = max(high, exchange<4>(high));
++                    high = max(high, exchange<2>(high));
++                    high = max(high, exchange<1>(high));
++                    if (!(lane & 7) && pos < width) {
++                        unsigned len = min(p.lengths[first + r], p.n);
++                        targets[0][size_t(first + r) * ((width + 7) / 8) + pos / 8] =
++                            emitted_key(high, pos / 8, len);
++                    }
++                }
++            }
++        }
++        if (!has_next) break;
++#pragma unroll
++        for (unsigned rr = 0; rr < 2; ++rr) {
++            if (nb + rr < rows) {
++                Bytes packed;
++                packed[0] = index_bytes(qr[rr][0] & 0xffffu);
++                packed[1] = index_bytes(qr[rr][0] >> 16);
++                packed[2] = index_bytes(qr[rr][1] & 0xffffu);
++                packed[3] = index_bytes(qr[rr][1] >> 16);
++                query[pb ^ 1][rr][wave][h] = packed;
++                if (wave < 4) qs[pb ^ 1][rr][wave][qg][qhalf][qi] = scale(sc[rr]) * 0.25f;
++                if (!wave) weights[pb ^ 1][rr][qg][qhalf][qi] = wt[rr];
++            }
++        }
++        sync_lds();
++        pb ^= 1;
++    }
++}
++
++template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
++__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
++void index_tile(hm_index p, auto... outputs) {
++    // Omit the unused maxima argument on full compact tiles so the error
++    // pointer loads together with the tail of the descriptor.
++    static_assert(sizeof...(outputs) == (Compact && Rows == 16 ? 1 : 2));
++    unsigned *targets[]{outputs...};
++    unsigned *err = targets[sizeof...(outputs) - 1];
++    static_assert(!Compact || !Emit);
++    if constexpr (Rows == 16 && !Compact)
++        index_tile16_v3<Emit>(p, targets, err);
++    else
++        index_tile_legacy<Rows, Compact, Emit>(p, targets, err);
++}
++
+ // Per row: cutoff prefix, remaining rank, 256 bins per tile. Reuse bins
+ // for per-tile winner/tie counts after the last digit. For block selection
+ // cache one key per eight scores behind the (smaller) block histogram.
+@@ -573,10 +815,14 @@
+             else
+                 index_tile<Rows, true, false, MinWaves>
+                     <<<grid, 256, 0, stream(c)>>>(p, maxima, c.device_error);
+-        } else if (maxima)
+-            index_tile<Rows, false, true, MinWaves><<<grid, 256, 0, stream(c)>>>(p, maxima, c.device_error);
+-        else
+-            index_tile<Rows, false, false, MinWaves><<<grid, 256, 0, stream(c)>>>(p, maxima, c.device_error);
++        } else {
++            if constexpr (Rows == 16)
++                grid = dim3((width + 127) / 128, (p.m + 31) / 32);
++            if (maxima)
++                index_tile<Rows, false, true, MinWaves><<<grid, 256, 0, stream(c)>>>(p, maxima, c.device_error);
++            else
++                index_tile<Rows, false, false, MinWaves><<<grid, 256, 0, stream(c)>>>(p, maxima, c.device_error);
++        }
+         return launched();
+     };
+     if (rows == 16) return launch.template operator()<16, 1>();

@@ -1,0 +1,723 @@
+diff -ruN orig/runtime/CMakeLists.txt scratch/kernels/runtime/CMakeLists.txt
+--- a/runtime/CMakeLists.txt	2026-12-30 07:02:37.147780818 +0000
++++ b/runtime/CMakeLists.txt	2026-12-30 11:35:50.169781718 +0000
+@@ -74,7 +74,7 @@
+ 
+ add_custom_target(runtime_ops DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
+ 
+-set(SOURCES src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp
++set(SOURCES src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp src/spec_leaf_fork.cpp
+             src/collectives.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/dspine2.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
+ set_source_files_properties(src/tokenizer.cpp PROPERTIES COMPILE_DEPENDS
+     "${CMAKE_CURRENT_BINARY_DIR}/unicode_tables.inc")
+diff -ruN orig/runtime/src/engine.cpp scratch/kernels/runtime/src/engine.cpp
+--- a/runtime/src/engine.cpp	2026-12-30 07:02:37.147846953 +0000
++++ b/runtime/src/engine.cpp	2026-12-30 11:36:23.311311846 +0000
+@@ -1,6 +1,7 @@
+ #include "runtime_internal.hpp"
+ #include "dist_index.hpp"
+ #include "dspine2_save_batch.hpp"
++#include "spec_leaf_fork.hpp"
+ #include "engram_allgather.hpp"
+ #include "snapshot.hpp"
+ 
+@@ -1569,27 +1570,43 @@
+     const size_t n = plan.slots.size();
+     if (n < 2 || n > HM_STEP_MAX_SLOTS || plan.rows.size() > kSpecBatchRows || plan.n_image_rows)
+         return false;
++    // X08: the alternative leaf shares the primary leaf's absolute position, so
++    // the linear position invariant only holds for the first ring_rows rows.
++    const bool fork = lfk::gate_enabled(plan.flags, plan.tree_lo, plan.tree_hi);
+     uint32_t base = 0, decodes = 0, prefills = 0;
+     for (unsigned i = 0; i < n; ++i) {
+         const auto &slot = plan.slots[i];
+         for (unsigned j = 0; j < i; ++j)
+             if (plan.slots[j].seq_id == slot.seq_id) return false;
+         if (slot.kind == 3 && !slot.token_count) continue;
+-        if (!slot.token_count || slot.token_count > plan.rows.size()-base ||
+-            uint64_t(slot.pos)+slot.token_count > HM_CONTEXT_MAX) return false;
++        const uint32_t extra = (!slot.kind && fork && slot.token_count >= 2u) ? lfk::kExtraRows : 0u;
++        const uint32_t ring_rows = slot.token_count - extra;
++        if (!ring_rows || slot.token_count > plan.rows.size()-base ||
++            uint64_t(slot.pos)+ring_rows > HM_CONTEXT_MAX) return false;
+         if (slot.kind == 1) {
+             if (++prefills > 1 || !(plan.flags & kPrefillRing)) return false;
+-        } else if (slot.kind || slot.token_count > kSpecMaxRows ||
+-                   (!(slot.sp.flags & 1u) && (slot.token_count != 1 || slot.draft_source)) ||
++        } else if (slot.kind || ring_rows > kSpecMaxRows ||
++                   (!(slot.sp.flags & 1u) && (ring_rows != 1 || slot.draft_source)) ||
+                    ++decodes > kSpecSlots) return false;
+         for (unsigned j = 0; j < slot.token_count; ++j) {
+             const auto &row = plan.rows[base+j];
+             bool emit = !slot.kind || ((slot.flags & 1u) && j+1 == slot.token_count);
++            const uint32_t want_pos = j < ring_rows ? slot.pos+j : slot.pos+ring_rows-1u;
+             if (row.seq_id != slot.seq_id || row.slot_index != i || row.kind ||
+-                row.flags != (emit ? 3u : 1u) || row.abs_pos != slot.pos+j ||
++                row.flags != (emit ? 3u : 1u) || row.abs_pos != want_pos ||
+                 row.token_id >= kVocab || (!slot.kind && j && row.token_id != plan.spec_drafts[base+j-1]))
+                 return false;
+         }
++        if (extra) {
++            // Exactly one alternative leaf, last, at the primary leaf's own
++            // position, and never equal to the primary leaf token.
++            if (ring_rows < 2u) return false;
++            const auto &leaf = plan.rows[base+ring_rows-1u];
++            const auto &alt = plan.rows[base+ring_rows];
++            if (alt.abs_pos != leaf.abs_pos || alt.token_id == leaf.token_id) return false;
++            if (uint64_t(alt.abs_pos)+1u > uint64_t(HM_CONTEXT_MAX)) return false;
++            if (alt.abs_pos & 1u) return false;
++        }
+         base += slot.token_count;
+     }
+     return decodes && base == plan.rows.size();
+@@ -1890,6 +1907,45 @@
+                 plan.rows.push_back(rp);
+             }
+             plan.slots[slot_index].token_count = count;
++            // X08 opt-in two-leaf verify. Additive: with no well-formed gate word
++            // this block is not entered and the plan is byte-identical.
++            if (lfk::gate_enabled(batch.flags, batch.tree_mask_lo, batch.tree_mask_hi)) {
++                lfk::ForkRequest req{};
++                req.seq_id = slot.seq_id;
++                req.slot_index = slot_index;
++                req.start_pos = start_pos;
++                req.emitted = s->emitted;
++                req.max_tokens = s->sp.max_tokens;
++                req.rows = count;
++                req.anchor_token = tok0;
++                req.drafts = s->pending_drafts;
++                req.alt_token = s->pending_alt_token;
++                req.fork_depth = lfk::gate_fork_depth(batch.tree_mask_lo);
++                req.row_base = uint32_t(plan.rows.size()) - count;
++                req.sp = s->sp;
++                for (auto [end,id] : s->captures)
++                    if (end > start_pos && end <= start_pos + count + lfk::kExtraRows)
++                        req.prefix_capture_in_run = true;
++                lfk::ForkLayout layout{};
++                // Fail closed. Never approximate and never fall back silently:
++                // plan_fork refuses while any DeviceGaps hook is outstanding.
++                if (!s->pending_alt_valid) return HM_ENGINE_E_PROTOCOL;
++                if (lfk::plan_fork(req, layout) != lfk::ForkError::Ok)
++                    return HM_ENGINE_E_PROTOCOL;
++                if (plan.rows.size() + lfk::kExtraRows > uint32_t(kSpecBatchRows))
++                    return HM_ENGINE_E_CAPACITY;
++                RowPlan alt{};
++                alt.seq_id = slot.seq_id;
++                alt.abs_pos = layout.alt_pos;
++                alt.token_id = req.alt_token;
++                alt.kind = 0;
++                alt.slot_index = slot_index;
++                alt.image_embed_row = UINT32_MAX;
++                alt.flags = 1u | 2u;
++                plan.rows.push_back(alt);
++                plan.spec_drafts[layout.journal_alt] = req.alt_token;
++                plan.slots[slot_index].token_count = count + lfk::kExtraRows;
++            }
+             continue;
+         }
+         if (!slot.kind) plan.slots[slot_index].draft_source = 0;
+diff -ruN orig/runtime/src/forward.cpp scratch/kernels/runtime/src/forward.cpp
+--- a/runtime/src/forward.cpp	2026-12-30 07:02:37.147872551 +0000
++++ b/runtime/src/forward.cpp	2026-12-30 11:36:40.663585552 +0000
+@@ -1,6 +1,7 @@
+ #include "runtime_internal.hpp"
+ #include "dist_index.hpp"
+ #include "engram_allgather.hpp"
++#include "spec_leaf_fork.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+@@ -2774,6 +2775,14 @@
+         rows = uint32_t(plan.rows.size());
+         if (!rows || rows > uint32_t(kMaxRows)) return HM_ENGINE_E_PROTOCOL;
+     }
++    // X08: a two-leaf verify plan needs the tail bank slot, the fork key
++    // selector, the production tree mask, a keep-set rollback, the fork head
++    // walk and the proposer-side freeze. None of them exists yet, so refuse the
++    // plan outright. Fail closed: never approximate, never silently fall back
++    // to the linear plan, never leave a rank disagreeing with rank 0.
++    if (lfk::gate_enabled(plan.flags, plan.tree_lo, plan.tree_hi) &&
++        !lfk::DeviceGaps::complete())
++        return HM_ENGINE_E_PROTOCOL;
+     /* Resolve active sequences and cancel slots in deterministic plan order. */
+     for (const auto &sm : plan.slots) {
+         if (sm.deferred) return HM_ENGINE_E_PROTOCOL;
+diff -ruN orig/runtime/src/runtime_internal.hpp scratch/kernels/runtime/src/runtime_internal.hpp
+--- a/runtime/src/runtime_internal.hpp	2026-12-30 07:02:37.147910563 +0000
++++ b/runtime/src/runtime_internal.hpp	2026-12-30 11:35:50.134781158 +0000
+@@ -686,6 +686,11 @@
+     unsigned available_drafts() const { return offer.count ? offer.count : pending_draft_count; }
+     uint32_t pending_draft_count = 0;
+     uint32_t pending_drafts[kSpecCompMaxRows] = {};
++    // X08: one frozen alternative leaf token for the two-leaf verify. Filled by
++    // the proposer in the same pass that freezes pending_drafts, so it is causal
++    // with respect to every target output. Cleared on commit.
++    uint32_t pending_alt_token = 0;
++    bool pending_alt_valid = false;
+     bool pending_q_deterministic = false;
+     std::vector<double> pending_q_probs; /* K * kVocab draft distributions */
+     struct ShardedQDraft {
+diff -ruN orig/runtime/src/spec_leaf_fork.cpp scratch/kernels/runtime/src/spec_leaf_fork.cpp
+--- a/runtime/src/spec_leaf_fork.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/runtime/src/spec_leaf_fork.cpp	2026-12-30 11:41:50.959438352 +0000
+@@ -0,0 +1,246 @@
++// spec_leaf_fork.cpp — host implementation of the opt-in two-leaf verify plan.
++// Pure host C++: no HIP include, no device call, no change to any existing
++// function. Added to runtime/CMakeLists.txt SOURCES.
++#include "spec_leaf_fork.hpp"
++
++namespace hmrt::lfk {
++
++ForkError validate_fork(const ForkRequest &in, const ForkLayout &l) {
++    if (!spec_greedy(in.sp)) return ForkError::NotGreedy;
++    if (in.rows < 2u || !in.drafts) return ForkError::BadDepth;
++    if (in.rows + kExtraRows > kMaxForkRows) return ForkError::TooManyRows;
++    if (in.fork_depth != in.rows - 2u) return ForkError::BadDepth;
++    if (in.anchor_token >= uint32_t(kVocab) || in.alt_token >= uint32_t(kVocab))
++        return ForkError::BadToken;
++    for (uint32_t i = 0; i + 1u < in.rows; ++i)
++        if (in.drafts[i] >= uint32_t(kVocab)) return ForkError::BadToken;
++    if (in.alt_token == in.drafts[in.rows - 2u]) return ForkError::SameAsPrimary;
++    const ForkLayout want = fork_layout(in.start_pos, in.rows, in.row_base);
++    if (!(l.ring_rows == want.ring_rows && l.rows == want.rows && l.fork_row == want.fork_row &&
++          l.primary_leaf_row == want.primary_leaf_row && l.alt_row == want.alt_row &&
++          l.alt_pos == want.alt_pos && l.journal_alt == want.journal_alt))
++        return ForkError::BadState;
++    // The bonus token of either leaf sits one position past the alternative row.
++    if (uint64_t(l.alt_pos) + 1u > uint64_t(HM_CONTEXT_MAX)) return ForkError::ContextLimit;
++    // compress_ratio is 2 on layers 2..19. An odd alternative position completes
++    // the pair that also contains the sibling, so the sibling's compressed KV
++    // would already be a finished group the alternative row must not read.
++    if (l.alt_pos & 1u) return ForkError::OddAltPosition;
++    if (in.prefix_capture_in_run) return ForkError::PrefixCapture;
++    if (in.max_tokens && in.emitted >= in.max_tokens) return ForkError::BadState;
++    return ForkError::Ok;
++}
++
++ForkError plan_fork(const ForkRequest &in, ForkLayout &out) {
++    out = fork_layout(in.start_pos, in.rows, in.row_base);
++    const ForkError pre = validate_fork(in, out);
++    if (pre != ForkError::Ok) return pre;
++    // Never enable a half-built path. The enumerated device hooks must exist
++    // before any fork plan can reach the device.
++    if (!DeviceGaps::complete()) return ForkError::DeviceIncomplete;
++    return ForkError::Ok;
++}
++
++bool materialize_rows(const ForkRequest &in, const ForkLayout &l, RowPlan *rows,
++                      uint32_t *journal, uint32_t journal_size) {
++    if (!rows || !journal || !in.drafts) return false;
++    if (journal_size < l.journal_alt + 1u) return false;
++    // Rows 0..V-1: byte-identical to the unmodified production verify planner
++    // (engine.cpp:1880-1896).
++    for (uint32_t k = 0; k < l.ring_rows; ++k) {
++        RowPlan rp{};
++        rp.seq_id = in.seq_id;
++        rp.abs_pos = in.start_pos + k;
++        rp.token_id = k == 0 ? in.anchor_token : in.drafts[k - 1u];
++        rp.kind = 0;
++        rp.slot_index = in.slot_index;
++        rp.image_embed_row = UINT32_MAX;
++        rp.flags = 1u | 2u;
++        rows[k] = rp;
++    }
++    // Row V: the frozen alternative leaf at the primary leaf's own position.
++    RowPlan alt{};
++    alt.seq_id = in.seq_id;
++    alt.abs_pos = l.alt_pos;
++    alt.token_id = in.alt_token;
++    alt.kind = 0;
++    alt.slot_index = in.slot_index;
++    alt.image_embed_row = UINT32_MAX;
++    alt.flags = 1u | 2u;
++    rows[l.alt_row] = alt;
++    // Journal: row j (j >= 1) is keyed to word base + j - 1 (engine.cpp:1581).
++    for (uint32_t j = 1; j < l.ring_rows; ++j) journal[in.row_base + j - 1u] = rows[j].token_id;
++    journal[l.journal_alt] = in.alt_token;
++    return true;
++}
++
++bool fork_plan_consistent(const StepPlan &plan, uint32_t slot_index) {
++    if (slot_index >= plan.slots.size()) return false;
++    const auto &slot = plan.slots[slot_index];
++    if (slot.kind || slot.token_count < 2u) return false;
++    // Locate the slot's contiguous row range and reject an interleaved layout.
++    uint32_t first = UINT32_MAX, count = 0;
++    for (uint32_t r = 0; r < plan.rows.size(); ++r) {
++        if (plan.rows[r].slot_index != slot_index) continue;
++        if (first == UINT32_MAX) first = r;
++        else if (r != first + count) return false;
++        ++count;
++    }
++    if (first == UINT32_MAX || count != slot.token_count) return false;
++    const uint32_t v = count - kExtraRows;
++    if (v < 2u || v + kExtraRows > kMaxForkRows) return false;
++    const ForkLayout l = fork_layout(slot.pos, v, first);
++    for (uint32_t j = 0; j < count; ++j) {
++        const auto &row = plan.rows[first + j];
++        if (row.seq_id != slot.seq_id || row.slot_index != slot_index || row.kind ||
++            row.flags != 3u || row.token_id >= uint32_t(kVocab))
++            return false;
++        const uint32_t want_pos = j < v ? slot.pos + j : l.alt_pos;
++        if (row.abs_pos != want_pos) return false;
++        if (j && row.token_id != plan.spec_drafts[first + j - 1u]) return false;
++    }
++    if (plan.rows[first + l.alt_row].token_id == plan.rows[first + l.primary_leaf_row].token_id)
++        return false;
++    // Same parity rule as validate_fork: an odd alternative position completes
++    // the cr=2 pair that also contains the sibling.
++    if (l.alt_pos & 1u) return false;
++    // No other slot may claim this sequence, and no other slot's rows may carry
++    // this slot's sequence id.
++    for (uint32_t s = 0; s < plan.slots.size(); ++s) {
++        if (s == slot_index) continue;
++        if (plan.slots[s].seq_id == slot.seq_id) return false;
++        for (uint32_t r = 0; r < plan.rows.size(); ++r)
++            if (plan.rows[r].slot_index == s && plan.rows[r].seq_id == slot.seq_id) return false;
++    }
++    return true;
++}
++
++WalkResult walk_two_leaf(const ForkRequest &in, const ForkLayout &l, const uint32_t *target,
++                         uint32_t remaining, uint32_t eos) {
++    WalkResult out;
++    if (!target || !in.drafts || in.rows < 2u) return out;
++    if (l.rows != in.rows + kExtraRows || l.fork_row != in.rows - 2u ||
++        l.primary_leaf_row != in.rows - 1u || l.alt_row != in.rows ||
++        l.alt_pos != in.start_pos + in.rows - 1u)
++        return out;
++    if (!remaining) return out;
++    uint32_t emitted = 0, accepted = 0;
++    auto finish = [&](StopReason reason, bool eos_hit) {
++        out.reason = reason;
++        out.emitted_count = emitted;
++        out.kept_depths = emitted;
++        out.accepted_drafts = accepted;
++        out.eos = eos_hit;
++        return out;
++    };
++    auto emit = [&](uint32_t tok) -> bool {
++        if (emitted >= remaining || emitted >= kMaxForkRows) return false;
++        out.emitted_tokens[emitted++] = tok;
++        return true;
++    };
++    // Row r predicts position start_pos + r + 1, whose production draft is
++    // drafts[r]. The fork row predicts a position that carries two candidate
++    // rows, so it is compared against both.
++    for (uint32_t r = 0; r <= l.fork_row; ++r) {
++        if (emitted >= remaining || emitted >= kMaxForkRows)
++            return finish(StopReason::MaxTokens, false);
++        const uint32_t tok = target[r];
++        if (tok >= uint32_t(kVocab)) return WalkResult{};
++        if (!emit(tok)) return finish(StopReason::MaxTokens, false);
++        if (eos && tok == eos) return finish(StopReason::Eos, true);
++        if (r < l.fork_row) {
++            if (tok != in.drafts[r]) return finish(StopReason::Mismatch, false);
++            ++accepted;
++            continue;
++        }
++        if (tok == in.drafts[l.fork_row]) out.branch = 0;
++        else if (tok == in.alt_token) out.branch = 1;
++        else return finish(StopReason::Mismatch, false);
++        ++accepted;
++    }
++    const uint32_t leaf = out.branch == 0 ? l.primary_leaf_row : l.alt_row;
++    const uint32_t bonus = target[leaf];
++    if (bonus >= uint32_t(kVocab)) return WalkResult{};
++    if (emitted >= remaining || emitted >= kMaxForkRows)
++        return finish(StopReason::MaxTokens, false);
++    emit(bonus);
++    const bool eos_hit = eos && bonus == eos;
++    return finish(eos_hit ? StopReason::Eos : StopReason::Bonus, eos_hit);
++}
++
++CommitMap commit_map(const ForkRequest &in, const ForkLayout &l, const WalkResult &w) {
++    CommitMap m;
++    m.rows = l.rows;
++    m.ring_rows = l.ring_rows;
++    if (w.reason == StopReason::Invalid || !w.kept_depths ||
++        w.kept_depths != w.emitted_count || w.kept_depths > l.rows || !in.drafts)
++        return CommitMap{};
++    m.kept_depths = w.kept_depths;
++    m.branch = w.branch;
++    m.alt_committed = w.branch == 1u;
++    // Depth d maps to row d for d <= V-2, and to the taken leaf at depth V-1.
++    for (uint32_t d = 0; d < w.kept_depths; ++d) {
++        uint32_t row;
++        if (d <= l.fork_row) row = d;
++        else if (d == l.primary_leaf_row)
++            row = w.branch == 1u ? l.alt_row : l.primary_leaf_row;
++        else return CommitMap{};
++        m.keep_rows[d] = uint16_t(row);
++        m.keep[row] = 1;
++        m.replay_rows[m.replay_count++] = uint16_t(row);
++    }
++    m.predecessor_row = m.keep_rows[w.kept_depths - 1u];
++    m.predecessor_pos = in.start_pos + w.kept_depths - 1u;
++    for (uint32_t r = 0; r < l.rows; ++r)
++        if (!m.keep[r]) m.rollback_rows[m.rollback_count++] = uint16_t(r);
++    // Only rows 0..V-1 ever reach the position-addressed window ring. The
++    // rejected ring span is the complement of the kept ring prefix.
++    uint32_t kept_ring = 0;
++    while (kept_ring < l.ring_rows && m.keep[kept_ring]) ++kept_ring;
++    m.ring_restore_start = kept_ring;
++    m.ring_restore_rows = l.ring_rows - kept_ring;
++    m.ring_restore_packed = in.row_base + kept_ring;
++    return m;
++}
++
++bool verify_commit_map(const ForkRequest &in, const ForkLayout &l, const CommitMap &m) {
++    if (!in.drafts || !m.rows || m.rows != l.rows || m.ring_rows != l.ring_rows) return false;
++    if (!m.kept_depths || m.kept_depths > l.rows) return false;
++    if (m.replay_count != m.kept_depths) return false;
++    if (m.predecessor_row != m.keep_rows[m.kept_depths - 1u]) return false;
++    if (m.predecessor_pos != in.start_pos + m.kept_depths - 1u) return false;
++    uint32_t kept = 0, rejected = 0;
++    for (uint32_t r = 0; r < l.rows; ++r) {
++        if (m.keep[r]) ++kept;
++        else ++rejected;
++    }
++    if (kept != m.kept_depths || rejected != m.rollback_count) return false;
++    for (uint32_t i = 0; i < m.rollback_count; ++i) {
++        const uint32_t r = m.rollback_rows[i];
++        if (r >= l.rows || m.keep[r]) return false;
++    }
++    for (uint32_t d = 0; d < m.kept_depths; ++d) {
++        const uint32_t r = m.keep_rows[d];
++        if (r >= l.rows || !m.keep[r] || m.replay_rows[d] != uint16_t(r)) return false;
++        if (d <= l.fork_row && r != d) return false;
++        if (d == l.primary_leaf_row && r != (m.branch == 1u ? l.alt_row : l.primary_leaf_row))
++            return false;
++    }
++    // A two-leaf plan can never keep both leaves, and can never keep the
++    // sibling of a committed alternative.
++    if (m.keep[l.primary_leaf_row] && m.keep[l.alt_row]) return false;
++    if (m.branch == 1u && m.keep[l.primary_leaf_row]) return false;
++    if (m.branch == 0u && m.keep[l.alt_row]) return false;
++    if (m.branch >= 2u && (m.keep[l.primary_leaf_row] || m.keep[l.alt_row])) return false;
++    // The ring restore span must cover exactly the rejected ring rows.
++    if (m.ring_restore_start > l.ring_rows) return false;
++    if (m.ring_restore_rows != l.ring_rows - m.ring_restore_start) return false;
++    if (m.ring_restore_packed != in.row_base + m.ring_restore_start) return false;
++    for (uint32_t r = 0; r < l.ring_rows; ++r) {
++        const bool restored = r >= m.ring_restore_start;
++        if (restored == m.keep[r]) return false;
++    }
++    return true;
++}
++
++} // namespace hmrt::lfk
+diff -ruN orig/runtime/src/spec_leaf_fork.hpp scratch/kernels/runtime/src/spec_leaf_fork.hpp
+--- a/runtime/src/spec_leaf_fork.hpp	1970-01-01 00:00:00.000000000 +0000
++++ b/runtime/src/spec_leaf_fork.hpp	2026-12-30 11:38:32.741265641 +0000
+@@ -0,0 +1,310 @@
++// spec_leaf_fork.hpp — opt-in two-leaf speculative verify: one extra frozen
++// alternative row at the same absolute position as the primary leaf.
++//
++// Host only. No device calls, no HIP, no change to any existing function.
++// Every new symbol is additive; production call sites are new gated branches.
++//
++// Why this exists. A greedy verify forward whose last draft position is
++// rejected emits V-1 tokens and needs a second full target pass to progress.
++// One extra row carrying a frozen alternative token at that position scores
++// both continuations of the fork row in the same pass: same total rows, one
++// fewer full weight read. See PLAN.md for the cost model and the gaps.
++//
++// Contract.
++//   rows 0 .. V-1   unchanged production rows, abs_pos = start_pos + k,
++//                   token = (k==0 ? anchor : drafts[k-1]), flags = 1u|2u
++//   row  V          alternative leaf, abs_pos = start_pos + V - 1 (the SAME
++//                   position as the primary leaf row V-1), token = alt,
++//                   flags = 1u|2u, parent row = V-2
++//   fork row        V-2: its logits predict position start_pos + V - 1
++// Shape is a pure function of (start_pos, V); it never depends on token
++// values or on any target outcome.
++//
++// Ancestry of the alternative row: the committed prefix below start_pos
++// (untouched), plan rows 0 .. V-2 (all strictly below its own position), and
++// its own KV held in a tail bank slot. Its sibling row V-1 is never an
++// ancestor: the newest window column is redirected to the tail slot, and any
++// compressed group that contains the alternative position is dropped.
++//
++// Wire. The alternative token travels in the existing per-row journal word
++// plan.spec_drafts[base + V - 1] (engine.cpp:1581 already keys row j to
++// journal word base+j-1). The opt-in gate travels in the existing, currently
++// unused tree_mask_lo/hi words (halomesh_engine.h:70, engine.cpp:1513/1610).
++// No ABI change and no new wire word.
++#ifndef HM_SPEC_LEAF_FORK_HPP
++#define HM_SPEC_LEAF_FORK_HPP
++
++#include "runtime_internal.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <span>
++
++namespace hmrt::lfk {
++
++/* ------------------------------- gate ----------------------------------- */
++// batch.flags bit2 already means "tree mask valid" (halomesh_engine.h:66).
++inline constexpr uint32_t kGateFlag = 4u;
++inline constexpr uint32_t kGateMagic = 0xAu;   /* tree_mask_lo bits 0..3   */
++inline constexpr uint32_t kGateDepthShift = 4; /* bits 4..7  fork depth    */
++inline constexpr uint32_t kGateRowsShift = 8;  /* bits 8..11 extra rows    */
++inline constexpr uint32_t kGateDepthMask = 0xFu;
++inline constexpr uint32_t kGateRowsMask = 0xFu;
++inline constexpr uint32_t kGateReserved = 0xFFFFF000u; /* bits 12..31 zero  */
++
++inline bool gate_enabled(uint32_t batch_flags, uint32_t tree_lo, uint32_t tree_hi) {
++    if (!(batch_flags & kGateFlag)) return false;
++    if (tree_hi != 0u) return false;
++    if ((tree_lo & kGateReserved) != 0u) return false;
++    if ((tree_lo & 0xFu) != kGateMagic) return false;
++    return ((tree_lo >> kGateRowsShift) & kGateRowsMask) == 1u;
++}
++inline uint32_t gate_fork_depth(uint32_t tree_lo) {
++    return (tree_lo >> kGateDepthShift) & kGateDepthMask;
++}
++inline uint32_t gate_encode(uint32_t fork_depth) {
++    return kGateMagic | ((fork_depth & kGateDepthMask) << kGateDepthShift) |
++           (1u << kGateRowsShift);
++}
++
++/* ------------------------------ limits ---------------------------------- */
++// hm_sparse_mla rejects a tree mask when p.m > 16 or p.n - p.tree_start > 16
++// (hip/attention.hip:385-387). The two-leaf verify therefore stays short.
++inline constexpr uint32_t kMaxForkRows = 16;
++inline constexpr uint32_t kExtraRows = 1;
++// compress_ratio(layer) is 2 on layers 2..19 and 1 on layers 20..39
++// (runtime_internal.hpp). A compressed group covers positions [g*cr, g*cr+cr-1].
++inline constexpr uint32_t kCrPair = 2;
++inline constexpr uint32_t kCrSingle = 1;
++
++enum class ForkError : uint8_t {
++    Ok = 0,
++    GateOff,          /* no opt-in: caller must use the unmodified path     */
++    BadGate,          /* opt-in word malformed                              */
++    NotGreedy,        /* token-match walk is exact for greedy only          */
++    TooManyRows,      /* V + 1 > kMaxForkRows                               */
++    BadDepth,         /* fork depth is not V - 2                            */
++    BadToken,         /* alt token out of vocabulary                        */
++    SameAsPrimary,    /* alt equals the primary leaf token                  */
++    ContextLimit,     /* alt position would exceed HM_CONTEXT_MAX           */
++    OddAltPosition,   /* cr=2 pair containing the alt position is completed */
++    PrefixCapture,    /* a prefix capture ends inside the run               */
++    DeviceIncomplete, /* a device hook in device_gaps() is still missing    */
++    BadState,         /* caller state does not match the request            */
++};
++
++inline const char *fork_error_name(ForkError e) {
++    switch (e) {
++    case ForkError::Ok: return "Ok";
++    case ForkError::GateOff: return "GateOff";
++    case ForkError::BadGate: return "BadGate";
++    case ForkError::NotGreedy: return "NotGreedy";
++    case ForkError::TooManyRows: return "TooManyRows";
++    case ForkError::BadDepth: return "BadDepth";
++    case ForkError::BadToken: return "BadToken";
++    case ForkError::SameAsPrimary: return "SameAsPrimary";
++    case ForkError::ContextLimit: return "ContextLimit";
++    case ForkError::OddAltPosition: return "OddAltPosition";
++    case ForkError::PrefixCapture: return "PrefixCapture";
++    case ForkError::DeviceIncomplete: return "DeviceIncomplete";
++    case ForkError::BadState: return "BadState";
++    }
++    return "?";
++}
++
++/* --------------------------- request and layout -------------------------- */
++struct ForkRequest {
++    uint32_t seq_id = 0;
++    uint32_t slot_index = 0;
++    uint32_t start_pos = 0;      /* SeqState::processed at plan anchor      */
++    uint32_t emitted = 0;        /* SeqState::emitted at plan anchor        */
++    uint32_t max_tokens = 0;     /* SampleParams::max_tokens, 0 = unlimited */
++    uint32_t rows = 0;           /* V production verify rows                */
++    uint32_t anchor_token = 0;   /* row 0 token                             */
++    const uint32_t *drafts = nullptr; /* V - 1 pending drafts               */
++    uint32_t alt_token = 0;
++    uint32_t fork_depth = 0;     /* must equal V - 2                        */
++    uint32_t row_base = 0;       /* first plan row of this slot             */
++    SampleParams sp{};
++    bool prefix_capture_in_run = false;
++};
++
++// Pure function of (start_pos, V). Never depends on tokens or target output.
++struct ForkLayout {
++    uint32_t rows = 0;              /* V + 1 plan rows                        */
++    uint32_t ring_rows = 0;         /* V rows that own an absolute position   */
++    uint32_t fork_row = 0;          /* V - 2                                 */
++    uint32_t primary_leaf_row = 0;  /* V - 1                                 */
++    uint32_t alt_row = 0;           /* V                                     */
++    uint32_t alt_pos = 0;           /* start_pos + V - 1                     */
++    uint32_t journal_alt = 0;       /* row_base + V - 1                      */
++    uint32_t tail_index = 0;        /* bank index of the alt row's window KV */
++    uint32_t tail_group_index = 0;  /* bank index of the alt row's latent    */
++    uint32_t tree_start = 0;        /* == tail_index                         */
++    bool operator==(const ForkLayout &) const = default;
++};
++
++// The tail slot is the bank row just past the window and compressed-group
++// keys, so it is bound by the attention layer, not by the planner. Planning and
++// validation never depend on it.
++inline void fork_bind_bank(ForkLayout &l, uint32_t win_span, uint32_t n_run) {
++    l.tail_index = win_span + n_run;
++    l.tail_group_index = l.tail_index + 1u;
++    l.tree_start = l.tail_index;
++}
++
++inline ForkLayout fork_layout(uint32_t start_pos, uint32_t v, uint32_t row_base) {
++    ForkLayout l;
++    l.rows = v + kExtraRows;
++    l.ring_rows = v;
++    l.fork_row = v - 2u;
++    l.primary_leaf_row = v - 1u;
++    l.alt_row = v;
++    l.alt_pos = start_pos + v - 1u;
++    l.journal_alt = row_base + v - 1u;
++    return l;
++}
++
++/* ------------------------------- device gaps ----------------------------- */
++// The device-side work this lane does NOT implement. plan_fork refuses to
++// return Ok while any of these is outstanding, so no incomplete path can be
++// enabled even by an explicit opt-in.
++struct DeviceGaps {
++    static constexpr bool ring_excludes_alt_row = false;   /* window_ring_update / ring_update_and_shared_indices must write ring_rows, not rows */
++    static constexpr bool bank_tail_slot = false;          /* attention_kv_build_direct must append the alt row's packed window KV */
++    static constexpr bool group_tail_slot = false;         /* the alt row's own latent needs a tail slot on cr == 1 layers */
++    static constexpr bool fork_selector_in_kernels = false;/* k_shared_kv_indices / k_ring_update_and_shared_indices must call fork_key_index */
++    static constexpr bool tree_mask_plumbed = false;       /* do_attention_layer must set pa.tree / pa.tree_start */
++    static constexpr bool compressor_excludes_alt_row = false; /* gcount / compression_step / hm_kv_pack_pages must skip the alt row */
++    static constexpr bool keep_set_rollback = false;       /* window_restore_span, compression_step replay, SpecPages::rollback, eng_hist_rollback, save_predecessor must take a keep-set */
++    static constexpr bool alt_commit_writeback = false;    /* committing the alt branch must rewrite ring row V-1 and the alt group */
++    static constexpr bool head_walk_fork = false;          /* greedy_verify_picks must use walk_two_leaf */
++    static constexpr bool proposer_freeze = false;         /* the drafter must fill SeqState::pending_alt_* before planning */
++    static constexpr bool complete() {
++        return ring_excludes_alt_row && bank_tail_slot && group_tail_slot &&
++               fork_selector_in_kernels && tree_mask_plumbed && compressor_excludes_alt_row &&
++               keep_set_rollback && alt_commit_writeback && head_walk_fork && proposer_freeze;
++    }
++};
++static_assert(!DeviceGaps::complete(), "close the enumerated device gaps before enabling");
++
++ForkError plan_fork(const ForkRequest &in, ForkLayout &out);
++ForkError validate_fork(const ForkRequest &in, const ForkLayout &l);
++// Writes rows + the journal words for this slot. Row 0..V-1 are byte-identical
++// to the unmodified production planner output; row V is the alternative leaf.
++bool materialize_rows(const ForkRequest &in, const ForkLayout &l, RowPlan *rows,
++                      uint32_t *journal, uint32_t journal_size);
++
++// Cross-slot consistency of a fork inside a full StepPlan. The per-row journal
++// plan.spec_drafts is a flat array indexed by absolute plan row, so a wrong
++// row_base silently writes one slot's alternative token into another slot's
++// journal word. This rejects that, plus a mislabelled alternative row, a
++// non-contiguous slot layout, and two slots claiming the same sequence.
++bool fork_plan_consistent(const StepPlan &plan, uint32_t slot_index);
++
++/* --------------------------- ancestry / selection ------------------------ */
++// Ancestry-aware replacement for ops::shared_kv_index on the alternative row.
++// Production rows call ops::shared_kv_index unchanged and never see the tail
++// slot, because the tail index is >= win_span + n_run for every production row.
++//
++// For the alternative row this returns exactly the production key set with two
++// redirections, and never a key that belongs to its sibling:
++//   * the window column whose absolute position is alt_pos resolves to
++//     tail_index (its own window KV) instead of the sibling's ring slot;
++//   * the compressed group covering alt_pos resolves to tail_group_index (its
++//     own latent) instead of the sibling's group. Only cr == 1 layers can reach
++//     this, because with cr == 2 and an even alt_pos the pair is still open and
++//     production never offers the group.
++// Nothing else changes, so the alternative row's context is the committed
++// prefix plus plan rows 0..V-2 plus its own window KV and its own latent, and
++// never its sibling. That is exactly the context a one-row decode forward would
++// build for the same token at the same position.
++#if defined(__HIP__)
++__attribute__((host, device))
++#endif
++inline int32_t fork_key_index(uint32_t pos, uint32_t col, uint32_t w_start, uint32_t win_span,
++                              uint32_t cr, const uint32_t *picks, const int32_t *unpacked,
++                              bool alt_row, uint32_t alt_pos, uint32_t tail_index,
++                              uint32_t tail_group_index) {
++    const uint32_t lo = pos >= kWindow - 1u ? pos - (kWindow - 1u) : 0;
++    const uint32_t count = pos + 1u - lo;
++    if (col < count) {
++        if (alt_row && lo + col == alt_pos) return int32_t(tail_index);
++        return int32_t(lo - w_start + col);
++    }
++    const uint32_t t = col - count;
++    const uint32_t available = cr ? (pos + 1u) / cr : 0u;
++    if (t >= uint32_t(kIndexTopK) || t >= available) return -1;
++    const uint32_t group = picks ? picks[t] : t;
++    if (group >= available) return -1;
++    if (alt_row && cr && alt_pos / cr == group) return int32_t(tail_group_index);
++    return unpacked[win_span + group];
++}
++
++// Production tree mask: bit j permits key tree_start + j. tree_start is the
++// first tail slot, so bit 0 is the alternative row's own window KV and bit 1 is
++// its own latent. Every other row gets an all-zero word, which
++// hm::attention_index (hip/pages.hpp:56) turns into -1, so no production row can
++// ever resolve a tail key. The caller must set pa.n = tail_group_index + 1,
++// which keeps p.n - p.tree_start == 2, inside the kernel's limit of 16.
++inline void fork_tree_mask(const ForkLayout &l, uint32_t m, uint16_t *tree) {
++    for (uint32_t r = 0; r < m; ++r) tree[r] = 0;
++    if (l.alt_row < m) tree[l.alt_row] = 0b11u;
++}
++
++/* -------------------------------- walk ----------------------------------- */
++enum class StopReason : uint8_t {
++    Bonus = 0,     /* every draft on the taken path accepted; leaf bonus emitted */
++    Mismatch = 1,  /* target disagreed with both branches; corrected token emitted */
++    Eos = 2,
++    MaxTokens = 3,
++    Invalid = 4,
++};
++
++struct WalkResult {
++    StopReason reason = StopReason::Invalid;
++    uint32_t emitted_count = 0;
++    std::array<uint32_t, kMaxForkRows> emitted_tokens{};
++    uint32_t branch = UINT32_MAX;  /* 0 primary, 1 alternative               */
++    uint32_t accepted_drafts = 0;
++    uint32_t kept_depths = 0;      /* == emitted_count                      */
++    bool eos = false;
++};
++
++// target[r] is the greedy argmax of plan row r, which predicts position
++// start_pos + r + 1. Greedy only: a token-match walk over a fork is not exact
++// for a general q distribution, because acceptance of a branch child needs a
++// joint proposal over both children.
++WalkResult walk_two_leaf(const ForkRequest &in, const ForkLayout &l, const uint32_t *target,
++                         uint32_t remaining, uint32_t eos);
++
++/* ------------------------------ commit map ------------------------------- */
++struct CommitMap {
++    uint32_t rows = 0;
++    uint32_t ring_rows = 0;
++    uint32_t kept_depths = 0;
++    uint32_t branch = UINT32_MAX;
++    std::array<uint8_t, kMaxForkRows> keep{};        /* per plan row          */
++    std::array<uint16_t, kMaxForkRows> keep_rows{};  /* accepted path, depth  */
++    std::array<uint16_t, kMaxForkRows> replay_rows{};/* compressor / hist     */
++    uint32_t replay_count = 0;
++    std::array<uint16_t, kMaxForkRows> rollback_rows{};
++    uint32_t rollback_count = 0;
++    // Production restores a contiguous rejected suffix starting at valid_rows.
++    // With a fork the rejected ring rows are not a suffix of the plan layout,
++    // so the span is stated explicitly.
++    uint32_t ring_restore_start = 0;
++    uint32_t ring_restore_rows = 0;
++    uint32_t ring_restore_packed = 0;
++    uint16_t predecessor_row = 0;
++    uint32_t predecessor_pos = 0;
++    bool alt_committed = false;  /* the alternative branch must be written back */
++};
++
++CommitMap commit_map(const ForkRequest &in, const ForkLayout &l, const WalkResult &w);
++bool verify_commit_map(const ForkRequest &in, const ForkLayout &l, const CommitMap &m);
++
++} // namespace hmrt::lfk
++
++#endif // HM_SPEC_LEAF_FORK_HPP

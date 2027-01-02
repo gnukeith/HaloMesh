@@ -1,0 +1,391 @@
+diff --git a/kernels/hip/index.hip b/kernels/hip/index.hip
+index 2f78142..b414c5e 100644
+--- a/kernels/hip/index.hip
++++ b/kernels/hip/index.hip
+@@ -621,8 +621,14 @@ static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *m
+         // non-cooperative kernels so concurrent HIP streams (DualPipe prefill)
+         // can never deadlock the gfx1151 cooperative queue against LDS-heavy
+         // kernels. Streaming select_local<512, 0> wins up to 40K or when rows
+-        // already fill the WGPs; tiled select_pass wins for small-batch >= 64K.
+-        if (combined && (p.n <= 40960u || 2u * p.m >= HM_TARGET_WGPS)) {
++        // fill enough WGPs to avoid single-WGP bottlenecks: >=40% WGPs (M>=4)
++        // through 65K+512, >=60% WGPs (M>=6) through 131K+512, and >=100% WGPs
++        // (M>=10) at any context length.
++        if (combined &&
++            (p.n <= 40960u ||
++             (p.n <= 65536u + HM_TOP_TOKENS && 5u * p.m >= HM_TARGET_WGPS) ||
++             (p.n <= 131072u + HM_TOP_TOKENS && 10u * p.m >= 3u * HM_TARGET_WGPS) ||
++             2u * p.m >= HM_TARGET_WGPS)) {
+             Selection s{p, p.n, 0, 0, HM_TOP_TOKENS, maxima};
+             dim3 rows(2, p.m);
+             if (p.n <= 4096)
+diff --git a/kernels/runtime/src/dspine2.cpp b/kernels/runtime/src/dspine2.cpp
+index 10cd57e..635b96f 100644
+--- a/kernels/runtime/src/dspine2.cpp
++++ b/kernels/runtime/src/dspine2.cpp
+@@ -1432,23 +1432,58 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+ 
+     if (eff_max_count <= 1u || !active_mask) return HM_ENGINE_OK;
+ 
++    if (eff_max_count > kDspine2Block) return HM_ENGINE_E_PROTOCOL;
+     const size_t tail_id_count = size_t(eff_max_count - 1u) * bs * k_cand;
+     if (e.dspine2_step_ids.size() < tail_id_count) e.dspine2_step_ids.resize(tail_id_count);
+     if (e.dspine2_step_scores.size() < size_t(bs) * k_cand)
+         e.dspine2_step_scores.resize(size_t(bs) * k_cand);
++    // Compact rank-owned candidate entries into pre-reserved dspine2_rank_ids
++    // (dead after Pass-1 merge) so every GPU wave scores a real owned row.
++    static_assert(kDspine2Pass1TopK <= 1024u && kDspine2Slots <= 16u);
++    constexpr uint32_t kMaxF32ReduceElems = uint32_t(kRdmaMaxPayload / 4u);
++    const bool compact_cand =
++        e.rdma_zero_copy && !e.pipe && bs <= kDspine2Slots && k_cand == kDspine2Pass1TopK &&
++        (((bs * k_cand) + 31u) & ~31u) <= kMaxF32ReduceElems &&
++        e.w.head_rows <= 65536u && e.w.head_off <= uint32_t(kVocab) &&
++        e.w.head_rows <= uint32_t(kVocab) - e.w.head_off;
++    std::array<uint32_t, kDspine2Block> step_compact_off{}, step_compact_cnt{};
++    std::array<bool, kDspine2Block> step_has_invalid{};
++    uint32_t compact_total = 0;
++    if (compact_cand && e.dspine2_rank_ids.size() < tail_id_count)
++        e.dspine2_rank_ids.resize(tail_id_count);
+     // Bulk-upload active tail candidate-ID rows once instead of separate H2D transfers.
+     for (uint32_t j = 1u; j < eff_max_count; ++j) {
++        step_compact_off[j - 1u] = compact_total;
+         for (uint32_t b = 0; b < bs; ++b) {
+             const size_t src_off = (size_t(b) * kDspine2Block + j) * k_cand;
+             const size_t dst_off = (size_t(j - 1u) * bs + b) * k_cand;
+-            std::memcpy(e.dspine2_step_ids.data() + dst_off, e.dspine2_merged_ids.data() + src_off,
+-                        k_cand * sizeof(uint32_t));
++            const uint32_t *ids = e.dspine2_merged_ids.data() + src_off;
++            std::memcpy(e.dspine2_step_ids.data() + dst_off, ids, k_cand * sizeof(uint32_t));
++            if (compact_cand && j < target_k[b]) {
++                for (uint32_t c = 0; c < k_cand; ++c) {
++                    const uint32_t gid = ids[c];
++                    if (gid >= uint32_t(kVocab)) {
++                        step_has_invalid[j - 1u] = true;
++                    } else if (gid >= e.w.head_off && gid < e.w.head_off + e.w.head_rows) {
++                        e.dspine2_rank_ids[compact_total++] =
++                            (gid - e.w.head_off) | (c << 16) | (b << 26);
++                    }
++                }
++            }
+         }
++        step_compact_cnt[j - 1u] = compact_total - step_compact_off[j - 1u];
+     }
+-    if (hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_step_ids.data(),
+-                       tail_id_count * sizeof(uint32_t), hipMemcpyHostToDevice, stream) !=
+-        hipSuccess)
++    if (compact_cand) {
++        if (compact_total &&
++            hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_rank_ids.data(),
++                           size_t(compact_total) * sizeof(uint32_t), hipMemcpyHostToDevice,
++                           stream) != hipSuccess)
++            return HM_ENGINE_E_HIP;
++    } else if (hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_step_ids.data(),
++                              tail_id_count * sizeof(uint32_t), hipMemcpyHostToDevice, stream) !=
++               hipSuccess) {
+         return HM_ENGINE_E_HIP;
++    }
+     uint16_t *act_buf = e.tmp_bf16;
+     uint16_t *h_corr = act_buf + size_t(bs) * local_inter;
+ 
+@@ -1484,9 +1519,29 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+         F32HostReduction score_red;
+         st = score_red.begin(e, bs * k_cand);
+         if (st != HM_ENGINE_OK) return st;
+-        st = ops::dspine2_cand_score_shard(e.w.head, h_corr, e.dspine2_cand_ids + step_id_off, bs,
+-                                           k_cand, e.w.head_off, e.w.head_rows,
+-                                           score_red.dest(e.dspine2_cand_vals));
++        if (compact_cand) {
++            if (!score_red.slot.tx) return HM_ENGINE_E_PROTOCOL;
++            float *tx = static_cast<float *>(score_red.slot.tx);
++            std::memset(tx, 0, size_t(bs) * k_cand * sizeof(float));
++            if (step_has_invalid[j - 1u]) {
++                const uint32_t *sids = e.dspine2_step_ids.data() + step_id_off;
++                for (uint32_t b = 0; b < bs; ++b) {
++                    if (j >= target_k[b]) continue;
++                    for (uint32_t c = 0; c < k_cand; ++c) {
++                        if (sids[size_t(b) * k_cand + c] >= uint32_t(kVocab))
++                            tx[size_t(b) * k_cand + c] = -INFINITY;
++                    }
++                }
++            }
++            std::atomic_thread_fence(std::memory_order_release);
++            st = ops::dspine2_cand_score_shard_compact(
++                e.w.head, h_corr, e.dspine2_cand_ids + step_compact_off[j - 1u],
++                step_compact_cnt[j - 1u], k_cand, e.w.head_rows, tx);
++        } else {
++            st = ops::dspine2_cand_score_shard(e.w.head, h_corr, e.dspine2_cand_ids + step_id_off,
++                                               bs, k_cand, e.w.head_off, e.w.head_rows,
++                                               score_red.dest(e.dspine2_cand_vals));
++        }
+         if (st != HM_ENGINE_OK) return st;
+         st = score_red.finish(e, e.dspine2_cand_vals, e.dspine2_step_scores.data());
+         if (st != HM_ENGINE_OK) return st;
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 9b79a63..0b5e913 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -249,6 +249,7 @@ void workspace_free(Engine &e) {
+     for (auto &graph : e.graphs) graph.reset();
+     e.graphs.clear();
+     std::fill_n(e.warmed,std::size(kDecodeRows),false);
++    std::fill_n(e.ffn_warmed,std::size(kDecodeRows),false);
+     e.decode = nullptr;
+     if (e.produced) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.produced)));
+     if (e.consumed) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.consumed)));
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index 73fa92a..9d29367 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1341,14 +1341,16 @@ bool replicated_decode(const ModelWeights &w) {
+     return true;
+ }
+ 
++static bool graph_eligible(const Engine &e, unsigned rows, std::span<const Run> runs) {
++    return e.hip_graphs && runs.size() == 1 && e.plan.slots.size() == 1 &&
++           !e.plan.slots.front().kind && !e.plan.n_image_rows &&
++           e.plan.spec_verify == (rows > 1) &&
++           !e.slot_seq[runs.front().seqslot]->captures.size && replicated_decode(e.w);
++}
++
+ static int graph_shape(const Engine &e, unsigned rows, std::span<const Run> runs) {
+-    if (!e.hip_graphs || runs.size() != 1 || e.plan.slots.size() != 1 ||
+-        e.plan.slots.front().kind || e.plan.n_image_rows || e.plan.spec_verify != (rows > 1) ||
+-        e.slot_seq[runs.front().seqslot]->captures.size) return -1;
+-    int shape = decode_shape(rows,runs.front().p0);
+-    if (shape < 0) return -1;
+-    if (!replicated_decode(e.w)) return -1;
+-    return shape;
++    if (!graph_eligible(e, rows, runs)) return -1;
++    return decode_shape(rows, runs.front().p0);
+ }
+ 
+ struct TargetBatch {
+@@ -1372,7 +1374,8 @@ struct TargetBatch {
+ // never swap an individual row. Lane-local scratch always starts at row zero,
+ // while persistent state, HC mixes and the output head retain step row indices.
+ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const YocoPlan &yoco,
+-        EngramPrefetch::Job &prefetch, int shape, int layer, bool ffn) {
++        EngramPrefetch::Job &prefetch, int shape, int layer, bool ffn,
++        bool long_ffn_graph = false) {
+     auto &w = e.weights();
+     auto &L = w.layers[layer];
+     auto ctx = ctx_of(e);
+@@ -1458,7 +1461,8 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                                             !e.pipe && batch.start && e.plan.slots.size() == 1);
+         };
+         hm_engine_status_t st;
+-        if (shape < 0) {
++        const int stage_shape = (long_ffn_graph && !ffn) ? -1 : shape;
++        if (stage_shape < 0) {
+             st = launch(nullptr);
+         } else {
+             // acquire waits for the previous post reader. No transport call,
+@@ -1472,8 +1476,11 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                 const auto &slot = reduction.slot;
+                 constexpr unsigned stride = std::size(kDecodeRows)*kLayers*2;
+                 if (slot.slot >= e.graphs.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
+-                auto &graph = e.graphs[slot.slot*stride + (shape*kLayers+layer)*2 + ffn];
+-                if (!e.warmed[shape]) {
++                auto &graph = e.graphs[slot.slot*stride + (stage_shape*kLayers+layer)*2 + ffn];
++                const bool is_warm = ffn
++                    ? (e.ffn_warmed[stage_shape] || e.warmed[stage_shape])
++                    : e.warmed[stage_shape];
++                if (!is_warm) {
+                     st = launch(&reduction);
+                 } else {
+                     if (!graph.exec) {
+@@ -1612,7 +1619,14 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     const bool dual = split_prefill(e,rows);
+     const auto parts = prompt_partition(e.plan,runs,rows,dual);
+     int shape = graph_shape(e,rows,runs);
+-    if (shape >= 0) {
++    // FFN/MoE stages are independent of pos, KV pages, and top-k indices, so
++    // non-CP HIP graphs can capture and replay all 40 FFN stages past 512 tokens.
++    bool long_ffn_graph = false;
++    if (shape < 0 && !e.cp_graph && graph_eligible(e,rows,runs)) {
++        shape = decode_row_shape(rows);
++        long_ffn_graph = shape >= 0;
++    }
++    if (shape >= 0 && !long_ffn_graph) {
+         const auto &run = runs.front();
+         auto &seq = *e.slot_seq[run.seqslot];
+         auto st = ensure_pages(e,seq,run.p0,rows);
+@@ -1634,10 +1648,10 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     TargetBatch batches[] = {{e,runs,0,parts.cut},{e,runs,parts.cut,rows-parts.cut}};
+     auto execute = [&] {
+         return schedule.execute([&](int layer, bool ffn, unsigned b) {
+-            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn);
++            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn,long_ffn_graph);
+         });
+     };
+-    if (shape >= 0 && e.cp_graph) {
++    if (shape >= 0 && !long_ffn_graph && e.cp_graph) {
+         if (!e.cp) return HM_ENGINE_E_PROTOCOL;
+         auto &cp = *e.cp;
+         auto &graph = cp.graphs[shape];
+@@ -1682,7 +1696,10 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     }
+     status = execute();
+     if (status != HM_ENGINE_OK) return status;
+-    if (shape >= 0) e.warmed[shape] = true;
++    if (shape >= 0) {
++        e.ffn_warmed[shape] = true;
++        if (!long_ffn_graph) e.warmed[shape] = true;
++    }
+     return drain_reduction(e);
+ }
+ 
+@@ -2348,9 +2365,25 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         }
+     }
+     if (rows == 0) return HM_ENGINE_OK;
+-    /* Device row metadata */
+-    std::array<uint32_t,kMaxRows> pos, tok, erow;
+-    std::array<uint8_t,kMaxRows> kind, valid;
++    /* Device row metadata: stage into disjoint pinned arg_host_buf tail when
++     * rows <= kAttnBatchRows so decode/verify avoid 5 pageable stack H2Ds. */
++    constexpr size_t kDecodeMetaOff = (sizeof(DecodeState) + 15u) & ~size_t(15u);
++    static_assert(sizeof(DecodeState) <= 128u);
++    static_assert(kDecodeMetaOff + size_t(kAttnBatchRows) * 14u <=
++                  size_t(kMaxRows) * 2u * sizeof(uint32_t));
++    std::array<uint32_t,kMaxRows> pos_stack, tok_stack, erow_stack;
++    std::array<uint8_t,kMaxRows> kind_stack, valid_stack;
++    const bool pinned_meta = e.arg_host_buf && rows <= kAttnBatchRows;
++    uint32_t *pos = pos_stack.data(), *tok = tok_stack.data(), *erow = erow_stack.data();
++    uint8_t *kind = kind_stack.data(), *valid = valid_stack.data();
++    if (pinned_meta) {
++        auto *meta_base = reinterpret_cast<uint8_t *>(e.arg_host_buf) + kDecodeMetaOff;
++        pos = reinterpret_cast<uint32_t *>(meta_base);
++        tok = pos + rows;
++        erow = tok + rows;
++        kind = reinterpret_cast<uint8_t *>(erow + rows);
++        valid = kind + rows;
++    }
+     for (uint32_t r = 0; r < rows; ++r) {
+         if (plan.rows[r].token_id >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
+         pos[r] = plan.rows[r].abs_pos;
+@@ -2360,11 +2393,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         valid[r] = plan.rows[r].kind == 0 ? 1 : 0;
+     }
+     auto stream = static_cast<hipStream_t>(e.stream);
+-    if (hipMemcpyAsync(e.row_pos_dev, pos.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_token_dev, tok.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_kind_dev, kind.data(), rows, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_embed_row_dev, erow.data(), size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.row_mask_dev, valid.data(), rows, hipMemcpyHostToDevice, stream) != hipSuccess)
++    if (hipMemcpyAsync(e.row_pos_dev, pos, size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_token_dev, tok, size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_kind_dev, kind, rows, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_embed_row_dev, erow, size_t(rows) * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
++        hipMemcpyAsync(e.row_mask_dev, valid, rows, hipMemcpyHostToDevice, stream) != hipSuccess)
+         return HM_ENGINE_E_HIP;
+ 
+     /* Engram n-gram hashes for layers 1 and 14 over the row stream. */
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 68fdac8..58318fb 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -984,12 +984,14 @@ private:
+ };
+ 
+ inline constexpr unsigned kDecodeRows[] = {1,6,8,12,16};
+-inline int decode_shape(unsigned rows, unsigned pos) {
+-    if (uint64_t(pos)+rows <= kIndexTopK)
+-        for (unsigned i = 0; i < std::size(kDecodeRows); ++i)
+-            if (rows == kDecodeRows[i]) return int(i);
++inline int decode_row_shape(unsigned rows) {
++    for (unsigned i = 0; i < std::size(kDecodeRows); ++i)
++        if (rows == kDecodeRows[i]) return int(i);
+     return -1;
+ }
++inline int decode_shape(unsigned rows, unsigned pos) {
++    return uint64_t(pos)+rows <= kIndexTopK ? decode_row_shape(rows) : -1;
++}
+ inline unsigned decode_width(unsigned cr) { return kWindow + (cr ? kIndexTopK/cr : 0); }
+ 
+ // One serialized stream owns the descriptor. Slot pointers and pair parity
+@@ -1293,6 +1295,7 @@ struct Engine {
+     DecodeState *decode = nullptr;
+     std::vector<DecodeGraph> graphs;
+     bool warmed[std::size(kDecodeRows)]{};
++    bool ffn_warmed[std::size(kDecodeRows)]{};
+     uint64_t last_rng_seq = 0;
+     uint64_t boot_ns = 0;
+ };
+@@ -1907,6 +1910,10 @@ void dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_in, uint16_t
+ hm_engine_status_t dspine2_cand_score_shard(const TensorRef &head, const uint16_t *h_corr,
+                                             const uint32_t *cand_ids, uint32_t bs, uint32_t k_cand,
+                                             uint32_t head_off, uint32_t head_rows, float *scores_out);
++hm_engine_status_t dspine2_cand_score_shard_compact(const TensorRef &head, const uint16_t *h_corr,
++                                                    const uint32_t *entries, uint32_t entry_count,
++                                                    uint32_t k_cand, uint32_t head_rows,
++                                                    float *scores_out);
+ void embed_gather(const TensorRef &weight, uint32_t rows, const uint32_t *tokens,
+                   uint16_t *out, uint32_t out_cols, uint32_t token = 0);
+ void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
+diff --git a/kernels/runtime/src/runtime_ops.hip b/kernels/runtime/src/runtime_ops.hip
+index 90bebca..16157f8 100644
+--- a/kernels/runtime/src/runtime_ops.hip
++++ b/kernels/runtime/src/runtime_ops.hip
+@@ -4470,6 +4470,35 @@ __global__ void k_dspine2_cand_score_shard(const hm::ZipStrip *x, const uint16_t
+         scores_out[size_t(b) * k_cand + c] = dot;
+     }
+ }
++
++// Compacted variant: entries packs (local_col:16 | cand_slot:10 | batch:4)
++// so every active wave scores a rank-owned candidate with zero masked waves.
++template <bool Packed>
++__global__ void k_dspine2_cand_score_shard_compact(const hm::ZipStrip *x, const uint16_t *raw,
++                                                   hm_zip3 packed, const uint32_t *entries,
++                                                   uint32_t entry_count, uint32_t k_cand,
++                                                   uint32_t head_rows, float *scores_out,
++                                                   uint32_t *err) {
++    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
++    const unsigned idx = blockIdx.x * 4 + wave;
++    if (idx >= entry_count) return;
++    const uint32_t entry = entries[idx];
++    const uint32_t col = entry & 0xffffu;
++    const uint32_t c = (entry >> 16) & 0x3ffu;
++    const uint32_t b = (entry >> 26) & 0xfu;
++    if (col >= head_rows || c >= k_cand) {
++        if (!lane) hm::reject(err, HM_INVALID_ARGUMENT);
++        return;
++    }
++    constexpr unsigned groups = kHidden / 8;
++    const float dot =
++        dspine2_cand_dot<Packed>(x + size_t(b) * groups, raw, packed, col, lane,
++                                 threadIdx.x & 3u);
++    if (!lane) {
++        if (!isfinite(dot)) hm::reject(err);
++        scores_out[size_t(b) * k_cand + c] = dot;
++    }
++}
+ } // namespace
+ 
+ static thread_local hipStream_t g_stream = nullptr;
+@@ -4791,6 +4820,25 @@ hm_engine_status_t dspine2_cand_score_shard(const TensorRef &head, const uint16_
+             head_rows, scores_out, g_err);
+     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
++hm_engine_status_t dspine2_cand_score_shard_compact(const TensorRef &head, const uint16_t *h_corr,
++                                                    const uint32_t *entries, uint32_t entry_count,
++                                                    uint32_t k_cand, uint32_t head_rows,
++                                                    float *scores_out) {
++    if (!entry_count) return HM_ENGINE_OK;
++    if (!k_cand || !head_rows || !head.ptr || !h_corr || !entries || !scores_out)
++        return HM_ENGINE_E_INVALID;
++    dim3 grid((entry_count + 3u) / 4u, 1u);
++    if (head.is_zip3)
++        k_dspine2_cand_score_shard_compact<true><<<grid, 128, 0, g_stream>>>(
++            reinterpret_cast<const hm::ZipStrip *>(h_corr), nullptr, head.zip3, entries,
++            entry_count, k_cand, head_rows, scores_out, g_err);
++    else
++        k_dspine2_cand_score_shard_compact<false><<<grid, 128, 0, g_stream>>>(
++            reinterpret_cast<const hm::ZipStrip *>(h_corr),
++            reinterpret_cast<const uint16_t *>(head.ptr), head.zip3, entries, entry_count,
++            k_cand, head_rows, scores_out, g_err);
++    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++}
+ void embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens, uint16_t *out,
+                   uint32_t out_cols, uint32_t token) {
+     if (rows)
