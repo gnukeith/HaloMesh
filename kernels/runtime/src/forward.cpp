@@ -46,6 +46,11 @@ hm_engine_status_t linear_bf16_to_bf16(Engine &e, const uint16_t *x, const Tenso
     hm_context ctx = ctx_of(e);
     uint32_t n = w.rows, k = w.cols;
     if (n == 0 || k == 0) return HM_ENGINE_E_LOAD;
+    if (w.is_zip3_v2) {
+        auto status = rows == 1 ? hm_zip3_v2_gemv_bf16(ctx, x, w.zip3_v2, out, n, k)
+                                : hm_zip3_v2_gemm_bf16(ctx, x, w.zip3_v2, out, rows, n, k);
+        return status == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+    }
     if (w.is_zip3) {
         auto status = rows == 1 ? hm_zip3_gemv_bf16(ctx, x, w.zip3, out, n, k)
                                 : hm_zip3_gemm_bf16(ctx, x, w.zip3, out, rows, n, k);
@@ -77,6 +82,11 @@ hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const Tensor
         [&](auto *src, unsigned m, auto *dst) { return linear_bf16_to_f32(e,src,w,m,dst); });
     hm_context ctx = ctx_of(e);
     uint32_t n = w.rows, k = w.cols;
+    if (w.is_zip3_v2) {
+        auto status = rows == 1 ? hm_zip3_v2_gemv(ctx, x, w.zip3_v2, out, n, k)
+                                : hm_zip3_v2_gemm(ctx, x, w.zip3_v2, out, rows, n, k);
+        return status == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+    }
     if (w.is_zip3) {
         auto status = rows == 1 ? hm_zip3_gemv(ctx, x, w.zip3, out, n, k)
                                 : hm_zip3_gemm(ctx, x, w.zip3, out, rows, n, k);
@@ -183,7 +193,12 @@ hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t
             TensorRef group = L.wo_a;
             group.rows = kOLora;
             size_t offset = size_t(g) * kOLora * kGroupRows;
-            if (group.is_zip3) {
+            if (group.is_zip3_v2) {
+                if ((offset % 256u) != 0) return HM_ENGINE_E_LOAD;
+                group.zip3_v2.sign_mantissa += offset;
+                group.zip3_v2.planes += 3 * (offset / 32);
+                group.zip3_v2.super_prefix += offset / 256; // Escape offsets remain matrix-relative.
+            } else if (group.is_zip3) {
                 group.zip3.sign_mantissa += offset;
                 group.zip3.planes += 3 * (offset / 32);
                 group.zip3.prefix += offset / 32; // Escape offsets remain matrix-relative.
@@ -433,12 +448,11 @@ hm_engine_status_t sample_row(Engine &e, const float *local_logits, uint32_t n_l
                                  e.cfg.rank, e.tmp_u32, reinterpret_cast<float *>(e.tmp_u32 + 1));
         return readback_pick(e, token_out);
     }
-    // Top-k and top-p use the entire unrounded vocabulary distribution.
-    auto &full = e.p_raw_buf;
-    hm_engine_status_t st = gather_full_logits(e, local_logits, n_local, col_off, full.data());
-    if (st != HM_ENGINE_OK) return st;
+    // Top-k and top-p use exact sharded sampling without gathering full logits on the hot path.
     auto rng = filtered_rng(sp.seed,step_id,seq_id,emit_index);
-    uint32_t tok = sample_logits(full.data(), kVocab, sp.temperature, sp.top_k, sp.top_p, rng);
+    uint32_t tok = 0;
+    hm_engine_status_t st = sharded_sample_row(e, local_logits, n_local, col_off, sp, rng, &tok);
+    if (st != HM_ENGINE_OK) return st;
     st = agree_token(e,tok);
     if (st != HM_ENGINE_OK) return st;
     *token_out = tok;
@@ -685,12 +699,16 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
     /* qr = q_norm(wq_a(x)) */
     const bool paired = e.pair_qkv && slice.original <= 16 && L.wq_a.replicated && L.wkv.replicated &&
                         L.wq_a.dtype == DType::BF16 && L.wkv.dtype == DType::BF16 &&
-                        L.wq_a.is_zip3 == L.wkv.is_zip3;
+                        L.wq_a.is_zip3 == L.wkv.is_zip3 &&
+                        L.wq_a.is_zip3_v2 == L.wkv.is_zip3_v2;
     hm_engine_status_t st = HM_ENGINE_OK;
     if (paired) {
         if (L.wq_a.rows != kQLora || L.wkv.rows != kKVDim ||
             L.wq_a.cols != kHidden || L.wkv.cols != kHidden) return HM_ENGINE_E_LOAD;
-        auto rc = L.wq_a.is_zip3 ?
+        auto rc = L.wq_a.is_zip3_v2 ?
+            hm_zip3_v2_gemm_pair_bf16(ctx,x_norm,L.wq_a.zip3_v2,L.wkv.zip3_v2,e.qr_full,e.kv_full,
+                                      rows,kQLora,kKVDim,kHidden) :
+            L.wq_a.is_zip3 ?
             hm_zip3_gemm_pair_bf16(ctx,x_norm,L.wq_a.zip3,L.wkv.zip3,e.qr_full,e.kv_full,
                                    rows,kQLora,kKVDim,kHidden) :
             hm_bf16_gemm_pair_bf16(ctx,x_norm,bf_ptr(L.wq_a),bf_ptr(L.wkv),e.qr_full,e.kv_full,
@@ -1454,7 +1472,8 @@ static hm_engine_status_t embed_rows(Engine &e, uint32_t rows) {
         if (st != HM_ENGINE_OK) return st;
         auto *local = reduction.dest(e.x_norm);
         ops::fill_zero(local, size_t(n)*kHidden*2);
-        ops::embed_gather(e.w.embed, n, e.row_token_dev + base, local, kHidden);
+        st = ops::embed_gather(e.w.embed, n, e.row_token_dev + base, local, kHidden);
+        if (st != HM_ENGINE_OK) return st;
         const uint16_t *result = nullptr;
         st = reduction.finish(e, local, e.x_norm, &result);
         if (st != HM_ENGINE_OK) return st;
@@ -1709,6 +1728,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
         } else if (!plan.spec_replay) {
             s->pending_draft_count = 0;
             s->pending_q_probs.clear();
+            s->pending_q_sharded.clear();
             s->pending_q_deterministic = false;
         }
     }
@@ -1926,7 +1946,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
             auto &emitted_tokens = e.emitted_buf;
             emitted_tokens.clear();
             SpecVerifyMode vmode = spec_verify_mode(
-                sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count);
+                sp, s->pending_q_deterministic, s->pending_q_probs.size(),
+                s->pending_q_sharded.rows(), prefill ? 1 : count);
             if (vmode == SpecVerifyMode::Missing) return HM_ENGINE_E_PROTOCOL;
             bool greedy = vmode == SpecVerifyMode::Greedy;
             uint32_t remaining = UINT32_MAX;
@@ -1956,6 +1977,28 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
                         return projection.sample(first+r,*s,s->emitted+r,token);
                     });
                 if (st != HM_ENGINE_OK) return st;
+            } else if (!s->pending_q_sharded.empty()) {
+                for (uint32_t r = 0; r < count; ++r) {
+                    if (emitted_tokens.size() >= remaining) break;
+                    const float *logits;
+                    st = projection.load(first+r,logits);
+                    if (st != HM_ENGINE_OK) return st;
+                    Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
+                                   (uint64_t(s->seq_id) << 32) ^ uint64_t(s->emitted + r) ^
+                                   0xD1B54A32D192ED03ULL));
+                    const bool is_draft = (r + 1 < count);
+                    const uint32_t d = is_draft ? drafts[r] : 0u;
+                    ShardedSpecOutcome outcome{};
+                    st = sharded_spec_verify(e, logits, e.w.head_rows, e.w.head_off, sp,
+                                             s->pending_q_sharded, r, is_draft, d, vrng, outcome);
+                    if (st != HM_ENGINE_OK) return st;
+                    emitted_tokens.push_back(outcome.token);
+                    if (outcome.kind == ShardedSpecOutcome::Kind::Accept) {
+                        if (sp.eos_token_id != 0 && outcome.token == sp.eos_token_id) break;
+                        continue;
+                    }
+                    if (outcome.kind == ShardedSpecOutcome::Kind::Residual) break;
+                }
             } else {
                 auto &p_raw = e.p_raw_buf;
                 auto &p_probs = e.p_probs_buf;
@@ -2046,6 +2089,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
             }
             s->pending_draft_count = 0;
             s->pending_q_probs.clear();
+            s->pending_q_sharded.clear();
             s->pending_q_deterministic = false;
             if (!prefill) {
                 if (pending >= kSpecSlots || emitted_tokens.empty()) return HM_ENGINE_E_PROTOCOL;
