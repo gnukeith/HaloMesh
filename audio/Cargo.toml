@@ -1,0 +1,21 @@
+[package]
+name = "halomesh-audio-tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Isolated low-latency native-streaming TinyASR audio worker for HaloMesh (Unix socket IPC)"
+
+[[bin]]
+name = "halomesh-audio-tinyasr"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned exact upstream revision of TelegramMessenger/TinyASR (dkaraush/tinyasr, GPL-3.0-or-later).
+# Zero transitive third-party dependencies.
+tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
