@@ -20,9 +20,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ffi::{
-    ARMOR_FAIL_NONE, ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
-    AudioBackend, AudioError, BackendError, FinishReason, PrefixAttach, RingSink, StringSink,
-    TokenRing, TokenRingEntry, TokenSlot,
+    ARMOR_FAIL_NONE, ArmorCall, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend,
+    AudioError, BackendError, FinishReason, PrefixAttach, RingSink, StringSink, TokenRing,
+    TokenRingEntry, TokenSlot,
 };
 use crate::keys::{AuthContext, KeyError, KeyStore};
 use crate::metrics::Metrics;
@@ -34,11 +34,10 @@ use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_i
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
 use crate::wire::{
-    ArmorAuthority, ArmorAuthorityError, ChatRequest, ChunkMeta, OutputEvent, OutputParser,
-    ParsedOutput, ParsedToolCall, build_prompt, content_chunk, finish_chunk, reasoning_chunk,
-    resolve_format_options, resolve_max_tokens, resolve_sampling, role_chunk, sse_error_frame,
-    sse_frame, tool_args_chunk, tool_start_chunk, usage_chunk, validate_parsed_calls,
-    validate_tool_choice,
+    ChatRequest, ChunkMeta, OutputEvent, OutputParser, ParsedOutput, ParsedToolCall, build_prompt,
+    content_chunk, finish_chunk, reasoning_chunk, resolve_format_options, resolve_max_tokens,
+    resolve_sampling, role_chunk, sse_error_frame, sse_frame, tool_args_chunk, tool_start_chunk,
+    usage_chunk, validate_parsed_calls, validate_tool_choice,
 };
 
 #[derive(Debug, Clone)]
@@ -489,132 +488,56 @@ fn map_scheduler_error(error: SchedulerError) -> ApiError {
     }
 }
 
-const ARMOR_CANCEL_GRACE_MS: u64 = 100;
-
-struct CancelArmorOnDrop {
-    cancel: Arc<ArmorCancel>,
-    scheduler: Arc<Scheduler>,
-    armed: bool,
-}
-
-impl Drop for CancelArmorOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancel.cancel();
-            self.scheduler.fabric_gate().notify_waiters();
-        }
-    }
-}
-
 async fn run_armor(
     armor: Arc<dyn ArmorGuard>,
     scheduler: Arc<Scheduler>,
     job: ArmorJob,
     timeout: Duration,
 ) -> Result<ArmorVerdict, ArmorError> {
-    let cancel = Arc::new(ArmorCancel::new());
-    let deadline = Instant::now() + timeout;
-    let mut cancel_guard = CancelArmorOnDrop {
-        cancel: cancel.clone(),
-        scheduler: scheduler.clone(),
-        armed: true,
+    let fut = async move {
+        tokio::task::spawn_blocking(move || {
+            let Some(_burst) = scheduler.fabric_gate().acquire_burst_timeout(timeout) else {
+                return Err(ArmorError::TimedOut);
+            };
+            armor.inspect_tool_calls(&job)
+        })
+        .await
+        .unwrap_or_else(|_| Err(ArmorError::Failed("armor worker join error".to_owned())))
     };
-    let task_cancel = cancel.clone();
-    let gate_scheduler = scheduler.clone();
-    let mut handle = tokio::task::spawn_blocking(move || -> Result<ArmorVerdict, ArmorError> {
-        // Exact native token-budget preflight runs before FabricGate.
-        armor.preflight_tool_calls(&job, &task_cancel)?;
-        if task_cancel.is_cancelled() {
-            return Err(ArmorError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            return Err(ArmorError::TimedOut);
-        }
-        let Some(_burst) = gate_scheduler
-            .fabric_gate()
-            .acquire_burst_until(deadline, || task_cancel.is_cancelled())
-        else {
-            return Err(if task_cancel.is_cancelled() {
-                ArmorError::Cancelled
-            } else {
-                ArmorError::TimedOut
-            });
-        };
-        armor.inspect_tool_calls_cancellable(&job, deadline, &task_cancel)
-    });
-    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut handle).await {
-        Ok(joined) => {
-            cancel_guard.armed = false;
-            joined.unwrap_or_else(|_| Err(ArmorError::Failed("armor worker join error".to_owned())))
-        }
-        Err(_) => {
-            cancel.cancel();
-            scheduler.fabric_gate().notify_waiters();
-            // Give the worker one bounded grace window to observe cancel and
-            // drop its BurstGuard before the response is returned.
-            let _ = tokio::time::timeout(Duration::from_millis(ARMOR_CANCEL_GRACE_MS), &mut handle)
-                .await;
-            cancel_guard.armed = false;
-            Err(ArmorError::TimedOut)
-        }
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(ArmorError::TimedOut),
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArmorGateFailure {
     Denied,
     Unavailable,
     Failed,
     TimedOut,
-    OverTokenBudget(String),
-    AmbiguousHistory(String),
 }
 
 impl ArmorGateFailure {
-    fn message(&self) -> String {
+    fn message(self) -> &'static str {
         match self {
-            Self::Denied => "Tool Armor denied tool call".to_owned(),
-            Self::Unavailable => {
-                "Tool Armor is enabled but no CPU Tool Armor worker is connected".to_owned()
-            }
-            Self::Failed => "Tool Armor failed closed".to_owned(),
-            Self::TimedOut => "Tool Armor timed out".to_owned(),
-            Self::OverTokenBudget(reason) => {
-                if reason.trim().is_empty() {
-                    "Tool Armor token budget exceeded: complete trusted authority plus proposed tool calls exceed 2,048 packed d1-2B tokens; shorten the user request or split the tool calls".to_owned()
-                } else {
-                    format!(
-                        "Tool Armor token budget exceeded: {reason}; shorten the user request or split the tool calls"
-                    )
-                }
-            }
-            Self::AmbiguousHistory(reason) => {
-                if reason.trim().is_empty() {
-                    "Tool Armor failed closed: ambiguous user history; remove blank, invisible, image, or malformed user turns".to_owned()
-                } else {
-                    format!(
-                        "Tool Armor failed closed: ambiguous user history ({reason}); remove blank, invisible, image, or malformed user turns"
-                    )
-                }
-            }
+            Self::Denied => "Tool Armor denied tool call",
+            Self::Unavailable => "Tool Armor is enabled but no CPU Tool Armor worker is connected",
+            Self::Failed => "Tool Armor failed closed",
+            Self::TimedOut => "Tool Armor timed out",
         }
     }
 
-    fn kind(&self) -> &'static str {
+    fn kind(self) -> &'static str {
         match self {
             Self::Denied => "armor_denied",
-            Self::OverTokenBudget(_) => "armor_over_token_budget",
-            Self::AmbiguousHistory(_) => "armor_ambiguous_history",
             Self::Unavailable | Self::Failed | Self::TimedOut => "service_unavailable",
         }
     }
 
-    fn status(&self) -> StatusCode {
+    fn status(self) -> StatusCode {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
-            Self::OverTokenBudget(_) | Self::AmbiguousHistory(_) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
             Self::Unavailable | Self::Failed | Self::TimedOut => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -631,29 +554,19 @@ async fn armor_gate(
     scheduler: Arc<Scheduler>,
     armor_decision: u32,
     user_id: u32,
-    authority: &Result<ArmorAuthority, ArmorAuthorityError>,
+    context: &str,
     calls: &[ParsedToolCall],
     timeout: Duration,
 ) -> Result<(), ArmorGateFailure> {
     let has_calls = !calls.is_empty();
     let inspection = if armor_decision == 2 && has_calls {
-        match authority {
-            Ok(authority) => {
-                run_armor(
-                    armor,
-                    scheduler,
-                    armor_job(user_id, authority.as_str(), calls),
-                    timeout,
-                )
-                .await
-            }
-            Err(ArmorAuthorityError::AmbiguousHistory(reason)) => {
-                Err(ArmorError::AmbiguousHistory(reason.clone()))
-            }
-            Err(ArmorAuthorityError::OverTokenBudget(reason)) => {
-                Err(ArmorError::OverTokenBudget(reason.clone()))
-            }
-        }
+        run_armor(
+            armor,
+            scheduler,
+            armor_job(user_id, context, calls),
+            timeout,
+        )
+        .await
     } else {
         Ok(ArmorVerdict::Allow)
     };
@@ -666,23 +579,17 @@ async fn armor_gate(
         1 => Ok(()),
         2 => Err(match inspection {
             Err(ArmorError::Unavailable) => ArmorGateFailure::Unavailable,
-            Err(ArmorError::TimedOut) | Err(ArmorError::Cancelled) => ArmorGateFailure::TimedOut,
-            Err(ArmorError::OverTokenBudget(reason)) => {
-                ArmorGateFailure::OverTokenBudget(reason.clone())
-            }
-            Err(ArmorError::AmbiguousHistory(reason)) => {
-                ArmorGateFailure::AmbiguousHistory(reason.clone())
-            }
+            Err(ArmorError::TimedOut) => ArmorGateFailure::TimedOut,
             Err(ArmorError::Failed(_)) | Ok(_) => ArmorGateFailure::Failed,
         }),
         _ => Err(ArmorGateFailure::Denied),
     }
 }
 
-fn armor_job(user_id: u32, authority: &str, calls: &[ParsedToolCall]) -> ArmorJob {
+fn armor_job(user_id: u32, context: &str, calls: &[ParsedToolCall]) -> ArmorJob {
     ArmorJob {
         user_id,
-        user_prompt: authority.to_owned(),
+        user_prompt: context.to_owned(),
         calls: calls
             .iter()
             .map(|call| ArmorCall {
@@ -1119,7 +1026,7 @@ async fn chat_completions(
             state.scheduler.clone(),
             armor_decision,
             target_user,
-            &plan.armor_authority,
+            &plan.armor_context,
             &parsed.tool_calls,
             state.config.armor_gate_timeout,
         )
@@ -1255,7 +1162,7 @@ async fn chat_completions(
             state.scheduler.clone(),
             state.config.armor_gate_timeout,
             target_user,
-            plan.armor_authority.clone(),
+            plan.armor_context.clone(),
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1312,7 +1219,7 @@ struct SseState {
     scheduler: Arc<Scheduler>,
     armor_gate_timeout: Duration,
     user_id: u32,
-    armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+    armor_context: String,
     prompt_tokens: u64,
     matched_tokens: u64,
     live_prefix_cache: bool,
@@ -1348,7 +1255,7 @@ impl SseState {
         scheduler: Arc<Scheduler>,
         armor_gate_timeout: Duration,
         user_id: u32,
-        armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+        armor_context: String,
         prompt_tokens: u64,
         matched_tokens: u64,
         live_prefix_cache: bool,
@@ -1387,7 +1294,7 @@ impl SseState {
             scheduler,
             armor_gate_timeout,
             user_id,
-            armor_authority,
+            armor_context,
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1584,21 +1491,20 @@ impl SseState {
             );
             return;
         }
-        let armor_authority = self.armor_authority.clone();
+        let armor_context = self.armor_context.clone();
         let tool_calls = parsed.tool_calls.clone();
         if let Err(failure) = armor_gate(
             self.armor.clone(),
             self.scheduler.clone(),
             self.armor_decision,
             self.user_id,
-            &armor_authority,
+            &armor_context,
             &tool_calls,
             self.armor_gate_timeout,
         )
         .await
         {
-            let message = failure.message();
-            self.fail(&message, failure.kind(), failure.status().as_u16());
+            self.fail(failure.message(), failure.kind(), failure.status().as_u16());
             return;
         }
         let pending = std::mem::take(&mut self.pending_tool_events);
