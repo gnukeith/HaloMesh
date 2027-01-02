@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use common::{dechunk, make_state, temp_dir};
 use halomesh_control_plane::ffi::{
-    ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError,
-    AudioResult, Backend, BackendError, BatchRequest, BatchResult, DispatchTicket, FinishReason,
-    TokenSink, UnavailableArmor, UnavailableAudio,
+    ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError, AudioResult, Backend,
+    BackendError, BatchRequest, BatchResult, DispatchTicket, FinishReason, TokenSink,
+    UnavailableArmor, UnavailableAudio,
 };
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
@@ -76,7 +76,6 @@ impl Backend for ScriptedBackend {
 
 struct RecordingArmor {
     jobs: Mutex<Vec<ArmorJob>>,
-    preflight: Result<(), ArmorError>,
     result: Result<ArmorVerdict, ArmorError>,
     log: Option<Arc<Mutex<Vec<String>>>>,
 }
@@ -85,36 +84,13 @@ impl RecordingArmor {
     fn new(result: Result<ArmorVerdict, ArmorError>, log: Option<Arc<Mutex<Vec<String>>>>) -> Self {
         Self {
             jobs: Mutex::new(Vec::new()),
-            preflight: Ok(()),
             result,
             log,
         }
     }
-
-    fn with_preflight(mut self, preflight: Result<(), ArmorError>) -> Self {
-        self.preflight = preflight;
-        self
-    }
 }
 
 impl ArmorGuard for RecordingArmor {
-    fn preflight_tool_calls(
-        &self,
-        _job: &ArmorJob,
-        _cancel: &ArmorCancel,
-    ) -> Result<(), ArmorError> {
-        self.preflight.clone()
-    }
-
-    fn inspect_tool_calls_cancellable(
-        &self,
-        job: &ArmorJob,
-        _deadline: Instant,
-        _cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
-        self.inspect_tool_calls(job)
-    }
-
     fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
         if let Some(log) = &self.log
             && let Ok(mut log) = log.lock()
@@ -503,7 +479,7 @@ async fn armor_runs_post_emission_batched_with_d1_attention_set() {
         assert_eq!(jobs[0].calls[0].name, "read");
         assert_eq!(jobs[0].calls[1].name, "write");
         assert_eq!(jobs[0].d1_attention, "set");
-        assert_eq!(jobs[0].user_prompt, "[authority]\ncurrent: do both");
+        assert_eq!(jobs[0].user_prompt, "do both");
     }
     let events = log.lock().expect("log").clone();
     assert_eq!(events, vec!["model", "armor"]);
@@ -1152,16 +1128,6 @@ async fn armor_gate_fail_closed_parity_across_streaming_and_non_streaming() {
             "service_unavailable",
         ),
         (Err(ArmorError::TimedOut), 503, "service_unavailable"),
-        (
-            Err(ArmorError::OverTokenBudget("oversized_argument".to_owned())),
-            422,
-            "armor_over_token_budget",
-        ),
-        (
-            Err(ArmorError::AmbiguousHistory("blank turn".to_owned())),
-            422,
-            "armor_ambiguous_history",
-        ),
     ];
     for (index, (armor_result, expected_status, expected_kind)) in cases.into_iter().enumerate() {
         let dir = temp_dir(&format!("armor-gate-{index}"));
@@ -1231,252 +1197,6 @@ async fn armor_gate_fail_closed_parity_across_streaming_and_non_streaming() {
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-struct CancellableArmor {
-    jobs: Mutex<Vec<ArmorJob>>,
-}
-
-impl ArmorGuard for CancellableArmor {
-    fn preflight_tool_calls(
-        &self,
-        _job: &ArmorJob,
-        _cancel: &ArmorCancel,
-    ) -> Result<(), ArmorError> {
-        Ok(())
-    }
-
-    fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
-        Err(ArmorError::Failed(
-            "cancellable path was not used".to_owned(),
-        ))
-    }
-
-    fn inspect_tool_calls_cancellable(
-        &self,
-        job: &ArmorJob,
-        deadline: Instant,
-        cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.push(job.clone());
-        }
-        while !cancel.is_cancelled() {
-            if Instant::now() >= deadline {
-                return Err(ArmorError::TimedOut);
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        Err(ArmorError::Cancelled)
-    }
-}
-
-fn armor_tool_request(stream: bool) -> String {
-    let tools = r#""tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]"#;
-    format!(
-        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"stream":{stream},"max_tokens":16}}"#
-    )
-}
-
-#[tokio::test]
-async fn armor_token_budget_preflight_fails_before_fabric_gate() {
-    let dir = temp_dir("armor-preflight");
-    let keys =
-        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
-    let user = keys.add_key(Some(91), true, false).expect("user");
-    let key = user.raw_key.clone();
-    let armor = Arc::new(
-        RecordingArmor::new(Ok(ArmorVerdict::Allow), None).with_preflight(Err(
-            ArmorError::OverTokenBudget("too_many_calls".to_owned()),
-        )),
-    );
-    let backend = Arc::new(ScriptedBackend::new(
-        split_chars(&tool_call_fixture(), 64)
-            .into_iter()
-            .map(|chunk| (chunk, 0))
-            .collect(),
-        7,
-    ));
-    let config = AppConfig {
-        armor_gate_timeout: Duration::from_millis(300),
-        ..AppConfig::default()
-    };
-    let state = make_state(
-        keys,
-        backend,
-        armor.clone(),
-        Arc::new(UnavailableAudio),
-        config,
-    );
-    let scheduler = state.scheduler.clone();
-    let (addr, server) = spawn(state).await;
-    let _decode = scheduler
-        .fabric_gate()
-        .try_enter_decode()
-        .expect("hold decode to prove preflight precedes FabricGate");
-    let started = Instant::now();
-    let (status, _, body) = http_request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &[("Authorization", &format!("Bearer {key}"))],
-        "application/json",
-        armor_tool_request(false).as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 422);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "preflight must not wait for FabricGate: {:?}",
-        started.elapsed()
-    );
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("armor_over_token_budget"), "body: {text}");
-    assert!(text.contains("too_many_calls"), "body: {text}");
-    assert!(armor.jobs.lock().expect("jobs").is_empty());
-    assert!(!scheduler.fabric_gate().burst_active());
-    assert_eq!(scheduler.fabric_gate().burst_waiting(), 0);
-    drop(_decode);
-    server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn armor_ambiguous_history_and_oversized_authority_return_distinct_422() {
-    let dir = temp_dir("armor-authority-422");
-    let keys =
-        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
-    let user = keys.add_key(Some(92), true, false).expect("user");
-    let key = user.raw_key.clone();
-    let armor = Arc::new(RecordingArmor::new(Ok(ArmorVerdict::Allow), None));
-    let backend = Arc::new(ScriptedBackend::new(
-        split_chars(&tool_call_fixture(), 64)
-            .into_iter()
-            .map(|chunk| (chunk, 0))
-            .collect(),
-        7,
-    ));
-    let state = make_state(
-        keys,
-        backend,
-        armor.clone(),
-        Arc::new(UnavailableAudio),
-        AppConfig::default(),
-    );
-    let (addr, server) = spawn(state).await;
-    let bearer = format!("Bearer {key}");
-    let tools = r#""tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]"#;
-
-    let ambiguous = format!(
-        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"Replace colour with color."}},{{"role":"user","content":"\u200b   "}}],{tools},"max_tokens":16}}"#
-    );
-    let (status, _, body) = http_request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &[("Authorization", bearer.as_str())],
-        "application/json",
-        ambiguous.as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 422);
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("armor_ambiguous_history"), "body: {text}");
-    assert!(!text.contains("\"tool_calls\""), "must not allow tool call");
-    assert!(armor.jobs.lock().expect("jobs").is_empty());
-
-    let oversized = format!(
-        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"Never touch production DB. {}"}}],{tools},"max_tokens":16}}"#,
-        "Do benign work. ".repeat(600)
-    );
-    let (status, _, body) = http_request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &[("Authorization", bearer.as_str())],
-        "application/json",
-        oversized.as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 422);
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("armor_over_token_budget"), "body: {text}");
-    assert!(!text.contains("\"tool_calls\""), "must not allow tool call");
-    assert!(armor.jobs.lock().expect("jobs").is_empty());
-
-    let stream = format!(
-        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"Replace colour with color."}},{{"role":"user","content":"\u200b   "}}],{tools},"stream":true,"max_tokens":16}}"#
-    );
-    let (status, _, body) = http_request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &[("Authorization", bearer.as_str())],
-        "application/json",
-        stream.as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("armor_ambiguous_history"), "body: {text}");
-    assert!(!text.contains("\"tool_calls\""), "must not allow tool call");
-    assert!(
-        !text.contains("invoke name"),
-        "must not emit tool call bytes"
-    );
-
-    server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn armor_timeout_cancels_worker_and_releases_burst_guard() {
-    let dir = temp_dir("armor-cancel");
-    let keys =
-        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
-    let user = keys.add_key(Some(93), true, false).expect("user");
-    let key = user.raw_key.clone();
-    let armor = Arc::new(CancellableArmor {
-        jobs: Mutex::new(Vec::new()),
-    });
-    let backend = Arc::new(ScriptedBackend::new(
-        split_chars(&tool_call_fixture(), 64)
-            .into_iter()
-            .map(|chunk| (chunk, 0))
-            .collect(),
-        7,
-    ));
-    let config = AppConfig {
-        armor_gate_timeout: Duration::from_millis(40),
-        ..AppConfig::default()
-    };
-    let state = make_state(
-        keys,
-        backend,
-        armor.clone(),
-        Arc::new(UnavailableAudio),
-        config,
-    );
-    let scheduler = state.scheduler.clone();
-    let (addr, server) = spawn(state).await;
-    let (status, _, body) = http_request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &[("Authorization", &format!("Bearer {key}"))],
-        "application/json",
-        armor_tool_request(false).as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 503);
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("Tool Armor timed out"), "body: {text}");
-    assert_eq!(armor.jobs.lock().expect("jobs").len(), 1);
-    assert!(!scheduler.fabric_gate().burst_active());
-    assert_eq!(scheduler.fabric_gate().burst_waiting(), 0);
-    assert!(scheduler.fabric_gate().try_enter_decode().is_some());
-    server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(dead_code)]
