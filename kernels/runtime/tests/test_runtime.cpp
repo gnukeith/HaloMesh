@@ -3917,12 +3917,10 @@ static void test_cp_graph() {
     auto *bf16 = gpu.upload(std::vector<uint16_t>(elements,f32_to_bf16(-2.f)));
     auto *out = gpu.alloc<uint16_t>(elements);
     start_prefill_worker(e);
-    for (unsigned s = 0; s < cp.graphs.size(); ++s) {
-        auto &graph = cp.graphs[s];
-        cp.rows = kDecodeRows[s];
-        cp.cursor = 0;
-        CHECK(graph.begin(e.stream) == HM_ENGINE_OK);
+    for (unsigned s = 0; s < cp.batches.size(); ++s) {
+        CHECK(cp.begin_batch(s, kDecodeRows[s]) == HM_ENGINE_OK);
         CHECK(hipMemsetAsync(out,0,elements*2,gpu.stream) == hipSuccess);
+        CHECK(hipStreamSynchronize(gpu.stream) == hipSuccess);
         for (auto &c : cp.calls) {
             if (!c.cols) {
                 const uint64_t *guard = nullptr;
@@ -3932,7 +3930,7 @@ static void test_cp_graph() {
             const void *src = c.fp32 ? static_cast<void *>(fp32) : static_cast<void *>(bf16);
             CHECK(cp.reduce(e,src,out,cp.rows*c.cols,c.fp32) == HM_ENGINE_OK);
         }
-        CHECK(cp.cursor == kCpOps && graph.end(e.stream,HM_ENGINE_OK) == HM_ENGINE_OK);
+        CHECK(cp.cursor == kCpOps && cp.end_batch(HM_ENGINE_OK) == HM_ENGINE_OK);
         for (unsigned fault : {UINT32_MAX,UINT32_MAX,0u,41u,82u}) {
             e.fabric_fatal = false;
             local.calls = 0;
@@ -3952,6 +3950,702 @@ static void test_cp_graph() {
     stop_prefill_worker(e);
     e.cp.reset();
     for (auto p : local.mapped) CHECK(hipHostFree(p) == hipSuccess);
+}
+
+/* Deterministic CPU-only mock of stock ROCm 7.2 HSA AQL runtime + simulated packet processor. */
+namespace {
+
+struct FakeHsaRuntime {
+    static constexpr uint64_t kCpTransferObj = 0x10010000ULL;
+    static constexpr uint64_t kDequantEngramObj = 0x10020000ULL;
+    static constexpr uint64_t kDummyComputeObj = 0x10030000ULL;
+
+    struct Agent {
+        uint64_t handle = 0;
+        hsa_device_type_t type = HSA_DEVICE_TYPE_CPU;
+        uint32_t features = 0;
+        uint32_t domain = 0;
+        uint32_t bdfid = 0;
+        uint64_t nearest_cpu = 0;
+        char uuid[24]{};
+        uint32_t queue_min = 64;
+        uint32_t queue_max = 4096;
+    };
+    struct Pool {
+        uint64_t handle = 0;
+        uint64_t owner_agent = 0;
+        hsa_amd_segment_t segment = HSA_AMD_SEGMENT_GLOBAL;
+        uint32_t global_flags = 0;
+        bool alloc_allowed = true;
+    };
+    struct Signal {
+        uint64_t handle = 0;
+        alignas(8) std::atomic<hsa_signal_value_t> value{0};
+        uint64_t attributes = 0;
+        bool destroyed = false;
+    };
+    struct QueueState {
+        hsa_queue_t pub{};
+        std::vector<uint8_t> ring;
+        std::atomic<uint64_t> read_idx{0};
+        std::atomic<uint64_t> write_idx{0};
+        hsa_amd_queue_priority_t priority = HSA_AMD_QUEUE_PRIORITY_NORMAL;
+        void (*callback)(hsa_status_t, hsa_queue_t *, void *) = nullptr;
+        void *cb_data = nullptr;
+        uint64_t doorbell_handle = 0;
+        std::atomic<uint64_t> doorbell_rings{0};
+        std::atomic<bool> inactivated{false};
+        std::atomic<bool> destroyed{false};
+    };
+
+    std::mutex mu;
+    bool initialized = false;
+    std::vector<Agent> agents;
+    std::vector<Pool> pools;
+    std::vector<std::unique_ptr<Signal>> signals;
+    std::vector<std::unique_ptr<QueueState>> queues;
+    std::vector<void *> allocations;
+    std::vector<void *> gpu_accessible;
+    std::atomic<uint64_t> custom_kernel_runs{0};
+    std::atomic<uint32_t> last_custom_arg{0};
+    std::atomic<bool> hold_read_index{false};
+    std::atomic<unsigned> fault_countdown{UINT32_MAX};
+
+    static inline FakeHsaRuntime *active = nullptr;
+
+    FakeHsaRuntime() {
+        agents.push_back({10, HSA_DEVICE_TYPE_CPU, 0, 0, 0, 0, "", 64, 4096});
+        agents.push_back({20, HSA_DEVICE_TYPE_GPU, HSA_AGENT_FEATURE_KERNEL_DISPATCH, 0,
+                          (0xc3u << 8) | (0u << 3), 10, "GPU-1111111111111111", 64, 4096});
+        agents.push_back({21, HSA_DEVICE_TYPE_GPU, HSA_AGENT_FEATURE_KERNEL_DISPATCH, 0,
+                          (0xc4u << 8) | (0u << 3), 10, "GPU-2222222222222222", 64, 4096});
+        pools.push_back({100, 10, HSA_AMD_SEGMENT_GLOBAL,
+                         HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED, true});
+        pools.push_back({101, 10, HSA_AMD_SEGMENT_GLOBAL,
+                         HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED |
+                             HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT,
+                         true});
+    }
+
+    ~FakeHsaRuntime() {
+        for (void *p : allocations) std::free(p);
+    }
+
+    Signal *find_signal(uint64_t h) {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto &s : signals)
+            if (s->handle == h && !s->destroyed) return s.get();
+        return nullptr;
+    }
+
+    QueueState *find_queue(const hsa_queue_t *q) {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto &qs : queues)
+            if (&qs->pub == q) return qs.get();
+        return nullptr;
+    }
+
+    static hsa_status_t fn_init() {
+        active->initialized = true;
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_shut_down() {
+        active->initialized = false;
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_iterate_agents(hsa_status_t (*cb)(hsa_agent_t, void *), void *data) {
+        for (const auto &a : active->agents) {
+            auto st = cb(hsa_agent_t{a.handle}, data);
+            if (st != HSA_STATUS_SUCCESS) return st;
+        }
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_agent_get_info(hsa_agent_t agent, hsa_agent_info_t attr, void *value) {
+        for (const auto &a : active->agents) {
+            if (a.handle != agent.handle) continue;
+            switch (static_cast<uint32_t>(attr)) {
+            case HSA_AGENT_INFO_DEVICE: *static_cast<hsa_device_type_t *>(value) = a.type; return HSA_STATUS_SUCCESS;
+            case HSA_AGENT_INFO_FEATURE: *static_cast<uint32_t *>(value) = a.features; return HSA_STATUS_SUCCESS;
+            case HSA_AGENT_INFO_QUEUE_MIN_SIZE: *static_cast<uint32_t *>(value) = a.queue_min; return HSA_STATUS_SUCCESS;
+            case HSA_AGENT_INFO_QUEUE_MAX_SIZE: *static_cast<uint32_t *>(value) = a.queue_max; return HSA_STATUS_SUCCESS;
+            case HSA_AGENT_INFO_QUEUE_TYPE: *static_cast<hsa_queue_type32_t *>(value) = HSA_QUEUE_TYPE_MULTI; return HSA_STATUS_SUCCESS;
+            case HSA_AMD_AGENT_INFO_DOMAIN: *static_cast<uint32_t *>(value) = a.domain; return HSA_STATUS_SUCCESS;
+            case HSA_AMD_AGENT_INFO_BDFID: *static_cast<uint32_t *>(value) = a.bdfid; return HSA_STATUS_SUCCESS;
+            case HSA_AMD_AGENT_INFO_NEAREST_CPU: *static_cast<hsa_agent_t *>(value) = hsa_agent_t{a.nearest_cpu}; return HSA_STATUS_SUCCESS;
+            case HSA_AMD_AGENT_INFO_UUID: std::memcpy(value, a.uuid, sizeof(a.uuid)); return HSA_STATUS_SUCCESS;
+            default: return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+            }
+        }
+        return HSA_STATUS_ERROR_INVALID_AGENT;
+    }
+    static hsa_status_t fn_queue_create(hsa_agent_t, uint32_t size, hsa_queue_type32_t type,
+                                        void (*cb)(hsa_status_t, hsa_queue_t *, void *), void *data,
+                                        uint32_t, uint32_t, hsa_queue_t **queue) {
+        std::lock_guard<std::mutex> lock(active->mu);
+        auto db = std::make_unique<Signal>();
+        db->handle = 0x50000ULL + active->signals.size();
+        db->value.store(-1, std::memory_order_relaxed);
+        const uint64_t db_handle = db->handle;
+        active->signals.push_back(std::move(db));
+
+        auto qs = std::make_unique<QueueState>();
+        qs->ring.resize(size_t(size) * 64u, 0);
+        qs->pub.type = type;
+        qs->pub.features = HSA_QUEUE_FEATURE_KERNEL_DISPATCH;
+        qs->pub.base_address = qs->ring.data();
+        qs->pub.doorbell_signal = hsa_signal_t{db_handle};
+        qs->pub.size = size;
+        qs->pub.reserved1 = 0;
+        qs->pub.id = active->queues.size() + 1u;
+        qs->callback = cb;
+        qs->cb_data = data;
+        qs->doorbell_handle = db_handle;
+        *queue = &qs->pub;
+        active->queues.push_back(std::move(qs));
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_queue_destroy(hsa_queue_t *queue) {
+        auto *qs = active->find_queue(queue);
+        if (!qs) return HSA_STATUS_ERROR_INVALID_QUEUE;
+        qs->destroyed.store(true, std::memory_order_release);
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_queue_inactivate(hsa_queue_t *queue) {
+        auto *qs = active->find_queue(queue);
+        if (!qs) return HSA_STATUS_ERROR_INVALID_QUEUE;
+        qs->inactivated.store(true, std::memory_order_release);
+        return HSA_STATUS_SUCCESS;
+    }
+    static uint64_t fn_load_read(const hsa_queue_t *queue) {
+        auto *qs = active->find_queue(queue);
+        return qs ? qs->read_idx.load(std::memory_order_acquire) : 0;
+    }
+    static uint64_t fn_load_write(const hsa_queue_t *queue) {
+        auto *qs = active->find_queue(queue);
+        return qs ? qs->write_idx.load(std::memory_order_relaxed) : 0;
+    }
+    static uint64_t fn_add_write(const hsa_queue_t *queue, uint64_t value) {
+        auto *qs = active->find_queue(queue);
+        return qs ? qs->write_idx.fetch_add(value, std::memory_order_acq_rel) : 0;
+    }
+    static hsa_status_t fn_set_priority(hsa_queue_t *queue, hsa_amd_queue_priority_t prio) {
+        auto *qs = active->find_queue(queue);
+        if (!qs) return HSA_STATUS_ERROR_INVALID_QUEUE;
+        qs->priority = prio;
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_signal_create(hsa_signal_value_t initial, uint32_t num_consumers,
+                                         const hsa_agent_t *, uint64_t attrs, hsa_signal_t *out) {
+        /* Enforce stock ROCm 7.2 rule: GPU_ONLY requires num_consumers == 0. */
+        if ((attrs & HSA_AMD_SIGNAL_AMD_GPU_ONLY) && num_consumers != 0)
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(active->mu);
+        auto s = std::make_unique<Signal>();
+        s->handle = 0x20000ULL + active->signals.size();
+        s->value.store(initial, std::memory_order_release);
+        s->attributes = attrs;
+        *out = hsa_signal_t{s->handle};
+        active->signals.push_back(std::move(s));
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_signal_destroy(hsa_signal_t sig) {
+        auto *s = active->find_signal(sig.handle);
+        if (!s) return HSA_STATUS_ERROR_INVALID_SIGNAL;
+        s->destroyed = true;
+        return HSA_STATUS_SUCCESS;
+    }
+    static void fn_signal_store(hsa_signal_t sig, hsa_signal_value_t val) {
+        if (auto *s = active->find_signal(sig.handle)) {
+            s->value.store(val, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(active->mu);
+            for (auto &qs : active->queues)
+                if (qs->doorbell_handle == sig.handle) qs->doorbell_rings.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+    static hsa_signal_value_t fn_signal_load(hsa_signal_t sig) {
+        auto *s = active->find_signal(sig.handle);
+        return s ? s->value.load(std::memory_order_acquire) : kAqlSignalFault;
+    }
+    static hsa_signal_value_t fn_signal_wait(hsa_signal_t sig, hsa_signal_condition_t cond,
+                                             hsa_signal_value_t compare, uint64_t timeout_ns,
+                                             hsa_wait_state_t) {
+        auto *s = active->find_signal(sig.handle);
+        if (!s) return kAqlSignalFault;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::nanoseconds(std::min<uint64_t>(timeout_ns, 2000000ULL));
+        for (;;) {
+            const hsa_signal_value_t seen = s->value.load(std::memory_order_acquire);
+            bool ok = false;
+            switch (cond) {
+            case HSA_SIGNAL_CONDITION_EQ: ok = seen == compare; break;
+            case HSA_SIGNAL_CONDITION_NE: ok = seen != compare; break;
+            case HSA_SIGNAL_CONDITION_LT: ok = seen < compare; break;
+            case HSA_SIGNAL_CONDITION_GTE: ok = seen >= compare; break;
+            }
+            if (ok || std::chrono::steady_clock::now() >= deadline) return seen;
+            std::this_thread::yield();
+        }
+    }
+    static hsa_status_t fn_signal_value_ptr(hsa_signal_t sig, volatile hsa_signal_value_t **ptr) {
+        auto *s = active->find_signal(sig.handle);
+        if (!s) return HSA_STATUS_ERROR_INVALID_SIGNAL;
+        if (!(s->attributes & (HSA_AMD_SIGNAL_AMD_GPU_ONLY | HSA_AMD_SIGNAL_IPC)))
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        static_assert(sizeof(std::atomic<hsa_signal_value_t>) == sizeof(hsa_signal_value_t));
+        *ptr = reinterpret_cast<volatile hsa_signal_value_t *>(&s->value);
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_iter_pools(hsa_agent_t agent,
+                                      hsa_status_t (*cb)(hsa_amd_memory_pool_t, void *),
+                                      void *data) {
+        for (const auto &p : active->pools) {
+            if (p.owner_agent != agent.handle) continue;
+            auto st = cb(hsa_amd_memory_pool_t{p.handle}, data);
+            if (st != HSA_STATUS_SUCCESS) return st;
+        }
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_pool_info(hsa_amd_memory_pool_t pool, hsa_amd_memory_pool_info_t attr,
+                                     void *value) {
+        for (const auto &p : active->pools) {
+            if (p.handle != pool.handle) continue;
+            switch (attr) {
+            case HSA_AMD_MEMORY_POOL_INFO_SEGMENT: *static_cast<hsa_amd_segment_t *>(value) = p.segment; return HSA_STATUS_SUCCESS;
+            case HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS: *static_cast<uint32_t *>(value) = p.global_flags; return HSA_STATUS_SUCCESS;
+            case HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED: *static_cast<bool *>(value) = p.alloc_allowed; return HSA_STATUS_SUCCESS;
+            default: return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+            }
+        }
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+    static hsa_status_t fn_pool_alloc(hsa_amd_memory_pool_t, size_t size, uint32_t, void **ptr) {
+        const size_t aligned = (size + 4095u) & ~size_t(4095u);
+        void *mem = std::aligned_alloc(4096u, aligned);
+        if (!mem) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+        std::lock_guard<std::mutex> lock(active->mu);
+        active->allocations.push_back(mem);
+        *ptr = mem;
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_pool_free(void *ptr) {
+        std::lock_guard<std::mutex> lock(active->mu);
+        auto it = std::find(active->allocations.begin(), active->allocations.end(), ptr);
+        if (it == active->allocations.end()) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        active->allocations.erase(it);
+        std::free(ptr);
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_allow_access(uint32_t n, const hsa_agent_t *, const uint32_t *,
+                                        const void *ptr) {
+        if (!n || !ptr) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(active->mu);
+        active->gpu_accessible.push_back(const_cast<void *>(ptr));
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_iter_execs(hsa_status_t (*cb)(hsa_executable_t, void *), void *data) {
+        return cb(hsa_executable_t{0x777ULL}, data);
+    }
+    static hsa_status_t fn_ext_table(uint16_t ext, uint16_t major, size_t len, void *table) {
+        if (ext != HSA_EXTENSION_AMD_LOADER || major != 1u || len < sizeof(hsa_ven_amd_loader_1_03_pfn_t))
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        auto *t = static_cast<hsa_ven_amd_loader_1_03_pfn_t *>(table);
+        std::memset(t, 0, len);
+        t->hsa_ven_amd_loader_iterate_executables = &fn_iter_execs;
+        return HSA_STATUS_SUCCESS;
+    }
+    static hsa_status_t fn_get_symbol(hsa_executable_t, const char *name, const hsa_agent_t *,
+                                      hsa_executable_symbol_t *sym) {
+        if (std::strcmp(name, "hm_aql_cp_transfer.kd") == 0) {
+            sym->handle = kCpTransferObj;
+            return HSA_STATUS_SUCCESS;
+        }
+        if (std::strcmp(name, "hm_aql_dequant_engram.kd") == 0) {
+            sym->handle = kDequantEngramObj;
+            return HSA_STATUS_SUCCESS;
+        }
+        if (std::strcmp(name, "hm_aql_dummy_compute.kd") == 0) {
+            sym->handle = kDummyComputeObj;
+            return HSA_STATUS_SUCCESS;
+        }
+        return HSA_STATUS_ERROR_INVALID_SYMBOL_NAME;
+    }
+    static hsa_status_t fn_symbol_info(hsa_executable_symbol_t sym,
+                                       hsa_executable_symbol_info_t attr, void *value) {
+        switch (attr) {
+        case HSA_EXECUTABLE_SYMBOL_INFO_TYPE:
+            *static_cast<hsa_symbol_kind_t *>(value) = HSA_SYMBOL_KIND_KERNEL;
+            return HSA_STATUS_SUCCESS;
+        case HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT:
+            *static_cast<uint64_t *>(value) = sym.handle;
+            return HSA_STATUS_SUCCESS;
+        case HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE:
+            *static_cast<uint32_t *>(value) = sym.handle == kDummyComputeObj ? 264u : 304u;
+            return HSA_STATUS_SUCCESS;
+        case HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_ALIGNMENT:
+            *static_cast<uint32_t *>(value) = 8u;
+            return HSA_STATUS_SUCCESS;
+        case HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE:
+            *static_cast<uint32_t *>(value) = 0u;
+            return HSA_STATUS_SUCCESS;
+        case HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE:
+            *static_cast<uint32_t *>(value) = 0u;
+            return HSA_STATUS_SUCCESS;
+        default: return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    HsaOps ops() const {
+        return HsaOps{fn_init, fn_shut_down, fn_iterate_agents, fn_agent_get_info, fn_queue_create,
+                      fn_queue_destroy, fn_queue_inactivate, fn_load_read, fn_load_write,
+                      fn_add_write, fn_set_priority, fn_signal_create, fn_signal_destroy,
+                      fn_signal_store, fn_signal_load, fn_signal_wait, fn_signal_value_ptr,
+                      fn_iter_pools, fn_pool_info, fn_pool_alloc, fn_pool_free, fn_allow_access,
+                      fn_ext_table, fn_get_symbol, fn_symbol_info};
+    }
+
+    /* Execute AQL packets from main queue on a background thread like the gfx1151 CP. */
+    void run_packet_processor(QueueState *qs, std::atomic<bool> &stop) {
+        const uint64_t ring_mask = uint64_t(qs->pub.size) - 1u;
+        auto *ring_base = static_cast<uint32_t *>(qs->pub.base_address);
+        while (!stop.load(std::memory_order_acquire)) {
+            if (qs->inactivated.load(std::memory_order_acquire) ||
+                hold_read_index.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+                continue;
+            }
+            const uint64_t r = qs->read_idx.load(std::memory_order_acquire);
+            const uint64_t w = qs->write_idx.load(std::memory_order_acquire);
+            if (r >= w) {
+                std::this_thread::yield();
+                continue;
+            }
+            uint32_t *slot = ring_base + (r & ring_mask) * 16u;
+            const uint32_t word0 = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+            const uint16_t hdr = static_cast<uint16_t>(word0 & 0xffffu);
+            const uint8_t ptype = static_cast<uint8_t>((hdr >> HSA_PACKET_HEADER_TYPE) & 0xffu);
+            if (ptype == HSA_PACKET_TYPE_INVALID) {
+                std::this_thread::yield();
+                continue;
+            }
+            const unsigned fc = fault_countdown.load(std::memory_order_acquire);
+            if (fc != UINT32_MAX) {
+                if (fc == 0u) {
+                    fault_countdown.store(UINT32_MAX, std::memory_order_release);
+                    if (qs->callback) qs->callback(HSA_STATUS_ERROR_EXCEPTION, &qs->pub, qs->cb_data);
+                    qs->read_idx.store(r + 1u, std::memory_order_release);
+                    continue;
+                }
+                fault_countdown.store(fc - 1u, std::memory_order_release);
+            }
+            const uint8_t acq = (hdr >> HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) & 0x3u;
+            const uint8_t rel = (hdr >> HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE) & 0x3u;
+            if (ptype == HSA_PACKET_TYPE_VENDOR_SPECIFIC) {
+                hsa_amd_barrier_value_packet_t bp{};
+                std::memcpy(&bp, slot, sizeof(bp));
+                CHECK(bp.header.AmdFormat == HSA_AMD_PACKET_TYPE_BARRIER_VALUE);
+                CHECK(bp.header.reserved == 0 && bp.reserved0 == 0 && bp.reserved1 == 0 &&
+                      bp.reserved2 == 0 && bp.reserved3 == 0);
+                CHECK(acq == HSA_FENCE_SCOPE_SYSTEM);
+                Signal *sig = find_signal(bp.signal.handle);
+                CHECK(sig != nullptr);
+                /* Exact signed int64_t comparison matching HSA AQL specification. */
+                while (!stop.load(std::memory_order_acquire) &&
+                       !qs->inactivated.load(std::memory_order_acquire)) {
+                    const hsa_signal_value_t masked =
+                        sig->value.load(std::memory_order_acquire) & bp.mask;
+                    bool met = false;
+                    switch (static_cast<hsa_signal_condition_t>(bp.cond)) {
+                    case HSA_SIGNAL_CONDITION_EQ: met = masked == bp.value; break;
+                    case HSA_SIGNAL_CONDITION_NE: met = masked != bp.value; break;
+                    case HSA_SIGNAL_CONDITION_LT: met = masked < bp.value; break;
+                    case HSA_SIGNAL_CONDITION_GTE: met = masked >= bp.value; break;
+                    }
+                    if (met) break;
+                    std::this_thread::yield();
+                }
+                if (bp.completion_signal.handle) {
+                    if (Signal *cs = find_signal(bp.completion_signal.handle))
+                        cs->value.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } else if (ptype == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
+                hsa_kernel_dispatch_packet_t dp{};
+                std::memcpy(&dp, slot, sizeof(dp));
+                CHECK(dp.private_segment_size == 0u);
+                CHECK(dp.workgroup_size_x > 0u && dp.grid_size_x >= dp.workgroup_size_x);
+                if (dp.kernel_object == kCpTransferObj) {
+                    const auto *args = static_cast<const AqlCpTransferArgs *>(dp.kernarg_address);
+                    CHECK(args != nullptr && args->guard != nullptr && args->slot != nullptr);
+                    const uint64_t seen = __atomic_load_n(args->guard, __ATOMIC_ACQUIRE);
+                    if (!valid_signal(seen, 1)) {
+                        if (args->err) __atomic_store_n(args->err, 1u, __ATOMIC_RELEASE);
+                        if (args->dst) std::memset(args->dst, 0, size_t(args->words) * 16u);
+                    } else if (args->src) {
+                        CHECK(rel == HSA_FENCE_SCOPE_SYSTEM);
+                        std::memcpy(args->slot->tx, args->src, size_t(args->words) * 16u);
+                    } else {
+                        std::memcpy(args->dst, args->slot->result, size_t(args->words) * 16u);
+                    }
+                } else if (dp.kernel_object == kDequantEngramObj) {
+                    const auto *args = static_cast<const AqlDequantEngramArgs *>(dp.kernarg_address);
+                    CHECK(args != nullptr);
+                    if (args->decode) {
+                        const uint64_t seen = __atomic_load_n(args->guard, __ATOMIC_ACQUIRE);
+                        if (!valid_signal(seen, 1)) {
+                            if (args->err) __atomic_store_n(args->err, 1u, __ATOMIC_RELEASE);
+                            if (args->out) std::memset(args->out, 0, size_t(dp.grid_size_x / 256u) * 2048u * 2u);
+                        }
+                    }
+                } else if (dp.kernel_object == kDummyComputeObj) {
+                    const auto *val = static_cast<const uint32_t *>(dp.kernarg_address);
+                    last_custom_arg.store(*val, std::memory_order_release);
+                    custom_kernel_runs.fetch_add(1, std::memory_order_acq_rel);
+                } else {
+                    CHECK(false);
+                }
+                if (dp.completion_signal.handle) {
+                    if (Signal *cs = find_signal(dp.completion_signal.handle))
+                        cs->value.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } else if (ptype == HSA_PACKET_TYPE_BARRIER_AND) {
+                hsa_barrier_and_packet_t ba{};
+                std::memcpy(&ba, slot, sizeof(ba));
+                CHECK(rel == HSA_FENCE_SCOPE_SYSTEM);
+                if (ba.completion_signal.handle) {
+                    if (Signal *cs = find_signal(ba.completion_signal.handle))
+                        cs->value.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } else {
+                CHECK(false);
+            }
+            __atomic_store_n(slot, uint32_t(HSA_PACKET_TYPE_INVALID), __ATOMIC_RELEASE);
+            qs->read_idx.store(r + 1u, std::memory_order_release);
+        }
+    }
+};
+
+} // namespace
+
+static void test_aql_native_queue() {
+    FakeHsaRuntime fake;
+    FakeHsaRuntime::active = &fake;
+    const HsaOps ops = fake.ops();
+
+    /* 1. Multi-GPU agent selection & pool validation (exact PCI, UUID, mismatch, missing). */
+    {
+        AqlContext bad_ctx;
+        AqlAgentSelector empty{};
+        CHECK(bad_ctx.init(empty, ops) == HM_ENGINE_E_INVALID);
+
+        AqlAgentSelector missing{};
+        missing.has_pci = true;
+        missing.pci_domain = 0;
+        missing.pci_bus = 0x99u;
+        missing.pci_device = 0;
+        CHECK(bad_ctx.init(missing, ops) == HM_ENGINE_E_HIP);
+
+        AqlAgentSelector mismatch{};
+        mismatch.has_pci = true;
+        mismatch.pci_bus = 0xc3u;
+        mismatch.has_uuid = true;
+        std::snprintf(mismatch.uuid, sizeof(mismatch.uuid), "GPU-2222222222222222");
+        CHECK(bad_ctx.init(mismatch, ops) == HM_ENGINE_E_HIP);
+
+        AqlContext ctx1;
+        AqlAgentSelector sel1{};
+        sel1.has_pci = true;
+        sel1.pci_domain = 0;
+        sel1.pci_bus = 0xc3u;
+        sel1.pci_device = 0;
+        CHECK(ctx1.init(sel1, ops, 2048u, 65536u, true) == HM_ENGINE_OK);
+        CHECK(ctx1.gpu_agent().handle == 20u && ctx1.cpu_agent().handle == 10u);
+        CHECK(ctx1.main_queue().valid() && ctx1.has_side_queue() && ctx1.side_queue().valid());
+        CHECK(fake.find_queue(ctx1.main_queue().handle)->priority == HSA_AMD_QUEUE_PRIORITY_NORMAL);
+        CHECK(fake.find_queue(ctx1.side_queue().handle)->priority == HSA_AMD_QUEUE_PRIORITY_HIGH);
+        CHECK(ctx1.main_queue().handle->size == 2048u);
+        CHECK(!fake.gpu_accessible.empty());
+
+        AqlContext ctx2;
+        AqlAgentSelector sel2{};
+        sel2.has_uuid = true;
+        std::snprintf(sel2.uuid, sizeof(sel2.uuid), "GPU-2222222222222222");
+        CHECK(ctx2.init(sel2, ops, 1024u, 32768u, false) == HM_ENGINE_OK);
+        CHECK(ctx2.gpu_agent().handle == 21u && !ctx2.has_side_queue());
+    }
+
+    /* 2. Signed barrier-value sentinel witness: mask=-1 deadlocks on UINT64_MAX, INT64_MAX releases. */
+    {
+        const hsa_signal_value_t err_signed = static_cast<hsa_signal_value_t>(HM_RDMA_SIGNAL_ERROR);
+        CHECK(err_signed == -1);
+        CHECK(!((err_signed & -1LL) >= 1LL));
+        CHECK((err_signed & kAqlBarrierErrorMask) >= 1LL);
+        CHECK(!((0LL & kAqlBarrierErrorMask) >= 1LL));
+        CHECK((1LL & kAqlBarrierErrorMask) >= 1LL);
+    }
+
+    /* 3. End-to-end 85-op CpProgram AQL replay across all 5 shapes + dynamic b=7 + fault injection. */
+    Engine e;
+    LocalReduction local;
+    constexpr unsigned kMaxElems = 16u * 5u * kHidden;
+    std::vector<uint8_t> mapped0(kMaxElems * 6u, 0), mapped1(kMaxElems * 6u, 0);
+    local.mapped[0] = mapped0.data();
+    local.mapped[1] = mapped1.data();
+    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+    e.fabric.connected = true;
+    e.fabric_slots = 2;
+    uint32_t dev_err = 0;
+    e.device_error = &dev_err;
+
+    AqlAgentSelector sel{};
+    sel.has_pci = true;
+    sel.pci_bus = 0xc3u;
+    e.cp = std::make_unique<CpProgram>();
+    auto &cp = *e.cp;
+    cp.timeout_ms = 2000u;
+    CHECK(cp.init_with_ops(sel, ops, 4096u, 512u * 1024u, true) == HM_ENGINE_OK);
+
+    AqlKernelInfo dummy_k{};
+    CHECK(cp.aql->resolve_kernel("hm_aql_dummy_compute.kd", dummy_k) == HM_ENGINE_OK);
+
+    auto *main_qs = fake.find_queue(cp.aql->main_queue().handle);
+    CHECK(main_qs != nullptr);
+    std::atomic<bool> stop_cp{false};
+    std::thread cp_thread([&] { fake.run_packet_processor(main_qs, stop_cp); });
+
+    start_prefill_worker(e);
+
+    std::vector<float> fp32_in(kMaxElems, 1.5f);
+    std::vector<uint16_t> bf16_in(kMaxElems, f32_to_bf16(-2.f));
+    std::vector<uint16_t> out(kMaxElems, 0);
+    EngramPrefetch::Job job;
+    job.ready[0] = 16;
+    job.ready[1] = 16;
+
+    for (unsigned s = 0; s < cp.batches.size(); ++s) {
+        const unsigned rows = kDecodeRows[s];
+        CHECK(cp.begin_batch(s, rows) == HM_ENGINE_OK);
+        for (auto &c : cp.calls) {
+            if (!c.cols) {
+                const uint64_t *guard = nullptr;
+                CHECK(cp.wait_engram(e, c.engram, &guard) == HM_ENGINE_OK && guard == c.done);
+                continue;
+            }
+            const void *src = c.fp32 ? static_cast<const void *>(fp32_in.data())
+                                     : static_cast<const void *>(bf16_in.data());
+            CHECK(cp.reduce(e, src, out.data(), rows * c.cols, c.fp32) == HM_ENGINE_OK);
+        }
+        CHECK(cp.cursor == kCpOps && cp.end_batch(HM_ENGINE_OK) == HM_ENGINE_OK);
+        CHECK(cp.ready(s));
+        /* 83 reductions * 4 packets + 2 engram barriers + 1 step_done barrier = 335 packets. */
+        CHECK(cp.batches[s].packets.size() == 83u * 4u + 2u + 1u);
+
+        for (unsigned fault : {UINT32_MAX, 0u, 41u, 82u}) {
+            e.fabric_fatal = false;
+            local.calls = 0;
+            local.fail_at = fault;
+            dev_err = 0;
+            std::fill_n(out.data(), rows * kHidden, uint16_t(0x1234));
+            const uint64_t rings_before = main_qs->doorbell_rings.load(std::memory_order_acquire);
+            auto status = cp.replay(e, s, job);
+            const uint64_t rings_after = main_qs->doorbell_rings.load(std::memory_order_acquire);
+            CHECK(rings_after - rings_before == 1u);
+            const bool ok = fault == UINT32_MAX;
+            CHECK(status == (ok ? HM_ENGINE_OK : HM_ENGINE_E_RDMA));
+            CHECK((dev_err == 0u) == ok);
+            CHECK(e.fabric_fatal != ok);
+            CHECK(local.calls == (ok ? 83u : fault + 1u));
+            for (unsigned i = 0; i < rows * kHidden; ++i)
+                CHECK(out[i] == (ok ? f32_to_bf16(1.5f) : uint16_t(0)));
+        }
+    }
+
+    /* 4. Dynamic b=7 batch with patchable kernarg + custom kernel dispatch. */
+    {
+        size_t patch_off = 0;
+        uint32_t step_tag = 77u;
+        CHECK(cp.begin_dynamic_batch(7u) == HM_ENGINE_OK);
+        CHECK(cp.enqueue_kernel(dummy_k, 1u, 1u, 1u, 32u, 1u, 1u, 0u, &step_tag, sizeof(step_tag),
+                                true, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_AGENT,
+                                &patch_off) == HM_ENGINE_OK);
+        for (auto &c : cp.calls) {
+            if (!c.cols) {
+                const uint64_t *guard = nullptr;
+                CHECK(cp.wait_engram(e, c.engram, &guard) == HM_ENGINE_OK && guard == c.done);
+                continue;
+            }
+            const void *src = c.fp32 ? static_cast<const void *>(fp32_in.data())
+                                     : static_cast<const void *>(bf16_in.data());
+            CHECK(cp.reduce(e, src, out.data(), 7u * c.cols, c.fp32) == HM_ENGINE_OK);
+        }
+        CHECK(cp.end_batch(HM_ENGINE_OK) == HM_ENGINE_OK && cp.dynamic_ready());
+        e.fabric_fatal = false;
+        local.calls = 0;
+        local.fail_at = UINT32_MAX;
+        dev_err = 0;
+        CHECK(cp.replay_dynamic(e, 7u, job) == HM_ENGINE_OK);
+        CHECK(fake.custom_kernel_runs.load() == 1u && fake.last_custom_arg.load() == 77u);
+        /* Patch kernarg cleanly while idle, verify rejection while in_flight. */
+        step_tag = 99u;
+        CHECK(cp.dynamic_batch.patch_kernarg(patch_off, &step_tag, sizeof(step_tag)));
+        cp.dynamic_batch.in_flight = true;
+        CHECK(!cp.dynamic_batch.patch_kernarg(patch_off, &step_tag, sizeof(step_tag)));
+        CHECK(!cp.dynamic_batch.clear());
+        cp.dynamic_batch.in_flight = false;
+        CHECK(cp.replay_dynamic(e, 7u, job) == HM_ENGINE_OK);
+        CHECK(fake.custom_kernel_runs.load() == 2u && fake.last_custom_arg.load() == 99u);
+    }
+
+    /* 5. Engram failure and bounded timeout fail closed without hanging. */
+    {
+        e.fabric_fatal = false;
+        local.calls = 0;
+        local.fail_at = UINT32_MAX;
+        dev_err = 0;
+        job.ready[0] = -1;
+        CHECK(cp.replay(e, 0u, job) == HM_ENGINE_E_LOAD && e.fabric_fatal && dev_err != 0u);
+
+        e.fabric_fatal = false;
+        local.calls = 0;
+        dev_err = 0;
+        job.ready[0] = 0; /* Never completes -> must time out cleanly. */
+        cp.timeout_ms = 25u;
+        CHECK(cp.replay(e, 0u, job) == HM_ENGINE_E_LOAD && e.fabric_fatal && dev_err != 0u);
+        job.ready[0] = 16;
+        cp.timeout_ms = 2000u;
+    }
+
+    /* 6. Ring-full backpressure timeout inactivates queue cleanly. */
+    {
+        AqlContext ring_ctx;
+        CHECK(ring_ctx.init(sel, ops, 512u, 4096u, false) == HM_ENGINE_OK);
+        auto *rqs = fake.find_queue(ring_ctx.main_queue().handle);
+        rqs->write_idx.store(511u, std::memory_order_release);
+        rqs->read_idx.store(0u, std::memory_order_release);
+        AqlBatch b;
+        CHECK(ring_ctx.bind_batch_arena(b, 0u, 4096u));
+        CHECK(b.add_barrier_and(true, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_SYSTEM));
+        CHECK(ring_ctx.main_queue().submit_batch(b.packets, 15u, nullptr) == HM_ENGINE_E_HIP);
+        CHECK(rqs->inactivated.load(std::memory_order_acquire));
+        CHECK(!ring_ctx.main_queue().valid());
+    }
+
+    /* 7. Async HSA queue error callback wakes submitter + worker and latches fault. */
+    {
+        e.fabric_fatal = false;
+        local.calls = 0;
+        local.fail_at = UINT32_MAX;
+        dev_err = 0;
+        fake.fault_countdown.store(3u, std::memory_order_release);
+        CHECK(cp.replay(e, 0u, job) == HM_ENGINE_E_HIP);
+        CHECK(cp.aql->has_fault() && e.fabric_fatal);
+        /* Subsequent replay on a faulted queue must fail closed immediately. */
+        CHECK(cp.replay(e, 0u, job) == HM_ENGINE_E_PROTOCOL);
+    }
+
+    stop_cp.store(true, std::memory_order_release);
+    cp_thread.join();
+    stop_prefill_worker(e);
+    e.cp.reset();
+    FakeHsaRuntime::active = nullptr;
 }
 
 // Give the real progress worker only two reusable transport slots. Vary the
@@ -5284,6 +5978,98 @@ static void test_shortlist() {
     }
 }
 
+static void test_tier1_fusions() {
+    /* 1. F6 HeadRows::all_greedy gate (must disable fusion on mixed greedy+sampled batches). */
+    {
+        StepPlan plan;
+        SlotMeta g{}, s{};
+        g.sp.temperature = 0.f;
+        s.sp.temperature = 0.7f;
+        plan.slots = {g, s};
+        plan.rows.push_back({1, 0, 10, 0, 0, UINT32_MAX, 2u});
+        HeadRows hr;
+        CHECK(hr.build(plan) && hr.greedy && hr.all_greedy && hr.size == 1u);
+
+        plan.rows.push_back({2, 0, 11, 0, 1, UINT32_MAX, 2u});
+        CHECK(hr.build(plan) && hr.greedy && !hr.all_greedy && hr.size == 2u);
+
+        plan.rows[0].flags = 0u; /* only sampled row emits */
+        CHECK(hr.build(plan) && !hr.greedy && !hr.all_greedy && hr.size == 1u);
+    }
+
+    /* 2. F6 shortlist_key <-> decode_shortlist_key exact order, ties, -inf, +/-0. */
+    {
+        const uint32_t col_off = 43104u;
+        const float vals[] = {-INFINITY, -1e20f, -3.5f, -0.0001f, -0.f, 0.f, 1e-30f, 1.5f, 1e20f};
+        uint64_t prev_key = 0ULL;
+        for (size_t i = 0; i < std::size(vals); ++i) {
+            const uint32_t local_id = 17u;
+            const uint64_t k = shortlist_key(vals[i], local_id);
+            CHECK(k > 0ULL);
+            if (i > 0 && vals[i] > vals[i - 1]) CHECK(k > prev_key);
+            uint32_t tok = 0;
+            float out = 0.f;
+            decode_shortlist_key(k, col_off, tok, out);
+            CHECK(tok == col_off + local_id);
+            if (vals[i] == 0.f) CHECK(out == 0.f);
+            else CHECK(std::memcmp(&out, &vals[i], sizeof(float)) == 0);
+            prev_key = k;
+        }
+        /* Equal values MUST break ties to smaller local_id (larger 65535 - id). */
+        const uint64_t k_lo = shortlist_key(2.25f, 5u);
+        const uint64_t k_hi = shortlist_key(2.25f, 6u);
+        CHECK(k_lo > k_hi);
+        uint32_t tok = 0;
+        float out = 0.f;
+        decode_shortlist_key(std::max(k_lo, k_hi), col_off, tok, out);
+        CHECK(tok == col_off + 5u && out == 2.25f);
+        /* Empty key decodes to UINT32_MAX / -INFINITY. */
+        decode_shortlist_key(0ULL, col_off, tok, out);
+        CHECK(tok == UINT32_MAX && std::isinf(out) && out < 0.f);
+    }
+
+    /* 3. F4a M=1 ring-slot disjointness proof across p0 in [0..4096]. */
+    for (uint32_t p0 = 0; p0 <= 4096u; ++p0) {
+        const uint32_t w_start = p0 >= uint32_t(kWindow - 1) ? p0 - uint32_t(kWindow - 1) : 0u;
+        const uint32_t write_slot = p0 % uint32_t(kWindow);
+        for (uint32_t pos = w_start; pos < p0; ++pos)
+            CHECK((pos % uint32_t(kWindow)) != write_slot);
+    }
+
+    /* 4. F4c multi-sequence fusion predicate (safe on b=7 count=1 when cr==0 or reuse). */
+    {
+        AttentionBatch b{};
+        for (unsigned i = 0; i < 7u; ++i) {
+            Run r{i, i, 1u, 300u + i, int(i)};
+            CHECK(b.append(r, 2u));
+        }
+        CHECK(ops::can_fuse_multi_kv_window(b, 0u, false));
+        CHECK(!ops::can_fuse_multi_kv_window(b, 2u, false));
+        CHECK(ops::can_fuse_multi_kv_window(b, 2u, true));
+        b.entries[3].prefix = reinterpret_cast<uint8_t *>(0x1000);
+        CHECK(!ops::can_fuse_multi_kv_window(b, 2u, true));
+        b.entries[3].prefix = nullptr;
+        b.entries[2].count = 2u;
+        CHECK(!ops::can_fuse_multi_kv_window(b, 0u, false));
+    }
+
+    /* 5. F1b/F6 host argument fail-closed guards (no GPU required). */
+    {
+        TensorRef bad_w{};
+        uint16_t dummy_x[32]{};
+        uint32_t tok = 0, counters[64]{};
+        float val = 0.f;
+        CHECK(ops::head_gemv_local_argmax(bad_w, dummy_x, 0u, 0u, &tok, &val, counters) ==
+              HM_ENGINE_E_INVALID);
+        CHECK(ops::head_gemv_local_argmax(bad_w, dummy_x, 17u, 0u, &tok, &val, counters) ==
+              HM_ENGINE_E_INVALID);
+        CHECK(ops::hc_proj_sinkhorn(nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr) == HM_ENGINE_E_INVALID);
+        CHECK(ops::hc_proj_sinkhorn(nullptr, nullptr, 9u, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr) == HM_ENGINE_E_INVALID);
+    }
+}
+
 int run_fabric_parity();
 
 int main(int argc, char **argv) {
@@ -5340,6 +6126,7 @@ int main(int argc, char **argv) {
     test_dspark_options();
     test_pipe_progress();
     test_cp_progress();
+    test_aql_native_queue();
     test_cp_graph();
     test_pipe_transfers();
     test_multi_attention();
@@ -5375,6 +6162,7 @@ int main(int argc, char **argv) {
     test_head_chunks();
     test_workspace_layout();
     test_workspace_bounds();
+    test_tier1_fusions();
     std::printf("runtime_tests: all checks passed\n");
     return 0;
 }

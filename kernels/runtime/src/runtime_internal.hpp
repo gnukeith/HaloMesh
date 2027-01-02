@@ -5,6 +5,7 @@
 #include "halomesh_kernels.h"
 #include "halomesh_hmidx.h"
 #include "halomesh_transport.h"
+#include "aql_dispatch.hpp"
 #include "pipeline.hpp"
 #include "../../hip/packed.hpp"
 
@@ -107,6 +108,21 @@ inline uint64_t shortlist_key(float v, unsigned id) {
     unsigned u = v == 0.f ? 0u : __builtin_bit_cast(uint32_t, v);
     unsigned ordered = u & 0x80000000u ? ~u : u ^ 0x80000000u;
     return (uint64_t(ordered) << 16) | (65535u - id);
+}
+#if defined(__HIP__)
+__attribute__((host, device))
+#endif
+inline void decode_shortlist_key(uint64_t key, uint32_t col_off, uint32_t &token, float &val) {
+    if (key == 0ULL) {
+        token = UINT32_MAX;
+        val = -INFINITY;
+        return;
+    }
+    const uint32_t local_id = 65535u - static_cast<uint32_t>(key & 0xffffu);
+    const uint32_t ordered = static_cast<uint32_t>(key >> 16);
+    const uint32_t raw_bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+    val = __builtin_bit_cast(float, raw_bits);
+    token = col_off + local_id;
 }
 constexpr uint32_t kSpecSlots = HM_STEP_MAX_SLOTS;
 // A run shares its window span. After top-k saturation each query can
@@ -596,9 +612,11 @@ struct StepPlan {
 struct HeadRows {
     unsigned source[kMaxRows], offset[HM_STEP_MAX_SLOTS], size = 0;
     bool greedy = false;
+    bool all_greedy = false;
     bool build(const StepPlan &plan) {
         size = 0;
         greedy = false;
+        all_greedy = true;
         std::fill_n(offset,HM_STEP_MAX_SLOTS,UINT32_MAX);
         if (plan.slots.size() > HM_STEP_MAX_SLOTS || plan.rows.size() > kMaxRows) return false;
         for (unsigned r = 0; r < plan.rows.size(); ++r) {
@@ -609,8 +627,11 @@ struct HeadRows {
             if (offset[i] == UINT32_MAX) offset[i] = size;
             else if (!plan.spec_verify) return false;
             source[size++] = r;
-            greedy |= !(plan.slots[i].sp.temperature > 0.f);
+            const bool row_greedy = !(plan.slots[i].sp.temperature > 0.f);
+            greedy |= row_greedy;
+            all_greedy &= row_greedy;
         }
+        all_greedy &= size > 0;
         return true;
     }
 };
@@ -760,6 +781,8 @@ struct EngramPrefetch {
         uint8_t *mapped[2]{};
         std::atomic<int> ready[2]{};
         bool wait(unsigned layer, unsigned end);
+        bool wait_bounded(unsigned layer, unsigned end, uint32_t timeout_ms,
+                          const std::atomic<bool> *abort = nullptr);
     };
     using Gather = decltype(&hm_engram_gather_8col_progressive_flat);
     hm_engine_status_t start(Engine &e, Gather gather = hm_engram_gather_8col_progressive_flat,
@@ -825,27 +848,77 @@ struct CpCall {
     uint64_t *acquired = nullptr, *ready = nullptr, *done = nullptr;
 };
 struct CpProgram {
-    struct MemoryOps;
-    std::unique_ptr<MemoryOps> memops;
+    std::unique_ptr<AqlContext> aql;
     std::array<CpCall,kCpOps> calls{};
-    std::array<DecodeGraph,std::size(kDecodeRows)> graphs{};
-    void *context = nullptr;
+    std::array<AqlSignal,kCpOps> acquired_sigs{}, ready_sigs{}, done_sigs{};
+    AqlSignal step_done_sig{}, inputs_ready{};
+    AqlDispatch dispatch;
+    std::array<AqlBatch,std::size(kDecodeRows)> batches{};
+    AqlBatch dynamic_batch;
+    AqlKernelInfo cp_transfer_kernel{};
+    AqlKernelInfo dequant_engram_kernel{};
     CpBuffers *slots = nullptr;
     EngramPrefetch::Job *prefetch = nullptr;
     std::atomic<bool> aborted{false};
-    unsigned rows = 0, cursor = 0;
-    bool capturing = false;
+    uint32_t timeout_ms = kAqlDefaultTimeoutMs;
+    unsigned rows = 0, dynamic_rows = 0, cursor = 0, active_shape = UINT32_MAX;
+    bool capturing = false, building_dynamic = false, slots_from_aql = false;
 
     CpProgram();
     ~CpProgram();
     hm_engine_status_t init();
-    hm_engine_status_t reduce(Engine &e, const void *input, uint16_t *output, unsigned count, bool fp32);
+    hm_engine_status_t init_with_ops(const AqlAgentSelector &selector, const HsaOps &ops,
+                                     uint32_t queue_size = kAqlDefaultQueueSize,
+                                     size_t kernarg_bytes = kAqlDefaultKernargBytes,
+                                     bool create_side_queue = true);
+    bool ready(unsigned shape) const { return shape < batches.size() && batches[shape].ready(); }
+    bool dynamic_ready() const { return dynamic_batch.ready(); }
+    hm_engine_status_t begin_batch(unsigned shape, unsigned batch_rows);
+    hm_engine_status_t begin_dynamic_batch(unsigned batch_rows);
+    hm_engine_status_t end_batch(hm_engine_status_t status);
+    template<class Launch>
+    hm_engine_status_t record_decode(void *stream, unsigned n, Launch launch) {
+        if (!inputs_ready.valid() || !stream) return HM_ENGINE_E_PROTOCOL;
+        auto st = begin_dynamic_batch(n);
+        if (st != HM_ENGINE_OK) return st;
+        try {
+            if (!dynamic_batch.add_barrier_value(inputs_ready.handle,1,HSA_SIGNAL_CONDITION_EQ,
+                                                  -1,true,HSA_FENCE_SCOPE_SYSTEM,HSA_FENCE_SCOPE_AGENT))
+                return end_batch(HM_ENGINE_E_PROTOCOL);
+            AqlRecording record(*aql,dispatch,dynamic_batch,stream);
+            if (record.status == HM_ENGINE_OK) st = launch();
+            if (record.status != HM_ENGINE_OK) st = record.status;
+        } catch (...) {
+            st = HM_ENGINE_E_CAPACITY;
+        }
+        return end_batch(st);
+    }
+    hm_engine_status_t enqueue_kernel(const AqlKernelInfo &kernel, uint32_t blocks_x,
+                                      uint32_t blocks_y, uint32_t blocks_z, uint16_t wg_x,
+                                      uint16_t wg_y, uint16_t wg_z, uint32_t dynamic_lds,
+                                      const void *explicit_args, size_t explicit_bytes,
+                                      bool barrier = true,
+                                      hsa_fence_scope_t acq = HSA_FENCE_SCOPE_AGENT,
+                                      hsa_fence_scope_t rel = HSA_FENCE_SCOPE_AGENT,
+                                      size_t *out_kernarg_offset = nullptr);
+    hm_engine_status_t enqueue_dequant_engram(Engine &e, const uint8_t *payload, uint16_t *out,
+                                              uint32_t count, const DecodeState *decode,
+                                              unsigned layer, const uint64_t *guard);
+    hm_engine_status_t reduce(Engine &e, const void *input, uint16_t *output, unsigned count,
+                              bool fp32);
     hm_engine_status_t wait_engram(Engine &e, int layer, const uint64_t **guard);
-    bool wait_node(void *stream, unsigned index, bool acquire);
     hm_engine_status_t replay(Engine &e, unsigned shape, EngramPrefetch::Job &job);
+    hm_engine_status_t replay_dynamic(Engine &e, unsigned batch_rows, EngramPrefetch::Job &job);
     hm_engine_status_t progress(Engine &e);
+    void abort();
+private:
+    AqlBatch *active_batch();
+    hm_engine_status_t replay_batch(Engine &e, AqlBatch &batch, unsigned batch_rows,
+                                    EngramPrefetch::Job &job);
+    void fail_signals(unsigned from_op);
 };
-bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr);
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr,
+                uint32_t timeout_ms = kAqlDefaultTimeoutMs);
 
 struct AttentionBatch;
 struct Engine {
@@ -1434,6 +1507,7 @@ SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create);
 /* Device glue kernel wrappers (runtime_ops.hip). All buffers are device pointers. */
 namespace ops {
 void set_ctx(void *stream, uint32_t *device_error);
+void aql_kernel_symbols(const void **cp_transfer_fn, const void **dequant_engram_fn);
 void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows);
 void dfly_prepare(Engine &e, const DflyBatch &batch);
 void dfly_anchors(Engine &e, const DflyBatch &batch);
@@ -1484,6 +1558,19 @@ bool wait_flag(void *stream, const uint64_t *flag, uint64_t seq, uint32_t *devic
 void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n_rows,
              uint32_t col_off, uint32_t out_cols, float *out, float *partial,
              uint32_t *counters, unsigned original = 0);
+hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t n_rows,
+                                    const float *scale, const float *base, float *hc_mix_out,
+                                    float *sinkhorn_out, float *partial, uint32_t *counters);
+hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
+                                     const uint32_t *positions, uint32_t rows, int layer,
+                                     uint8_t *packed_out, uint16_t *dfly_dst = nullptr);
+hm_engine_status_t qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
+                                         uint16_t *kv_full, const uint16_t *kv_norm,
+                                         const uint32_t *positions, uint32_t rows, int layer,
+                                         uint8_t *packed_out, uint16_t *dfly_dst = nullptr);
+hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x, uint32_t rows,
+                                          uint32_t col_off, uint32_t *tokens, float *vals,
+                                          uint32_t *scratch_counters);
 // Match the four multiply-adds in the unfused gfx11 mix before squaring for RMSNorm.
 #if defined(__HIP__)
 __attribute__((host, device))
@@ -1598,6 +1685,26 @@ void attention_kv_build(const uint8_t *window_packed, uint32_t win_count, const 
                         const uint32_t *table, uint32_t page_count, uint32_t source,
                         const int32_t *topk_pos, uint32_t topk_n, uint16_t *kv_out,
                         int32_t *idx_out, bool reuse = false);
+void decode_kv_prep_m1(uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start, uint32_t p0,
+                       const uint8_t *pages, const uint32_t *table, uint32_t page_count,
+                       uint32_t source, const int32_t *topk_pos, uint32_t topk_n, uint16_t *kv_out,
+                       int32_t *idx_out, bool reuse = false);
+void attention_kv_build_direct(const uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start,
+                               uint32_t p0, uint32_t cnt, uint8_t *save, const uint8_t *pages,
+                               const uint32_t *table, uint32_t page_count, uint32_t source,
+                               uint32_t n_run, uint16_t *kv_out, int32_t *idx_out,
+                               bool reuse = false);
+void ring_update_and_shared_indices(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0,
+                                    uint32_t cnt, int32_t *out, const uint32_t *positions,
+                                    uint32_t width, uint32_t w_start, uint32_t win_span,
+                                    uint32_t cr, const uint32_t *picks, const int32_t *unpacked);
+inline bool can_fuse_multi_kv_window(const AttentionBatch &batch, unsigned cr, bool reuse) {
+    if (!batch.size || (cr != 0u && !reuse)) return false;
+    for (unsigned i = 0; i < batch.size; ++i) {
+        if (batch.entries[i].count != 1u || batch.entries[i].prefix != nullptr) return false;
+    }
+    return true;
+}
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,

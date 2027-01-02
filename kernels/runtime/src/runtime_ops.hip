@@ -194,6 +194,215 @@ __global__ void k_hc_proj_split(const Bf8 *x, const Fl4 *fn, unsigned col_off, u
         out[j*out_cols+col_off+m] = total(j*16+8)*rsqrtf(total(j*16)/kHcDim + 1e-20f);
 }
 
+template <unsigned Stride> __device__ __forceinline__ float hc_sum4(float v) {
+    v += hm::exchange<Stride>(v);
+    return v + hm::exchange<Stride * 2>(v);
+}
+
+/* F1b: Fused HC projection (replicated 24-row fn, M=1..8) + exact Sinkhorn.
+ * Uses counters[0..23] for per-column 8-split arrival and counters[24] for
+ * 24-column arrival; all counters self-reset to 0 before returning. */
+template <unsigned R>
+__global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *scale,
+                                   const float *base, float *hc_mix_out, float *sinkhorn_out,
+                                   float *partial, uint32_t *counters, uint32_t *err) {
+    constexpr unsigned chunks = kHcDim / 8;
+    unsigned m = blockIdx.x, split = blockIdx.y, t = threadIdx.x;
+    unsigned start = R == 1 ? split * (chunks / 8) : split * 32;
+    unsigned end = R == 1 ? start + chunks / 8 : chunks;
+    float ss[R]{}, dot[R]{};
+    for (unsigned i = start + t; i < end; i += 256) {
+        auto *w = fn + 2 * (m * chunks + i);
+        Fl4 lo = w[0], hi = w[1];
+#pragma unroll
+        for (unsigned j = 0; j < R; ++j) {
+            Bf8 v = x[j * chunks + i];
+            ss[j] = hc_square(ss[j], v);
+            dot[j] = hc_dot(dot[j], v, lo, hi);
+        }
+    }
+    __shared__ float sh[8];
+    partial += m * R * 16;
+#pragma unroll
+    for (unsigned j = 0; j < R; ++j) {
+        float s = R == 1 ? block_sum(ss[j], sh) : hm::sum_wave(ss[j]);
+        float d = R == 1 ? block_sum(dot[j], sh) : hm::sum_wave(dot[j]);
+        if (!t) {
+            partial[j * 16 + split] = s;
+            partial[j * 16 + 8 + split] = d;
+        }
+    }
+    if (t >= 32) return;
+    int col_last = 0;
+    if (!t) {
+        __threadfence();
+        col_last = (__hip_atomic_fetch_add(counters + m, 1u, __ATOMIC_ACQ_REL,
+                                           __HIP_MEMORY_SCOPE_AGENT) == 7u) ? 1 : 0;
+    }
+    if (!__shfl(col_last, 0, 32)) return;
+    int all_last = 0;
+    if (!t) {
+        counters[m] = 0;
+        auto total = [&](unsigned offset) {
+            float v[8];
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i)
+                v[i] = real(__hip_atomic_load(reinterpret_cast<unsigned *>(partial) + offset + i,
+                                              __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+            if constexpr (R == 1) {
+                float sum = 0;
+                for (float a : v) sum += a;
+                return sum;
+            }
+            return ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+        };
+        for (unsigned j = 0; j < R; ++j)
+            hc_mix_out[j * 24 + m] = total(j * 16 + 8) * rsqrtf(total(j * 16) / kHcDim + 1e-20f);
+        __threadfence();
+        all_last = (__hip_atomic_fetch_add(counters + 24, 1u, __ATOMIC_ACQ_REL,
+                                           __HIP_MEMORY_SCOPE_AGENT) == 23u) ? 1 : 0;
+        if (all_last) counters[24] = 0;
+    }
+    if (!__shfl(all_last, 0, 32)) return;
+    /* Exact 16-lane Sinkhorn matching ops.hip::sinkhorn bit-for-bit. */
+    constexpr float eps = 1.e-6f;
+    const unsigned lane = t % 16, half = t / 16;
+    for (unsigned r = half; r < R; r += 2) {
+        const auto *mix_u = reinterpret_cast<const unsigned *>(hc_mix_out + r * 24);
+        float *out = sinkhorn_out + r * 24;
+        if (lane < 8) {
+            float mv = real(__hip_atomic_load(mix_u + lane, __ATOMIC_ACQUIRE,
+                                              __HIP_MEMORY_SCOPE_AGENT));
+            float z = mv * scale[lane / 4] + base[lane];
+            if (!isfinite(z)) hm::reject(err);
+            float p = 1.f / (1.f + expf(-z));
+            out[lane] = lane < 4 ? p + eps : 2.f * p;
+        }
+        float mv8 = real(__hip_atomic_load(mix_u + 8 + lane, __ATOMIC_ACQUIRE,
+                                           __HIP_MEMORY_SCOPE_AGENT));
+        float a = mv8 * scale[2] + base[8 + lane];
+        if (!isfinite(a)) hm::reject(err);
+        a = expf(a - hm::maximum<4>(a));
+        a = a / hc_sum4<1>(a) + eps;
+        a /= hc_sum4<4>(a) + eps;
+        for (int iter = 1; iter < 20; ++iter) {
+            a /= hc_sum4<1>(a) + eps;
+            a /= hc_sum4<4>(a) + eps;
+        }
+        hm::store(out, HM_FP32, 8 + lane, a, err);
+    }
+}
+
+/* F2 + F3 helper: exact ops.hip::rms_body<true, false> for aligned widths <= 2048. */
+template <unsigned Width, bool ToShared>
+__device__ __forceinline__ void rms_row_exact(uint16_t *x, const uint16_t *w, uint16_t *dst,
+                                              uint32_t *err) {
+    static_assert(Width % 8 == 0 && Width <= 2048);
+    __shared__ float sums[8];
+    const unsigned tid = threadIdx.x;
+    const bool aligned16 = ((uintptr_t(x) | uintptr_t(w) | uintptr_t(dst)) & 15u) == 0u;
+    Bf8 cached{};
+    float ss = 0.f;
+    if (aligned16) {
+        const unsigned i = tid * 8;
+        if (i < Width) {
+            cached = hm::load<Bf8>(x + i);
+            ss = hc_square(ss, cached);
+        }
+    } else {
+        for (unsigned i = tid; i < Width; i += 256) {
+            float f = expand(x[i]);
+            ss += f * f;
+        }
+    }
+    ss = hm::sum_wave(ss);
+    if ((tid % 32) == 0) sums[tid / 32] = ss;
+    hm::sync_lds();
+    const float sum = hm::sum_wave(tid % 32 < 8 ? sums[tid % 32] : 0.f);
+    if (!isfinite(sum)) hm::reject(err);
+    const float inv = rsqrtf(sum / float(Width) + 1e-20f);
+    if (aligned16) {
+        const unsigned i = tid * 8;
+        if (i < Width) {
+            Bf8 wv = hm::load<Bf8>(w + i);
+            bool bad = false;
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                cached[j] = bf16(expand(cached[j]) * inv * expand(wv[j]));
+                bad |= (cached[j] & 0x7f80) == 0x7f80;
+            }
+            if (bad) hm::reject(err);
+            __builtin_memcpy(dst + i, &cached, sizeof(cached));
+        }
+    } else {
+        for (unsigned i = tid; i < Width; i += 256)
+            hm::store(dst, HM_BF16, i, expand(x[i]) * inv * expand(w[i]), err);
+    }
+}
+
+__device__ __forceinline__ void pack_window_row_fused(uint16_t *kv_row, const uint16_t *kv_norm,
+                                                      uint32_t pos, int layer, uint8_t *packed_row,
+                                                      uint16_t *dfly_row, uint32_t *err) {
+    __shared__ alignas(16) uint16_t kv_sh[kKVDim];
+    const unsigned t = threadIdx.x;
+    /* 1. Exact kv_norm(512) -> BF16 rounded in kv_sh. */
+    rms_row_exact<kKVDim, true>(kv_row, kv_norm, kv_sh, err);
+    hm::sync_lds();
+    /* 2. Exact k_rope(64) in place on kv_sh[448..511] -> BF16 rounded. */
+    if (t < kRopeDim / 2) {
+        const float phase = float(pos) * frequency(layer, int(t));
+        float s, c;
+        sincosf(phase, &s, &c);
+        uint16_t *p = kv_sh + (kKVDim - kRopeDim) + 2u * t;
+        const float a = expand(p[0]), b = expand(p[1]);
+        p[0] = bf16(a * c - b * s);
+        p[1] = bf16(b * c + a * s);
+    }
+    hm::sync_lds();
+    /* 3. Write rotated BF16 to kv_full (and dfly_staged if active) + exact FP8 window quant. */
+    const uint16_t b0 = kv_sh[2u * t], b1 = kv_sh[2u * t + 1u];
+    kv_row[2u * t] = b0;
+    kv_row[2u * t + 1u] = b1;
+    if (dfly_row) {
+        dfly_row[2u * t] = b0;
+        dfly_row[2u * t + 1u] = b1;
+    }
+    const float x = expand(b0), y = expand(b1);
+    if (!isfinite(x) || !isfinite(y)) hm::reject(err);
+    const float peak = hm::maximum<16>(fmaxf(fabsf(x), fabsf(y)));
+    const uint8_t code = hm::ceil_scale(fmaxf(peak, 1.e-4f) / 448.f);
+    if ((t % 16u) == 0u) packed_row[512u + t / 16u] = code;
+    const float sc = hm::scale(code);
+    packed_row[2u * t] = hm::encode8(x / sc);
+    packed_row[2u * t + 1u] = hm::encode8(y / sc);
+}
+
+__global__ void k_pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
+                                    const uint32_t *positions, int layer, uint8_t *packed_out,
+                                    uint16_t *dfly_dst, uint32_t *err) {
+    const uint32_t r = blockIdx.x;
+    pack_window_row_fused(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
+                          packed_out + size_t(r) * kWindowBytes,
+                          dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
+}
+
+/* F2 + F3 combined when paired == true: blockIdx.y == 0 runs q_norm(1280);
+ * blockIdx.y == 1 runs kv_norm(512) -> rope -> [dfly_staged] -> window FP8 quant. */
+__global__ void k_qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
+                                        uint16_t *kv_full, const uint16_t *kv_norm,
+                                        const uint32_t *positions, int layer, uint8_t *packed_out,
+                                        uint16_t *dfly_dst, uint32_t *err) {
+    const uint32_t r = blockIdx.x;
+    if (blockIdx.y == 0u) {
+        uint16_t *qrow = qr_full + size_t(r) * kQLora;
+        rms_row_exact<kQLora, false>(qrow, q_norm, qrow, err);
+        return;
+    }
+    pack_window_row_fused(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
+                          packed_out + size_t(r) * kWindowBytes,
+                          dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
+}
+
 // One workgroup owns a single 32-lane slice of the original 256-lane
 // reduction. Its waves share a weight panel across four input rows each.
 template<unsigned Waves>
@@ -449,17 +658,18 @@ __global__ void k_copy_cols_f(const float *src, uint32_t rows, uint32_t cols, ui
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x)
         dst[size_t(r) * total_cols + col_off + c] = src[size_t(r) * cols + c];
 }
-__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const DecodeState *decode,
-                                 unsigned layer, const uint64_t *guard, uint32_t *err) {
+__device__ __forceinline__ void dequant_engram_impl(const uint8_t *payload, uint16_t *out,
+                                                    const DecodeState *decode, unsigned layer,
+                                                    const uint64_t *guard, uint32_t *err) {
     uint32_t r = blockIdx.x;
-    if (decode) {
+    if (guard) {
         auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
         if (!valid_signal(seen,1)) {
             if (!threadIdx.x) hm::reject(err);
             for (unsigned i = threadIdx.x; i < 2048; i += blockDim.x) out[r*2048+i] = 0;
             return;
         }
-        payload = decode->engram[layer];
+        if (decode) payload = decode->engram[layer];
     }
     for (int col = 0; col < 8; ++col) {
         const uint8_t *p = payload + (size_t(r) * 8 + col) * HM_ENGRAM_ROW_SLOT_BYTES;
@@ -467,6 +677,10 @@ __global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const De
         for (uint32_t d = threadIdx.x; d < 256; d += blockDim.x)
             dst[d] = bf16(fp8(p[d]) * e8m0(p[256 + d / 32]));
     }
+}
+__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const DecodeState *decode,
+                                 unsigned layer, const uint64_t *guard, uint32_t *err) {
+    dequant_engram_impl(payload, out, decode, layer, guard, err);
 }
 __global__ void k_engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw,
                               const uint16_t *kw, const uint8_t *mask, uint16_t *out) {
@@ -614,8 +828,9 @@ __global__ void k_wait_flag(const uint64_t *flag, uint64_t seq, uint32_t *err) {
         __builtin_amdgcn_s_sleep(1);
     if (!valid_signal(seen,seq)) hm::reject(err);
 }
-__global__ void k_cp_transfer(const CpBuffers *slot, const uint64_t *guard, const uint4 *src,
-                              uint4 *dst, unsigned words, uint32_t *err) {
+__device__ __forceinline__ void cp_transfer_impl(const CpBuffers *slot, const uint64_t *guard,
+                                                 const uint4 *src, uint4 *dst, unsigned words,
+                                                 uint32_t *err) {
     auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
     unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (!valid_signal(seen,1)) {
@@ -627,6 +842,10 @@ __global__ void k_cp_transfer(const CpBuffers *slot, const uint64_t *guard, cons
         if (src) static_cast<uint4 *>(slot->tx)[i] = src[i];
         else dst[i] = static_cast<const uint4 *>(slot->result)[i];
     }
+}
+__global__ void k_cp_transfer(const CpBuffers *slot, const uint64_t *guard, const uint4 *src,
+                              uint4 *dst, unsigned words, uint32_t *err) {
+    cp_transfer_impl(slot, guard, src, dst, words, err);
 }
 __global__ void k_store_u32(uint32_t *dst, uint32_t value) { *dst = value; }
 __global__ void k_gather_rows(const uint16_t *src, uint32_t cols, const uint32_t *rows,
@@ -921,6 +1140,149 @@ __global__ void k_multi_window(const AttentionBatch *desc, uint8_t *ring, const 
         if (local == kInvalidScale) hm::reject(err);
         out[r*batch.width+c] = local < 0 ? -1 : int(a.offset)+local;
     }
+}
+
+/* F4c: Fused multi-sequence decode KV unpack + ring update + shared indices when
+ * every sequence has count == 1 and (cr == 0 || reuse), proving zero ring/idx hazards. */
+__global__ void k_multi_kv_window_m1(const AttentionBatch *desc, uint8_t *ring,
+        const uint8_t *packed, const uint8_t *pages, const unsigned *tables, unsigned page_count,
+        unsigned source, unsigned layer, uint16_t *kv, int32_t *idx, int32_t *out, unsigned cr,
+        const unsigned *topk, bool reuse, unsigned kv_blocks, unsigned *err) {
+    const auto &batch = *desc;
+    const unsigned t = threadIdx.x;
+    if (blockIdx.x < kv_blocks) {
+        unsigned key = blockIdx.x;
+        const auto &a = reuse ? find_run<true, false, true>(batch, key) : find_run<true>(batch, key);
+        unsigned local = key - (reuse ? a.window_offset : a.offset);
+        key = a.offset + local;
+        auto *d = kv + key * kHeadDim;
+        if (local >= a.span) {
+            if (reuse) return;
+            unsigned group = local - a.span;
+            if (a.selected) {
+                group = topk[a.row * kIndexTopK + group];
+                if (group >= (a.pos + 1u) / cr) {
+                    zero_kv_row(d, idx + key);
+                    return;
+                }
+            }
+            gather_latent(pages, tables + a.slot * kPageTableStride, page_count, source, group, d,
+                          idx + key, local, err, a.dense);
+            return;
+        }
+        unsigned pos = a.start + local;
+        const uint8_t *src = pos < a.pos
+            ? ring + ((a.slot * kLayers + layer) * kWindow + pos % kWindow) * kWindowBytes
+            : packed + a.row * kWindowBytes;
+        unpack_window_row(src, d, t, err);
+        if (!t) idx[key] = int32_t(local);
+        return;
+    }
+    const unsigned r = blockIdx.x - kv_blocks;
+    const auto &a = find_run<false>(batch, r);
+    const unsigned pos = a.pos;
+    if (t < kWindowBytes / 4) {
+        auto *dst = reinterpret_cast<unsigned *>(
+            ring + ((a.slot * kLayers + layer) * kWindow + pos % kWindow) * kWindowBytes);
+        dst[t] = reinterpret_cast<const unsigned *>(packed + r * kWindowBytes)[t];
+    }
+    for (unsigned c = t; c < batch.width; c += blockDim.x) {
+        int local = shared_kv_index(pos, c, a.start, a.span, cr,
+                                    a.dense ? topk + r * kIndexTopK : nullptr, idx + a.offset);
+        if (local == kInvalidScale) hm::reject(err);
+        out[r * batch.width + c] = local < 0 ? -1 : int(a.offset) + local;
+    }
+}
+
+/* F4a: Single-launch decode KV prep for M=1 (cnt == 1, no prefix capture).
+ * For cnt == 1, p0 % 128 is strictly disjoint from (w_start .. p0-1) % 128. */
+__global__ void k_decode_kv_prep_m1(uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start,
+                                    uint32_t p0, const uint8_t *pages, const uint32_t *table,
+                                    uint32_t page_count, uint32_t source, const int32_t *topk,
+                                    uint32_t topk_n, uint16_t *kv, int32_t *idx, unsigned *err) {
+    const uint32_t win_count = p0 - w_start + 1u;
+    const uint32_t row = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    uint16_t *d = kv + size_t(row) * kHeadDim;
+    if (row < win_count) {
+        const uint32_t pos = w_start + row;
+        const uint8_t *s = pos < p0 ? ring + size_t(pos % kWindow) * kWindowBytes : cur_packed;
+        unpack_window_row(s, d, t, err);
+        if (t == 0) idx[row] = int32_t(row);
+        if (pos == p0 && t < kWindowBytes / 4) {
+            auto *rdst = reinterpret_cast<uint32_t *>(ring + size_t(p0 % kWindow) * kWindowBytes);
+            rdst[t] = reinterpret_cast<const uint32_t *>(cur_packed)[t];
+        }
+        return;
+    }
+    const uint32_t j = row - win_count;
+    if (j >= topk_n) {
+        zero_kv_row(d, idx + row);
+        return;
+    }
+    const int32_t pos = topk ? topk[j] : int32_t(j);
+    if (pos < 0) {
+        zero_kv_row(d, idx + row);
+        return;
+    }
+    gather_latent(pages, table, page_count, source, uint32_t(pos), d, idx + row, row, err, !topk);
+}
+
+/* F4b Launch 1: Direct unpack from ring/cur_packed + optional spec journal save + latent gather. */
+__global__ void k_attn_kv_build_direct(const uint8_t *ring, const uint8_t *cur_packed,
+                                       uint32_t w_start, uint32_t p0, uint32_t win_count,
+                                       uint8_t *save, const uint8_t *pages, const uint32_t *table,
+                                       uint32_t page_count, uint32_t source, uint32_t n_run,
+                                       uint16_t *kv, int32_t *idx, unsigned *err) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    uint16_t *d = kv + size_t(row) * kHeadDim;
+    if (row < win_count) {
+        const uint32_t pos = w_start + row;
+        const uint8_t *s = pos < p0 ? ring + size_t(pos % kWindow) * kWindowBytes
+                                    : cur_packed + size_t(pos - p0) * kWindowBytes;
+        unpack_window_row(s, d, t, err);
+        if (t == 0) idx[row] = int32_t(row);
+        if (save && pos >= p0 && t < kWindowBytes / 4) {
+            auto *saved = reinterpret_cast<uint32_t *>(save + size_t(pos - p0) * kWindowBytes);
+            const auto *old = reinterpret_cast<const uint32_t *>(
+                pos - p0 < kWindow ? ring + size_t(pos % kWindow) * kWindowBytes
+                                   : cur_packed + size_t(pos - p0 - kWindow) * kWindowBytes);
+            saved[t] = pos < kWindow ? 0u : old[t];
+        }
+        return;
+    }
+    const uint32_t j = row - win_count;
+    if (j >= n_run) {
+        zero_kv_row(d, idx + row);
+        return;
+    }
+    gather_latent(pages, table, page_count, source, j, d, idx + row, row, err, true);
+}
+
+/* F4b Launch 2: Ring update + shared KV index table (data-independent). */
+__global__ void k_ring_update_and_shared_indices(uint8_t *ring, const uint8_t *cur_packed,
+        uint32_t p0, uint32_t tail, uint32_t skip, int32_t *out, const uint32_t *positions,
+        uint32_t width, uint32_t idx_blocks_per_row, uint32_t w_start, uint32_t win_span,
+        uint32_t cr, const uint32_t *picks, const int32_t *unpacked, unsigned *err) {
+    const uint32_t t = threadIdx.x;
+    if (blockIdx.x < tail) {
+        const uint32_t r = skip + blockIdx.x;
+        const uint32_t pos = p0 + r;
+        if (t < kWindowBytes / 4) {
+            auto *dst = reinterpret_cast<uint32_t *>(ring + size_t(pos % kWindow) * kWindowBytes);
+            dst[t] = reinterpret_cast<const uint32_t *>(cur_packed + size_t(r) * kWindowBytes)[t];
+        }
+        return;
+    }
+    const uint32_t idx_blk = blockIdx.x - tail;
+    const uint32_t r = idx_blk / idx_blocks_per_row;
+    const uint32_t c = (idx_blk % idx_blocks_per_row) * 256u + t;
+    if (c >= width) return;
+    const int index = shared_kv_index(positions[r], c, w_start, win_span, cr,
+                                      picks ? picks + size_t(r) * kIndexTopK : nullptr, unpacked);
+    if (index == kInvalidScale) hm::reject(err);
+    out[size_t(r) * width + c] = index < 0 ? -1 : index;
 }
 
 template<bool Decode = false>
@@ -1639,6 +2001,88 @@ __global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3
     }
 }
 
+/* F6: Fused head GEMV + local argmax for all-greedy M<=16 decode.
+ * Preserves the exact 4-chain dense_accumulate + dense_sum + sum_wave order of
+ * dense.hip and the exact tie-breaking / NaN / kPickError rules of k_logits_argmax.
+ * Uses 192 B inside the idle, self-resetting 256-byte hc_counters buffer. */
+template <unsigned Rows, bool Packed>
+__global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
+                                   unsigned m, unsigned n_local, unsigned k, unsigned col_off,
+                                   uint32_t *tokens, float *vals, uint64_t *best_keys,
+                                   uint32_t *done_counts, uint32_t *err) {
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned first = blockIdx.y * Rows;
+    const unsigned col = blockIdx.x * 4 + wave;
+    __shared__ float sh_v[Rows][4];
+    __shared__ uint32_t sh_id[Rows][4];
+
+    if (col < n_local) {
+        float sums[Rows][4]{};
+        for (unsigned j = lane * 8; j < k; j += 256) {
+            const size_t w = size_t(col) * k + j;
+            hm::ZipStrip v;
+            if constexpr (Packed) v = hm::unzip8(packed, hm::zip_block(packed, w / 32), w);
+            else __builtin_memcpy(&v, raw + w, sizeof(v));
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                if (first + r < m) hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
+            }
+        }
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            if (first + r >= m) break;
+            const float value = hm::sum_wave(hm::dense_sum(sums[r]));
+            if (!lane) {
+                if (!isfinite(value)) hm::reject(err);
+                sh_v[r][wave] = value;
+                sh_id[r][wave] = col;
+            }
+        }
+    } else if (!lane) {
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            sh_v[r][wave] = -INFINITY;
+            sh_id[r][wave] = UINT32_MAX;
+        }
+    }
+    hm::sync_lds();
+
+    const unsigned r = threadIdx.x;
+    if (r >= Rows || first + r >= m) return;
+    float bv = -INFINITY;
+    uint32_t bt = UINT32_MAX;
+#pragma unroll
+    for (unsigned w = 0; w < 4; ++w) {
+        const float v = sh_v[r][w];
+        const uint32_t id = sh_id[r][w];
+        if (id == UINT32_MAX || isnan(v)) continue;
+        if (bt == UINT32_MAX || v > bv || (v == bv && id < bt)) {
+            bv = v;
+            bt = id;
+        }
+    }
+    const unsigned row_idx = first + r;
+    if (bt != UINT32_MAX) {
+        const uint64_t key = shortlist_key(bv, bt);
+        atomicMax(reinterpret_cast<unsigned long long *>(best_keys + row_idx),
+                  static_cast<unsigned long long>(key));
+    }
+    __threadfence();
+    if (__hip_atomic_fetch_add(done_counts + row_idx, 1u, __ATOMIC_ACQ_REL,
+                               __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+        const uint64_t best = __hip_atomic_load(best_keys + row_idx, __ATOMIC_ACQUIRE,
+                                                __HIP_MEMORY_SCOPE_AGENT);
+        best_keys[row_idx] = 0ULL;
+        done_counts[row_idx] = 0u;
+        uint32_t tok = UINT32_MAX;
+        float val = -INFINITY;
+        decode_shortlist_key(best, col_off, tok, val);
+        const uint32_t dev_err = __hip_atomic_load(err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        tokens[row_idx] = (!row_idx && dev_err) ? kPickError : tok;
+        vals[row_idx] = val;
+    }
+}
+
 __global__ void k_dfly_prepare(DflyBatch batch, unsigned *tokens, unsigned *positions) {
     unsigned seq = blockIdx.x, depth = threadIdx.x;
     if (depth >= kDflyRows) return;
@@ -2007,8 +2451,35 @@ __global__ void k_shortlist(const float *logits, unsigned n, unsigned k, uint32_
 }
 } // namespace
 
+extern "C" __attribute__((visibility("default"))) __global__ void hm_aql_cp_transfer(
+    const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst, uint32_t words,
+    uint32_t *err) {
+    cp_transfer_impl(slot, guard, static_cast<const uint4 *>(src), static_cast<uint4 *>(dst),
+                     words, err);
+}
+
+extern "C" __attribute__((visibility("default"))) __global__ void hm_aql_dequant_engram(
+    const uint8_t *payload, uint16_t *out, const DecodeState *decode, uint32_t layer,
+    const uint64_t *guard, uint32_t *err) {
+    dequant_engram_impl(payload, out, decode, layer, guard, err);
+}
+
+// Stream-ordered D2D copies and zero fills in a native AQL batch.
+extern "C" __global__ void hm_aql_copy_words(uint32_t *dst, const uint32_t *src, uint32_t count) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = src ? src[i] : 0;
+}
+
+const void *aql_copy_stub() { return reinterpret_cast<const void *>(hm_aql_copy_words); }
+
 static thread_local hipStream_t g_stream = nullptr;
 static thread_local uint32_t *g_err = nullptr;
+
+void aql_kernel_symbols(const void **cp_transfer_fn, const void **dequant_engram_fn) {
+    if (cp_transfer_fn) *cp_transfer_fn = reinterpret_cast<const void *>(hm_aql_cp_transfer);
+    if (dequant_engram_fn)
+        *dequant_engram_fn = reinterpret_cast<const void *>(hm_aql_dequant_engram);
+}
 
 bool signal_seq(void *stream, uint64_t *flag, uint64_t seq) {
     k_signal_seq<<<1,1,0,static_cast<hipStream_t>(stream)>>>(flag,seq);
@@ -2215,6 +2686,71 @@ void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n
     case 8: return launch.template operator()<8>();
     }
 }
+hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t n_rows,
+                                    const float *scale, const float *base, float *hc_mix_out,
+                                    float *sinkhorn_out, float *partial, uint32_t *counters) {
+    if (!n_rows || n_rows > 8u) return HM_ENGINE_E_INVALID;
+    auto *a = reinterpret_cast<const Bf8 *>(x);
+    auto *w = reinterpret_cast<const Fl4 *>(fn);
+    auto launch = [&]<unsigned R>() {
+        k_hc_proj_sinkhorn<R><<<dim3(24u, 8u), R == 1 ? 256u : 32u, 0, g_stream>>>(
+            a, w, scale, base, hc_mix_out, sinkhorn_out, partial, counters, g_err);
+    };
+    switch (n_rows) {
+    case 1: launch.template operator()<1>(); break;
+    case 2: launch.template operator()<2>(); break;
+    case 3: launch.template operator()<3>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 5: launch.template operator()<5>(); break;
+    case 6: launch.template operator()<6>(); break;
+    case 7: launch.template operator()<7>(); break;
+    case 8: launch.template operator()<8>(); break;
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
+hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
+                                     const uint32_t *positions, uint32_t rows, int layer,
+                                     uint8_t *packed_out, uint16_t *dfly_dst) {
+    if (!rows) return HM_ENGINE_OK;
+    k_pack_window_fused<<<rows, 256, 0, g_stream>>>(kv_full, kv_norm, positions, layer,
+                                                    packed_out, dfly_dst, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
+hm_engine_status_t qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
+                                         uint16_t *kv_full, const uint16_t *kv_norm,
+                                         const uint32_t *positions, uint32_t rows, int layer,
+                                         uint8_t *packed_out, uint16_t *dfly_dst) {
+    if (!rows) return HM_ENGINE_OK;
+    k_qnorm_and_pack_window<<<dim3(rows, 2u), 256, 0, g_stream>>>(
+        qr_full, q_norm, kv_full, kv_norm, positions, layer, packed_out, dfly_dst, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
+hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x, uint32_t rows,
+                                          uint32_t col_off, uint32_t *tokens, float *vals,
+                                          uint32_t *scratch_counters) {
+    if (!rows || rows > 16u || !w.rows || w.rows > 65535u || !w.cols || (w.cols % 32u) ||
+        !w.ptr || !x || !tokens || !vals || !scratch_counters)
+        return HM_ENGINE_E_INVALID;
+    auto *best_keys = reinterpret_cast<uint64_t *>(scratch_counters);
+    auto *done_counts = scratch_counters + 32u;
+    auto launch = [&]<unsigned R, bool Packed>() {
+        dim3 grid((w.rows + 3u) / 4u, (rows + R - 1u) / R);
+        k_head_gemv_argmax<R, Packed><<<grid, 128, 0, g_stream>>>(
+            reinterpret_cast<const hm::ZipStrip *>(x), reinterpret_cast<const uint16_t *>(w.ptr),
+            w.zip3, rows, w.rows, w.cols, col_off, tokens, vals, best_keys, done_counts, g_err);
+    };
+    if (rows == 1u) {
+        if (w.is_zip3) launch.template operator()<1, true>();
+        else launch.template operator()<1, false>();
+    } else if (rows <= 4u) {
+        if (w.is_zip3) launch.template operator()<4, true>();
+        else launch.template operator()<4, false>();
+    } else {
+        if (w.is_zip3) launch.template operator()<8, true>();
+        else launch.template operator()<8, false>();
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
 hm_engine_status_t hc_pre_rmsnorm(const uint16_t *x, const float *pre, uint32_t pre_stride,
                                  const uint16_t *weight, uint32_t rows, uint16_t *y) {
     k_hc_pre_rmsnorm<<<rows, 256, 0, g_stream>>>(reinterpret_cast<const Bf8 *>(x), pre, pre_stride,
@@ -2375,6 +2911,14 @@ void multi_picks(Engine &e, const AttentionBatch *batch, unsigned stage, unsigne
 void attention_kv_build_multi(Engine &e, const AttentionBatch &batch, unsigned layer,
                               unsigned source, unsigned cr, unsigned base, bool reuse) {
     auto *desc = e.attention_batches+layer+(base ? kLayers : 0);
+    if (can_fuse_multi_kv_window(batch, cr, reuse)) {
+        const unsigned kv_blocks = reuse ? batch.windows : batch.keys;
+        k_multi_kv_window_m1<<<kv_blocks + batch.rows, 256, 0, g_stream>>>(
+            desc, e.window_ring, e.packed_qkv, e.kv_pages, e.page_table_dev, e.kv_page_slot_count,
+            source, layer, e.attn_kv, e.attn_idx, e.attn_idx_batch, cr,
+            e.topk_pos + base * kIndexTopK, reuse, kv_blocks, g_err);
+        return;
+    }
     k_multi_kv<<<reuse ? batch.windows : batch.keys,256,0,g_stream>>>(desc,e.window_ring,e.packed_qkv,e.kv_pages,
         e.page_table_dev,e.kv_page_slot_count,source,layer,e.attn_kv,e.attn_idx,e.spec_snap,
         cr,e.topk_pos+base*kIndexTopK,reuse,g_err);
@@ -2389,6 +2933,40 @@ void attention_kv_build(const uint8_t *window_packed, uint32_t win_count, const 
     k_attn_kv_build<<<win_count + (reuse ? 0 : topk_n), 256, 0, g_stream>>>(
         window_packed, win_count, pages, table, page_count, source, topk_pos, topk_n, kv_out,
         idx_out, nullptr, 0, 0, false,g_err);
+}
+
+void decode_kv_prep_m1(uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start, uint32_t p0,
+                       const uint8_t *pages, const uint32_t *table, uint32_t page_count,
+                       uint32_t source, const int32_t *topk_pos, uint32_t topk_n, uint16_t *kv_out,
+                       int32_t *idx_out, bool reuse) {
+    const uint32_t win_count = p0 - w_start + 1u;
+    k_decode_kv_prep_m1<<<win_count + (reuse ? 0u : topk_n), 256, 0, g_stream>>>(
+        ring, cur_packed, w_start, p0, pages, table, page_count, source, topk_pos, topk_n, kv_out,
+        idx_out, g_err);
+}
+
+void attention_kv_build_direct(const uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start,
+                               uint32_t p0, uint32_t cnt, uint8_t *save, const uint8_t *pages,
+                               const uint32_t *table, uint32_t page_count, uint32_t source,
+                               uint32_t n_run, uint16_t *kv_out, int32_t *idx_out, bool reuse) {
+    const uint32_t win_count = p0 + cnt - w_start;
+    k_attn_kv_build_direct<<<win_count + (reuse ? 0u : n_run), 256, 0, g_stream>>>(
+        ring, cur_packed, w_start, p0, win_count, save, pages, table, page_count, source, n_run,
+        kv_out, idx_out, g_err);
+}
+
+void ring_update_and_shared_indices(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0,
+                                    uint32_t cnt, int32_t *out, const uint32_t *positions,
+                                    uint32_t width, uint32_t w_start, uint32_t win_span,
+                                    uint32_t cr, const uint32_t *picks, const int32_t *unpacked) {
+    if (!cnt) return;
+    const uint32_t tail = cnt > uint32_t(kWindow) ? uint32_t(kWindow) : cnt;
+    const uint32_t skip = cnt - tail;
+    const uint32_t idx_blocks_per_row = (width + 255u) / 256u;
+    const uint32_t total_blocks = tail + cnt * idx_blocks_per_row;
+    k_ring_update_and_shared_indices<<<total_blocks, 256, 0, g_stream>>>(
+        ring, cur_packed, p0, tail, skip, out, positions, width, idx_blocks_per_row, w_start,
+        win_span, cr, picks, unpacked, g_err);
 }
 
 void decode_groups(Engine &e, unsigned cr, unsigned groups) {

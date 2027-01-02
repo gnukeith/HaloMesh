@@ -18,6 +18,7 @@ find_program(PYTHON3 python3 REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_library(AMD_HIP64 amdhip64 REQUIRED)
+find_library(HSA_RUNTIME64 hsa-runtime64 REQUIRED)
 find_library(IBVERBS ibverbs REQUIRED)
 set(HALOMESH_KERNEL_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/../build/libhalomesh_kernels.a"
     CACHE FILEPATH "Prebuilt HIP kernels for TARGET_GPU_ARCH")
@@ -67,8 +68,22 @@ add_custom_command(
 
 add_custom_target(runtime_ops DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 
-set(SOURCES src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp
-            src/collectives.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
+find_program(HIPCONFIG hipconfig REQUIRED)
+execute_process(COMMAND "${HIPCONFIG}" --hipclangpath OUTPUT_VARIABLE HIP_LLVM
+                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/aql_layouts.inc"
+    COMMAND "${PYTHON3}" "${ROOT}/tools/gen_aql_dispatch.py" "${HIP_LLVM}" "${TARGET_GPU_ARCH}"
+            "${HALOMESH_KERNEL_ARCHIVE}" "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o"
+            "${CMAKE_CURRENT_BINARY_DIR}/aql_layouts.inc"
+    DEPENDS "${ROOT}/tools/gen_aql_dispatch.py" "${HALOMESH_KERNEL_ARCHIVE}"
+            "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o"
+    VERBATIM)
+add_custom_target(aql_layouts DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/aql_layouts.inc")
+add_dependencies(aql_layouts runtime_ops)
+
+set(SOURCES src/aql_dispatch.cpp src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp
+            src/collectives.cpp src/aql_queue.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
 set_source_files_properties(src/tokenizer.cpp PROPERTIES COMPILE_DEPENDS
     "${CMAKE_CURRENT_BINARY_DIR}/unicode_tables.inc")
 
@@ -86,7 +101,7 @@ target_link_options(halomesh_runtime PRIVATE -Wl,--exclude-libs,ALL
 target_link_libraries(halomesh_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}"
     halomesh_transport_pic
-    ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
+    ${AMD_HIP64} ${HSA_RUNTIME64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
 
 add_executable(halomesh_worker src/worker.cpp)
 target_include_directories(halomesh_worker PRIVATE "${KERNEL_INC}")
@@ -110,7 +125,7 @@ target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inli
     -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
 target_link_libraries(test_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}" halomesh_transport_pic
-    ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
+    ${AMD_HIP64} ${HSA_RUNTIME64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
 
 # Keep the original CMake target and local runner name. Deploy a regular
 # executable so copying just runtime_tests never leaves a dangling link.
@@ -118,6 +133,20 @@ set_target_properties(test_runtime PROPERTIES OUTPUT_NAME runtime_tests)
 add_custom_command(TARGET test_runtime POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:test_runtime>"
             "$<TARGET_FILE_DIR:test_runtime>/test_runtime")
+foreach(target IN ITEMS halomesh_runtime test_runtime)
+    add_dependencies(${target} aql_layouts)
+    target_link_options(${target} PRIVATE -Wl,--wrap=hipLaunchKernel
+        -Wl,--wrap=hipLaunchCooperativeKernel -Wl,--wrap=hipMemsetAsync -Wl,--wrap=hipMemcpyAsync)
+endforeach()
+# This CPU-only target uses the linked images' metadata but no HIP/HSA libraries.
+add_executable(test_aql_dispatch EXCLUDE_FROM_ALL tests/test_aql_dispatch.cpp
+    src/aql_queue.cpp src/aql_dispatch.cpp src/cp_graph.cpp src/forward.cpp)
+add_dependencies(test_aql_dispatch aql_layouts)
+target_include_directories(test_aql_dispatch PRIVATE "${ROOT}/include" "${ROOT}/src"
+    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
+target_compile_options(test_aql_dispatch PRIVATE -Wall -Wextra -Werror -ffp-contract=off
+    -ffunction-sections -fdata-sections)
+target_link_options(test_aql_dispatch PRIVATE -Wl,--gc-sections)
 enable_testing()
 add_test(NAME runtime_tests COMMAND test_runtime)
 
