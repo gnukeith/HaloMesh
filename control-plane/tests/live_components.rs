@@ -5364,11 +5364,13 @@ fn nemo_parked_and_resumed_sessions_replace_page_budget() {
 #[test]
 fn nemo_rechecks_replacement_after_retiring_parked_owner() {
     for expected in [
-        BackendError::Cancelled,
-        BackendError::KeyRevoked,
         BackendError::Unavailable,
+        BackendError::KeyRevoked,
+        BackendError::Cancelled,
     ] {
-        let engine = BatchMockEngine::new(1);
+        let (permit, steps) = std::sync::mpsc::channel();
+        let mut engine = BatchMockEngine::new(3);
+        engine.step_gate = Some(Mutex::new(steps));
         engine.block_cancels();
         let backend = nemo_backend(&engine, batch_ext());
         let dir = temp_dir("retire-owner");
@@ -5386,10 +5388,13 @@ fn nemo_rechecks_replacement_after_retiring_parked_owner() {
             backend.clone(),
             SchedulerConfig {
                 model_arch: ModelArch::NemoChonk,
-                native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 2,
+                native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 3,
                 ..SchedulerConfig::default()
             },
         );
+        let peer = keys.add_key(Some(8), false, false).expect("peer");
+        let peer = keys.verify(&peer.raw_key).expect("peer auth");
+        permit.send(()).unwrap();
         let session = nemo_session(&scheduler, &auth, true);
         scheduler
             .submit_batch_with_session(
@@ -5402,33 +5407,52 @@ fn nemo_rechecks_replacement_after_retiring_parked_owner() {
                 &StringSink::default(),
             )
             .expect("park first turn");
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel();
-        scheduler
-            .submit_async_with_images(
-                &auth,
-                7,
-                "nemochonk",
-                vec![9, 8],
-                1,
-                SamplingParams::default(),
-                false,
-                None,
-                None,
-                cancel.clone(),
-                Vec::new(),
-                Some(session),
-                None,
-                Arc::new(StringSink::default()),
-                Box::new(move |result| {
-                    let _ = tx.send(result);
-                }),
-            )
-            .expect("submit divergent turn");
+        let submit = |who: &AuthContext, session, count| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            scheduler
+                .submit_async_with_images(
+                    who,
+                    who.user_id,
+                    "nemochonk",
+                    vec![9, 8],
+                    count,
+                    SamplingParams::default(),
+                    false,
+                    None,
+                    None,
+                    cancel.clone(),
+                    Vec::new(),
+                    session,
+                    None,
+                    Arc::new(StringSink::default()),
+                    Box::new(move |result| {
+                        let _ = tx.send(result);
+                    }),
+                )
+                .expect("queue turn");
+            (cancel, rx)
+        };
+        // Hold the first decode until the replacement is already queued.
+        let active = (expected != BackendError::Unavailable).then(|| {
+            let pending = submit(&peer, None, 3);
+            permit.send(()).unwrap();
+            engine.wait_for_steps(2);
+            pending
+        });
+        let (cancel, rx) = submit(&auth, Some(session), 1);
+        drop(permit);
         let release = engine.wait_for_cancel_step();
+        let at_cancel = engine.records().len();
+        let follower = (expected == BackendError::Unavailable).then(|| submit(&peer, None, 1).1);
         match expected {
-            BackendError::Cancelled => cancel.store(true, Ordering::Release),
+            BackendError::Cancelled => {
+                active.as_ref().unwrap().0.store(true, Ordering::Release);
+                cancel.store(true, Ordering::Release);
+            }
             BackendError::KeyRevoked => {
+                // The key table changes before the HTTP purge reaches the worker.
+                keys.revoke(peer.key_id).expect("revoke active peer");
                 keys.revoke(auth.key_id).expect("revoke");
             }
             BackendError::Unavailable => backend.begin_shutdown(),
@@ -5438,12 +5462,17 @@ fn nemo_rechecks_replacement_after_retiring_parked_owner() {
         let result = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("replacement completion");
+        let prefills = 1 + usize::from(active.is_some());
+        let peer_result = active.map(|(_, rx)| rx).or(follower).map(|rx| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("peer completion")
+        });
         drop(scheduler);
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
         assert_eq!(
             engine.samples.lock().unwrap().len(),
-            1,
+            prefills,
             "replacement bound sampling after {expected:?}"
         );
         assert_eq!(
@@ -5453,8 +5482,21 @@ fn nemo_rechecks_replacement_after_retiring_parked_owner() {
                 .flat_map(|step| &step.slots)
                 .filter(|s| s.kind == HM_STEP_KIND_PREFILL)
                 .count(),
-            1
+            prefills
         );
+        assert!(
+            engine.records()[at_cancel..]
+                .iter()
+                .flat_map(|step| &step.slots)
+                .all(|slot| slot.kind == HM_STEP_KIND_CANCEL),
+            "unexpected dispatch after {expected:?}"
+        );
+        if let Some(peer_result) = peer_result {
+            assert_eq!(
+                peer_result.unwrap_err(),
+                SchedulerError::Backend(expected.clone())
+            );
+        }
         assert_eq!(result.unwrap_err(), SchedulerError::Backend(expected));
         assert_eq!(budget.lock().unwrap().kv_used(), 0);
     }

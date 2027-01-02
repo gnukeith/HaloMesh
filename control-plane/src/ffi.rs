@@ -1682,7 +1682,7 @@ impl JobQueue {
         F: FnMut(&Job) -> bool,
     {
         let mut state = self.lock();
-        if !state.controls.is_empty() {
+        if state.closed || !state.controls.is_empty() {
             return None;
         }
         let idx = state
@@ -3396,7 +3396,6 @@ impl EngineWorker {
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
-        self.expire_parked();
         // Stop backfilling while a Nano prompt waits for the current decodes.
         // A stream of short arrivals must not postpone that prompt forever.
         let draining = self.nano_ring()
@@ -3406,14 +3405,8 @@ impl EngineWorker {
             if self.broken.load(Ordering::Acquire) {
                 break;
             }
-            if !pending_cancels.is_empty() {
+            if !pending_cancels.is_empty() || !self.orphan_cancels.is_empty() {
                 break;
-            }
-            if !self.orphan_cancels.is_empty() {
-                self.flush_orphan_cancels();
-                if self.broken.load(Ordering::Acquire) {
-                    break;
-                }
             }
             let busy = draining || Self::has_active_yoco_prefill(active);
             let Some(mut job) = self
@@ -3483,25 +3476,17 @@ impl EngineWorker {
                 continue;
             }
             if cfg!(feature = "nemo-nano") && self.model_arch == ModelArch::NemoChonk && !resumed {
-                // Parked recurrent state still occupies its owner. A divergent
-                // turn cannot reuse that rank until the old cancel completes.
                 if !self.orphan_cancels.is_empty() {
-                    self.flush_orphan_cancels();
-                    if self.broken.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Unavailable));
-                        break;
-                    }
-                    // This job left the queue before the blocking native call.
-                    // Drop the queue lock before running any completion.
-                    let admission = self.queue.lock().check_admission(&job);
-                    if let Err(err) = admission {
+                    // A divergent turn must wait for the native owner. Keep
+                    // its page permit and retry through normal admission.
+                    let mut state = self.queue.lock();
+                    if let Err(err) = state.check_admission(&job) {
+                        drop(state);
                         Self::complete(job, Err(err));
-                        continue;
+                    } else {
+                        state.pending.push_front(job);
                     }
-                    if cancel.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Cancelled));
-                        continue;
-                    }
+                    break;
                 }
                 if active.len() + self.parked.len() >= usize::from(HM_ENGINE_WORLD_SIZE) {
                     Self::complete(job, Err(BackendError::Capacity));
@@ -4569,8 +4554,13 @@ impl EngineWorker {
                     }
                 }
             }
-            self.flush_orphan_cancels();
+            // A native cancel can block. Return to control processing before
+            // admitting any request or advancing an already active peer.
             self.expire_parked();
+            if !self.orphan_cancels.is_empty() && !self.broken.load(Ordering::Acquire) {
+                self.flush_orphan_cancels();
+                continue;
+            }
             if self.queue.is_closed() {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 fail_jobs(self.queue.take_all(), BackendError::Unavailable);
@@ -4584,8 +4574,14 @@ impl EngineWorker {
                 continue;
             }
             for seq in active.iter_mut() {
-                if seq.terminal.is_none() && seq.cancel.load(Ordering::Acquire) {
+                if seq.terminal.is_some() {
+                    continue;
+                }
+                if seq.cancel.load(Ordering::Acquire) {
                     seq.terminal = Some(Err(BackendError::Cancelled));
+                } else if !seq.job.authorized() {
+                    // Revocation can be visible before the purge is queued.
+                    seq.terminal = Some(Err(BackendError::KeyRevoked));
                 }
             }
             self.drain_terminals(&mut active, &mut pending_cancels);
@@ -4598,15 +4594,14 @@ impl EngineWorker {
                     continue;
                 }
             }
+            if !self.orphan_cancels.is_empty() {
+                continue;
+            }
             if active.is_empty() {
                 if !pending_cancels.is_empty() {
                     if self.execute_cancels(&mut pending_cancels).is_some() {
                         self.broken.store(true, Ordering::Release);
                     }
-                    continue;
-                }
-                if !self.orphan_cancels.is_empty() {
-                    self.flush_orphan_cancels();
                     continue;
                 }
                 if !waiting.is_empty() {
