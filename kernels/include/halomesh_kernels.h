@@ -192,7 +192,8 @@ typedef struct {
 } hm_moe_grouped;
 size_t hm_moe_grouped_scratch_bytes(uint32_t m, uint32_t k, uint32_t hidden, uint32_t experts);
 hm_status_t hm_moe_grouped_prefill(hm_context, hm_moe_grouped);
-// Opt-in lossless LDS panel layout: 0 = padded (legacy default), 1 = compact_bk128, 2 = compact_bk64.
+// Opt-in lossless grouped MoE schedule/panel layout: 0 = padded (legacy default),
+// 1 = compact_bk128, 2 = compact_bk64, 3 = a36 tile-reuse (128-job descriptors).
 // All layouts share identical global weight bytes and arithmetic order.
 hm_status_t hm_moe_grouped_prefill_panel(hm_context, hm_moe_grouped, int panel);
 

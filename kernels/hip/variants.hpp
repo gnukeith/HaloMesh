@@ -4,8 +4,9 @@
 // Per-launch choices for the statically linked benchmark. No global mode
 // or tuning state is shared with callers of the public C interface.
 namespace hm::bench {
-enum class Panel { padded, compact_bk128, compact_bk64 };
+enum class Panel { padded, compact_bk128, compact_bk64, a36 };
 hm_status_t grouped(hm_context, hm_moe_grouped, Panel gate, Panel down);
+hm_status_t grouped_u2(hm_context, hm_moe_grouped_u2, Panel gate, Panel down);
 
 enum class Load { normal, slc, slc_dlc, nt, sm_nt, meta_nt };
 template <unsigned Lanes, unsigned Columns> struct Fp8Shape {

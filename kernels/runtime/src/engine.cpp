@@ -1048,7 +1048,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
         !number("HALOMESH_MOE_GROUPED_MIN_M", e.grouped_min, 17, kMoeGroupedMaxRows) ||
-        !number("HALOMESH_MOE_PANEL", e.moe_panel, 0, 2) ||
+        !number("HALOMESH_MOE_PANEL", e.moe_panel, 0, 3) ||
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
         !number("HALOMESH_DSPINE2_K", e.dspine2_k, 1, kDspine2Block) ||
         !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||

@@ -57,7 +57,7 @@ set_target_properties(halomesh_kernel_bench PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(halomesh_kernel_bench PRIVATE halomesh_kernels_STATIC)
 
 enable_testing()
-foreach(test IN ITEMS reference_math swiglu v3 v6 v9 v10 v14 v15 v16 u2 pages index mismatch)
+foreach(test IN ITEMS reference_math swiglu v3 v6 v9 v10 v14 v15 v16 a36 u2 pages index mismatch)
     add_executable(test_${test} tests/test_${test}.cpp)
     target_compile_features(test_${test} PRIVATE cxx_std_20)
     target_include_directories(test_${test} PRIVATE include)
@@ -73,6 +73,7 @@ target_link_libraries(test_v14 PRIVATE halomesh_kernels_STATIC)
 target_link_libraries(test_v16 PRIVATE halomesh_kernels_STATIC)
 target_compile_definitions(test_v16 PRIVATE HM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF})
 target_link_libraries(test_u2 PRIVATE halomesh_kernels_STATIC)
+target_link_libraries(test_a36 PRIVATE halomesh_kernels_STATIC)
 add_test(NAME mismatch COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:test_mismatch>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/mismatch.cmake)
 

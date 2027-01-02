@@ -71,6 +71,12 @@ void grouped_errors(Bench &b, unsigned m = 35) {
     e.name = "grouped oracle";
     f.verify(e, first);
     if (b.error.read()[0]) fail("valid grouped request rejected");
+    y.poison();
+    scratch.poison();
+    check(hm::bench::grouped(b.ctx, p, hm::bench::Panel::a36, hm::bench::Panel::a36));
+    e.name = "a36 oracle";
+    e.exact(y.read(), first);
+    if (b.error.read()[0]) fail("valid a36 request rejected");
     if (m == v9::tail_rows) grouped_tails(b, p, experts, y);
     v9::reverse(f.ids, f.routes);
     v9::Routes reversed(f.ids, 6);
@@ -133,6 +139,50 @@ void grouped_errors(Bench &b, unsigned m = 35) {
     Buffer<hm_expert> invalid_fp8(bad);
     a.expert = invalid_fp8.p;
     expect(a, HM_NONFINITE);
+    auto expect_a36 = [&](hm_moe_grouped bad, hm_status_t code) {
+        check(hm::bench::grouped(b.ctx, bad, hm::bench::Panel::a36, hm::bench::Panel::a36));
+        if (b.error.read()[0] != unsigned(code)) fail("wrong a36 error status");
+        check(hipMemsetAsync(b.error.p, 0, sizeof(unsigned)));
+    };
+    a = p;
+    a.offsets = invalid_offsets.p;
+    expect_a36(a, HM_INVALID_ARGUMENT);
+    csr.jobs.back() = 6 * f.m;
+    Buffer<unsigned> invalid_jobs_a36(csr.jobs);
+    a = p;
+    a.jobs = invalid_jobs_a36.p;
+    expect_a36(a, HM_INVALID_ARGUMENT);
+    a = p;
+    a.routes = invalid_routes.p;
+    expect_a36(a, HM_NONFINITE);
+    a = p;
+    a.x = invalid_x.p;
+    expect_a36(a, HM_NONFINITE);
+    a = p;
+    a.expert = misaligned.p;
+    expect_a36(a, HM_INVALID_ARGUMENT);
+    bad = experts;
+    auto scales_a36 = f.w[0][1].scales;
+    scales_a36.back() = 255;
+    Buffer<uint8_t> invalid_scales_a36(scales_a36);
+    bad[0].w3.scales = invalid_scales_a36.p;
+    Buffer<hm_expert> invalid_experts_a36(bad);
+    a = p;
+    a.expert = invalid_experts_a36.p;
+    expect_a36(a, HM_NONFINITE);
+    bad = experts;
+    f.w[6][2].data.back() = 0x7f;
+    Buffer<uint8_t> nan_a36(f.w[6][2].data);
+    bad[6].w2.data = nan_a36.p;
+    Buffer<hm_expert> invalid_fp8_a36(bad);
+    a = p;
+    a.expert = invalid_fp8_a36.p;
+    expect_a36(a, HM_NONFINITE);
+    // Mixed a36/padded requests must be rejected before launch.
+    if (hm::bench::grouped(b.ctx, p, hm::bench::Panel::a36, hm::bench::Panel::padded) !=
+        HM_INVALID_ARGUMENT)
+        fail("mixed a36 panel accepted");
+    if (b.error.read()[0]) fail("mixed a36 panel launched");
 }
 
 void grouped_variants(Bench &, hm_moe_grouped, Buffer<float> &, size_t, size_t, size_t,

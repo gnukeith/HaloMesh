@@ -18,29 +18,53 @@ void grouped_tails(Bench &b, hm_moe_grouped p, const vector<hm_expert> &weights,
         p.scratch = scratch.p;
         p.scratch_bytes = scratch.size;
         vector<float> want;
-        for (auto mode : {padded, compact_bk128, compact_bk64}) {
+        for (auto mode : {padded, compact_bk128, compact_bk64, a36}) {
             scratch.poison();
             out.poison();
             check(hm::bench::grouped(b.ctx, p, mode, mode));
             hm::GroupedScratch layout(p);
             unsigned queued;
             vector<hm::ExpertTile> tiles(hm::tile_capacity(p.m, count));
+            vector<unsigned> ends;
+            if (mode == a36) {
+                ends.resize(std::min(hm::tile_capacity(p.m, count), 6 * p.m));
+                check(hipMemcpyAsync(ends.data(), layout.ids, ends.size() * sizeof(unsigned),
+                                     hipMemcpyDeviceToHost));
+            }
             check(hipMemcpyAsync(&queued, layout.count, sizeof(queued), hipMemcpyDeviceToHost));
             check(hipMemcpyAsync(tiles.data(), layout.tiles, tiles.size() * sizeof(tiles[0]),
                                  hipMemcpyDeviceToHost));
-            auto got = out.read(); // Completes both descriptor reads on the same stream.
+            auto got = out.read(); // Completes descriptor reads on the same stream.
             if (b.error.read()[0]) fail("mixed grouped tails rejected");
-            unsigned tile = 0, height = hm::expert_rows(p.m, count);
-            for (unsigned e = 0; e < count; ++e)
-                for (unsigned i = csr.offsets[e]; i < csr.offsets[e + 1]; i += height) {
-                    auto t = tiles.at(tile++);
-                    if (t.id != e || t.begin != i || t.rows != std::min(height, csr.offsets[e + 1] - i))
-                        fail("invalid compact descriptor");
-                }
-            if (queued != tile) fail("mixed tile count");
+            unsigned tile = 0;
+            if (mode == a36) {
+                unsigned units = 0;
+                for (unsigned e = 0; e < count; ++e)
+                    for (unsigned i = csr.offsets[e]; i < csr.offsets[e + 1]; i += 128) {
+                        auto t = tiles.at(tile++);
+                        if (t.id != e || t.begin != i ||
+                            t.rows != std::min(128u, csr.offsets[e + 1] - i))
+                            fail("invalid a36 descriptor");
+                        units += hm::a36_units(hm::a36_round_rows(t.rows));
+                        if (ends.at(tile - 1) != units) fail("invalid a36 unit end");
+                    }
+                if (queued != tile) fail("invalid a36 tile count");
+            } else {
+                unsigned height = hm::expert_rows(p.m, count);
+                for (unsigned e = 0; e < count; ++e)
+                    for (unsigned i = csr.offsets[e]; i < csr.offsets[e + 1]; i += height) {
+                        auto t = tiles.at(tile++);
+                        if (t.id != e || t.begin != i ||
+                            t.rows != std::min(height, csr.offsets[e + 1] - i))
+                            fail("invalid compact descriptor");
+                    }
+                if (queued != tile) fail("mixed tile count");
+            }
             if (mode == padded) want = got;
             Errors err;
-            err.name = mode == padded ? "padded tails" : mode == compact_bk128 ? "BK128 tails" : "BK64 tails";
+            err.name = mode == padded ? "padded tails"
+                     : mode == compact_bk128 ? "BK128 tails"
+                     : mode == compact_bk64 ? "BK64 tails" : "A36 tails";
             if (got != want)
                 std::fprintf(stderr, "grouped tails experts=%u index=%td\n", count,
                              std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin());
@@ -62,12 +86,13 @@ void grouped_variants(Bench &b, hm_moe_grouped p, Buffer<float> &out, size_t byt
             const char *name, *skew, *replay;
             hm::bench::Panel gate, down;
         };
-        std::array<Case, 5> cases{{
+        std::array<Case, 6> cases{{
             {"padded_bk128", "padded_bk128_skew", "padded_bk128_trace", padded, padded},
             {"compact_bk128", "compact_bk128_skew", "compact_bk128_trace", compact_bk128, compact_bk128},
             {"compact_bk64", "compact_bk64_skew", "compact_bk64_trace", compact_bk64, compact_bk64},
             {"compact_bk128_64", "compact_bk128_64_skew", "compact_bk128_64_trace", compact_bk128, compact_bk64},
             {"compact_bk64_128", "compact_bk64_128_skew", "compact_bk64_128_trace", compact_bk64, compact_bk128},
+            {"a36", "a36_skew", "a36_trace", a36, a36},
         }};
         if (b.reverse) std::reverse(cases.begin(), cases.end());
         for (auto c : cases) {
@@ -630,6 +655,15 @@ void time_expert_scales(Bench &b, hm_moe_grouped g, Buffer<float> &out, const ve
                 [&](auto a) { return hm_moe_grouped_prefill(b.ctx, a); },
                 [&](auto a) { return hm_moe_grouped_prefill_u2(b.ctx, {a, table.p}); },
                 sizeof(unsigned) * (count + 1));
+    compare("grouped_moe_a36", "grouped_moe_a36_u2", g,
+            [&](auto a) {
+                return hm::bench::grouped(b.ctx, a, hm::bench::Panel::a36, hm::bench::Panel::a36);
+            },
+            [&](auto a) {
+                return hm::bench::grouped_u2(b.ctx, {a, table.p}, hm::bench::Panel::a36,
+                                             hm::bench::Panel::a36);
+            },
+            sizeof(unsigned) * (count + 1));
 }
 
 // Keep the raw and HMU2 views on the very same packed weight bytes.
@@ -704,6 +738,11 @@ void expert_u2_checks(Bench &b, unsigned m, unsigned k, unsigned h) {
                [&](auto a, auto t) { return hm_moe_decode_dedup_u2(b.ctx, {a, t}); });
         parity("grouped U2", g, [&](auto a) { return hm_moe_grouped_prefill(b.ctx, a); },
                [&](auto a, auto t) { return hm_moe_grouped_prefill_u2(b.ctx, {a, t}); });
+        parity("grouped U2 a36", g, [&](auto a) { return hm_moe_grouped_prefill(b.ctx, a); },
+               [&](auto a, auto t) {
+                   return hm::bench::grouped_u2(b.ctx, {a, t}, hm::bench::Panel::a36,
+                                               hm::bench::Panel::a36);
+               });
         if (m == 3) {
             auto native = d;
             Buffer<hm_bf16> bf(vector<hm_bf16>(size_t(k) * h, ref::bf(0x1p-8f)));
@@ -734,7 +773,7 @@ void expert_u2_checks(Bench &b, unsigned m, unsigned k, unsigned h) {
 void grouped_checks(Bench &b) {
     for (unsigned m : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65}) grouped_errors(b, m);
     grouped_errors(b, v9::tail_rows);
-    for (unsigned m : {1, 3, 9, 17, 33, 64})
+    for (unsigned m : {1, 3, 9, 17, 33, 64, 65})
         expert_u2_checks(b, m, m == 3 ? 256 : 96, m == 3 ? 160 : 64);
     expert_u2_checks(b, 1, 2080, 64);
 }
