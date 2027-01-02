@@ -1,0 +1,140 @@
+--- a/kernels/runtime/src/spec_telemetry.hpp
++++ b/kernels/runtime/src/spec_telemetry.hpp
+@@ -1095,7 +1095,7 @@
+         }
+     }
+ 
+-    bool start(int new_fd) {
++    bool start(int new_fd, bool record_refusal = true) {
+         // Refuse before mutating anything: a rejected restart must not close the
+         // descriptor this sink owns, must not adopt the rejected one and must not
+         // erase the delivery ledger. The descriptor already held by the sink is an
+@@ -1105,8 +1105,8 @@
+         bool exclusive = false;
+         if (!validate_output_fd(new_fd, err, exclusive)) {
+             // Only a sink that never owned a descriptor has nothing to preserve,
+-            // so only there is the refusal reason recorded.
+-            if (!ever_configured) error_errno = err;
++            // and after a terminal snapshot even that reason must stay frozen.
++            if (record_refusal && !ever_configured) error_errno = err;
+             return false;
+         }
+         if (active) stop();
+@@ -2064,9 +2064,15 @@
+     }
+     uint32_t count_details() const { return count_by_s() + count_slots() + slot_gen_count; }
+ 
++    struct AggregateDelivery {
++        bool summary_ok = false; // summary (or inline) frame reached the sink
++        bool full_ok = false;    // split aggregate complete: summary+details+end
++    };
++
+     template <class EmitOne>
+-    bool emit_aggregate_impl(uint64_t engine_steps, const char *event, bool complete,
+-                             bool include_complete, EmitOne emit_one) {
++    AggregateDelivery emit_aggregate_impl(uint64_t engine_steps, const char *event,
++                                          bool complete, bool include_complete,
++                                          EmitOne emit_one) {
+         const uint64_t aggregate_id = ++next_aggregate_id;
+         work_buf.clear();
+         write_aggregate_full(work_buf, aggregate_id, engine_steps, event, complete,
+@@ -2074,7 +2080,7 @@
+         if (!work_buf.overflow && work_buf.size <= kInlineAggregateBytes) {
+             const bool ok = emit_one(work_buf.data, work_buf.size);
+             publish_diag();
+-            return ok;
++            return AggregateDelivery{ok, ok};
+         }
+         const uint32_t planned = count_details();
+         // Summary first so an overflowed pipe still carries totals + loss ledger.
+@@ -2139,10 +2145,9 @@
+             ++split.end_missing;
+         }
+         publish_diag();
+-        // A split aggregate is delivered only when the summary, every detail chunk
+-        // and the terminator reached the sink. Anything less must not be reported
+-        // as success, or a consumer reads a partial aggregate as a complete one.
+-        return summary_ok && dropped == 0u && end_ok;
++        // Periodic callers treat summary delivery as emission and rely on the split
++        // census; terminal callers require the complete aggregate (fail closed).
++        return AggregateDelivery{summary_ok, summary_ok && dropped == 0u && end_ok};
+     }
+ 
+     void build_step(uint64_t engine_steps, int status, uint64_t end_ns_override, bool &emitted) {
+@@ -2357,17 +2362,17 @@
+         return ok;
+     }
+ 
+-    bool emit_aggregate_file(FILE *out, uint64_t engine_steps, const char *event,
+-                             bool complete, bool include_complete) {
+-        if (!out) return false;
++    AggregateDelivery emit_aggregate_file(FILE *out, uint64_t engine_steps, const char *event,
++                                          bool complete, bool include_complete) {
++        if (!out) return AggregateDelivery{};
+         return emit_aggregate_impl(engine_steps, event, complete, include_complete,
+                                    [&](const char *data, size_t n) {
+                                        return write_file_line(out, data, n);
+                                    });
+     }
+ 
+-    bool emit_aggregate_sink(uint64_t engine_steps, const char *event, bool complete,
+-                             bool include_complete) {
++    AggregateDelivery emit_aggregate_sink(uint64_t engine_steps, const char *event,
++                                          bool complete, bool include_complete) {
+         return emit_aggregate_impl(engine_steps, event, complete, include_complete,
+                                    [&](const char *data, size_t n) {
+                                        return sink.submit(data, n);
+@@ -2376,19 +2381,21 @@
+ 
+     bool maybe_emit_periodic(FILE *out, uint64_t engine_steps) {
+         if (!out || !should_emit_periodic(engine_steps)) return false;
+-        return emit_aggregate_file(out, engine_steps, "periodic", true, false);
++        return emit_aggregate_file(out, engine_steps, "periodic", true, false).summary_ok;
+     }
+ 
+     bool maybe_emit_periodic_sink(uint64_t engine_steps) {
+         if (!should_emit_periodic(engine_steps)) return false;
+-        return emit_aggregate_sink(engine_steps, "periodic", true, false);
++        return emit_aggregate_sink(engine_steps, "periodic", true, false).summary_ok;
+     }
+ 
+     bool emit_json(FILE *out, uint64_t engine_steps, EmitReason reason) {
+         if (!out) return false;
+         const char *event = reason == EmitReason::Periodic ? "periodic" : "drain";
+         const bool drain = reason != EmitReason::Periodic;
+-        return emit_aggregate_file(out, engine_steps, event, true, drain);
++        const AggregateDelivery r =
++            emit_aggregate_file(out, engine_steps, event, true, drain);
++        return drain ? r.full_ok : r.summary_ok;
+     }
+ 
+     bool emit_drain(FILE *out, uint64_t engine_steps, bool complete) {
+@@ -2396,7 +2403,8 @@
+         drain_emitted = true;
+         final_engine_steps = engine_steps;
+         final_complete = complete;
+-        drain_written = emit_aggregate_file(out, engine_steps, "drain", complete, true);
++        drain_written =
++            emit_aggregate_file(out, engine_steps, "drain", complete, true).full_ok;
+         publish_diag(); // drain_ok must already carry this drain's verdict
+         return drain_written;
+     }
+@@ -2406,7 +2414,8 @@
+         drain_emitted = true;
+         final_engine_steps = engine_steps;
+         final_complete = complete;
+-        drain_written = emit_aggregate_sink(engine_steps, "drain", complete, true);
++        drain_written =
++            emit_aggregate_sink(engine_steps, "drain", complete, true).full_ok;
+         publish_diag(); // drain_ok must already carry this drain's verdict
+         return drain_written;
+     }
+@@ -2501,7 +2510,7 @@
+ 
+     bool start_output_fd(int fd) {
+         if (!state_) return false;
+-        const bool ok = state_->sink.start(fd);
++        const bool ok = state_->sink.start(fd, !state_->final_published);
+         if (ok) {
+             // Only a descriptor that actually became the sink may reopen the
+             // terminal state. A rejected restart used to clear final_published

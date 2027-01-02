@@ -1,0 +1,1303 @@
+--- a/replay_gate.py
++++ b/replay_gate.py
+@@ -74,11 +74,11 @@
+ LIMITATIONS = [
+     "offline bounded JSON diagnostic only; it does not call a gateway or backend",
+     "small synthetic cases only: histories are stored per record and not deduplicated in the JSON document; the whole document must fit in 64 MiB and logprob work is capped at 8,000,000 token/vector entries in memory; 409,600-token histories at vocabulary 129,280 exceed those caps even for one output token per record across 32 records and require a separate streaming design that is not implemented",
+-    "sampled diagnostic compares recorded complete conditional probabilities under identical prompt identity and validated prefix offsets with both per-entry 1e-6 and total-variation 1e-6 bounds; token identity agreement is unassessed and finite samples do not prove a full sampling distribution",
+-    "recorded logprob vectors are treated as the complete full-vocabulary conditional distribution after temperature and penalties and before top_k/top_p/min_p truncation; greedy emitted tokens must be an argmax and sampled emitted tokens must lie in the effective support defined by intersecting top_k, top_p (smallest descending prefix reaching top_p) and min_p (p >= min_p * max_p) filters, with truncation ties ordered by lower token id",
+-    "termination agreement compares paired finish_reason and completion length separately from conditional agreement; the external expected recipe pins requested output length, termination reason, stream counts, sampling controls and effective backend settings independently of observations",
+-    "measured decode/verify steps are limited to supplied trace steps whose committed spans partition the complete response",
+-    "solo equivalence is established only when measured.solo_verified is true; same-shape (2,2) evidence does not establish solo equivalence",
++    "sampled diagnostic validates raw probability mass (1e-6), normalizes before selection and pre-filter max/TV checks (1e-6 each), and separately checks post-filter effective-support distributions and same-prefix repeat stability (1e-6 each); token identity agreement is unassessed and finite samples do not prove a full sampling distribution",
++    "recorded logprob vectors are treated as the complete full-vocabulary conditional distribution after temperature and penalties and before top_k/top_p/min_p truncation; greedy emitted tokens must be an argmax and sampled emitted tokens must lie in the normalized effective support defined by intersecting top_k, top_p (smallest descending prefix reaching top_p) and min_p (p >= min_p * max_p) filters, with truncation ties ordered by lower token id",
++    "termination agreement compares paired finish_reason and completion length separately from conditional agreement; the external expected recipe pins model/tokenizer digests, per-role build digests, repeat seed schedule, requested output length, termination reason, stream counts, sampling controls and effective backend settings independently of observations",
++    "measured decode/verify steps are limited to supplied trace steps whose committed spans partition the complete response; cross-run execution shape is aligned per committed token position across scheduler differences",
++    "solo equivalence is established only when measured.solo_verified is true for complete non-overlapping witnesses; same-shape (2,2) evidence does not establish solo equivalence; zero comparable records are reported unassessed",
+ ]
+ 
+ 
+@@ -389,6 +389,10 @@
+             "min_repeats",
+             "repeats",
+             "vocab_size",
++            "model",
++            "tokenizer",
++            "builds",
++            "repeat_seeds",
+             "prompts",
+             "request_policy",
+             "stream_counts",
+@@ -405,6 +409,23 @@
+     )
+     repeats = _int(expected["repeats"], 1, MAX_REPEATS, "invalid_expected")
+     vocab_size = _int(expected["vocab_size"], 1, MAX_VOCAB, "invalid_expected")
++    model = _parse_model(expected["model"])
++    tok = _keys(expected["tokenizer"], ("tokenizer_id", "tokenizer_sha256"))
++    tokenizer = {
++        "tokenizer_id": _ident(tok["tokenizer_id"]),
++        "tokenizer_sha256": _digest(tok["tokenizer_sha256"]),
++    }
++    builds_raw = _keys(expected["builds"], ("baseline", "candidate"))
++    builds = {role: _digest(builds_raw[role]) for role in ("baseline", "candidate")}
++    seeds_raw = expected["repeat_seeds"]
++    if type(seeds_raw) is not list or len(seeds_raw) != repeats:
++        _fail("invalid_expected")
++    repeat_seeds = []
++    for seed in seeds_raw:
++        if seed is None:
++            repeat_seeds.append(None)
++        else:
++            repeat_seeds.append(_int(seed, 0, (1 << 64) - 1, "invalid_expected"))
+     prompts = _parse_prompts(expected["prompts"], vocab_size)
+     prompt_ids = [prompt["prompt_id"] for prompt in prompts]
+     controls = _parse_sampling_controls(expected["sampling_controls"])
+@@ -441,6 +462,10 @@
+         **recipe,
+         "repeats": repeats,
+         "vocab_size": vocab_size,
++        "model": model,
++        "tokenizer": tokenizer,
++        "builds": builds,
++        "repeat_seeds": repeat_seeds,
+         "prompts": prompts,
+         "prompt_by_id": {p["prompt_id"]: p for p in prompts},
+         "request_policy": request_policy,
+@@ -496,22 +521,19 @@
+     return {**controls, "seed": seed, "max_tokens": max_tokens}
+ 
+ 
+-def _validate_selection(logprobs, emitted, sampling):
++def _effective_support(logprobs, sampling):
+     if sampling["temperature"] == 0.0:
+-        if logprobs[emitted] != max(logprobs):
+-            _fail("greedy_selection_mismatch")
+-        return
++        best = max(logprobs)
++        return {min(i for i, value in enumerate(logprobs) if value == best)}
+     top_k = sampling["top_k"]
+     top_p = sampling["top_p"]
+     min_p = sampling["min_p"]
+-    if top_k == 0 and top_p >= 1.0 and min_p == 0.0:
+-        return
+-    max_logprob = max(logprobs)
++    support = set(range(len(logprobs)))
+     order = None
+     if top_k > 0 or top_p < 1.0:
+         order = sorted(range(len(logprobs)), key=lambda index: (-logprobs[index], index))
+-    if top_k > 0 and emitted not in order[:top_k]:
+-        _fail("sampled_selection_outside_support")
++    if top_k > 0:
++        support &= set(order[:top_k])
+     if top_p < 1.0:
+         cumulative = 0.0
+         prefix = set()
+@@ -520,9 +542,25 @@
+             cumulative += math.exp(logprobs[index])
+             if cumulative >= top_p:
+                 break
+-        if emitted not in prefix:
+-            _fail("sampled_selection_outside_support")
+-    if min_p > 0.0 and logprobs[emitted] < max_logprob + math.log(min_p):
++        support &= prefix
++    if min_p > 0.0:
++        threshold = max(logprobs) + math.log(min_p)
++        support = {index for index in support if logprobs[index] >= threshold}
++    return support
++
++
++def _validate_selection(logprobs, emitted, sampling):
++    if sampling["temperature"] == 0.0:
++        if logprobs[emitted] != max(logprobs):
++            _fail("greedy_selection_mismatch")
++        return
++    if (
++        sampling["top_k"] == 0
++        and sampling["top_p"] >= 1.0
++        and sampling["min_p"] == 0.0
++    ):
++        return
++    if emitted not in _effective_support(logprobs, sampling):
+         _fail("sampled_selection_outside_support")
+ 
+ 
+@@ -575,8 +613,10 @@
+         probability_sum = math.fsum(math.exp(lp) for lp in logprob_values)
+         if abs(probability_sum - 1.0) > LOGPROB_SUM_TOLERANCE:
+             _fail("invalid_logprob_distribution")
+-        _validate_selection(logprob_values, completion_ids[completion_index], sampling)
+-        values.extend(logprob_values)
++        shift = math.log(probability_sum)
++        normalized = [lp - shift for lp in logprob_values]
++        _validate_selection(normalized, completion_ids[completion_index], sampling)
++        values.extend(normalized)
+     return {
+         "vocab_size": lp_vocab,
+         "count": len(completion_ids),
+@@ -902,7 +942,7 @@
+ 
+ def _empty_bucket():
+     return {
+-        "assessed": True,
++        "assessed": False,
+         "count": 0,
+         "termination_mismatch_count": 0,
+         "earliest_token_difference": None,
+@@ -920,6 +960,27 @@
+     }
+ 
+ 
++def _consider_earliest(bucket, field, entry):
++    current = bucket[field]
++    key = (
++        entry["zero_based_index"],
++        entry.get("prompt_ordinal", -1),
++        entry.get("repeat_a", entry.get("repeat", -1)),
++        entry.get("repeat_b", entry.get("repeat", -1)),
++    )
++    if current is None:
++        bucket[field] = entry
++        return
++    current_key = (
++        current["zero_based_index"],
++        current.get("prompt_ordinal", -1),
++        current.get("repeat_a", current.get("repeat", -1)),
++        current.get("repeat_b", current.get("repeat", -1)),
++    )
++    if key < current_key:
++        bucket[field] = entry
++
++
+ def _compare_sequences(
+     left,
+     right,
+@@ -927,15 +988,17 @@
+     *,
+     paired,
+     prompt_ordinal,
+-    repeat,
+-    reference_repeat=0,
++    repeat_a,
++    repeat_b,
++    bump_counts=True,
+ ):
+     left_ids = left["completion_ids"]
+     right_ids = right["completion_ids"]
+     ids_differ = left_ids != right_ids
+     finish_differs = left["finish_reason"] != right["finish_reason"]
+     if ids_differ:
+-        bucket["count"] += 1
++        if bump_counts:
++            bucket["count"] += 1
+         common = min(len(left_ids), len(right_ids))
+         token_index = None
+         for index in range(common):
+@@ -943,38 +1006,46 @@
+                 token_index = index
+                 break
+         if token_index is not None:
+-            current = bucket["earliest_token_difference"]
+-            if current is None or token_index < current["zero_based_index"]:
+-                bucket["earliest_token_difference"] = {
++            _consider_earliest(
++                bucket,
++                "earliest_token_difference",
++                {
+                     "zero_based_index": token_index,
+                     "prompt_ordinal": prompt_ordinal,
+-                    "repeat": repeat,
+-                }
++                    "repeat": repeat_b,
++                    "repeat_a": repeat_a,
++                    "repeat_b": repeat_b,
++                },
++            )
+         if len(left_ids) != len(right_ids):
+             earlier_index = common
+-            current = bucket["earlier_termination"]
+-            if current is None or earlier_index < current["zero_based_index"]:
+-                if paired:
+-                    bucket["earlier_termination"] = {
+-                        "zero_based_index": earlier_index,
+-                        "shorter_side": "baseline" if len(left_ids) < len(right_ids) else "candidate",
+-                        "baseline_length": len(left_ids),
+-                        "candidate_length": len(right_ids),
+-                        "prompt_ordinal": prompt_ordinal,
+-                        "repeat": repeat,
+-                    }
+-                else:
+-                    bucket["earlier_termination"] = {
+-                        "zero_based_index": earlier_index,
+-                        "shorter_repeat": (
+-                            reference_repeat if len(left_ids) < len(right_ids) else repeat
+-                        ),
+-                        "reference_length": len(left_ids),
+-                        "current_length": len(right_ids),
+-                        "prompt_ordinal": prompt_ordinal,
+-                        "repeat": repeat,
+-                    }
+-    if finish_differs:
++            if paired:
++                entry = {
++                    "zero_based_index": earlier_index,
++                    "shorter_side": "baseline" if len(left_ids) < len(right_ids) else "candidate",
++                    "baseline_length": len(left_ids),
++                    "candidate_length": len(right_ids),
++                    "prompt_ordinal": prompt_ordinal,
++                    "repeat": repeat_b,
++                    "repeat_a": repeat_a,
++                    "repeat_b": repeat_b,
++                }
++            else:
++                shorter = repeat_a if len(left_ids) < len(right_ids) else repeat_b
++                entry = {
++                    "zero_based_index": earlier_index,
++                    "shorter_repeat": shorter,
++                    "longer_repeat": repeat_b if shorter == repeat_a else repeat_a,
++                    "reference_repeat": repeat_a,
++                    "reference_length": len(left_ids),
++                    "current_length": len(right_ids),
++                    "prompt_ordinal": prompt_ordinal,
++                    "repeat": repeat_b,
++                    "repeat_a": repeat_a,
++                    "repeat_b": repeat_b,
++                }
++            _consider_earliest(bucket, "earlier_termination", entry)
++    if finish_differs and bump_counts:
+         bucket["termination_mismatch_count"] += 1
+     return ids_differ, finish_differs
+ 
+@@ -1000,23 +1071,72 @@
+     return active
+ 
+ 
+-def _active_shape_same(left, right):
++def _execution_shape_same(left, right):
+     left_active = _active_shape_settings(left)
+     right_active = _active_shape_settings(right)
++    left_active.pop("scheduler")
++    right_active.pop("scheduler")
+     if set(left_active) != set(right_active):
+         return False
+     return all(_same_value(left_active[key], right_active[key]) for key in left_active)
+ 
+ 
+-def _compressed_batch_profile(signature):
++def _position_profile(signature, include_paths):
++    width = 5 if include_paths else 3
+     profile = []
+     for item in signature:
+-        shape = item[:3]
+-        if not profile or profile[-1] != shape:
+-            profile.append(shape)
++        shape = item[:width]
++        for position in range(item[5], item[6]):
++            profile.append((position, shape))
+     return tuple(profile)
+ 
+ 
++def _distribution_metrics(
++    left_values,
++    left_base,
++    right_values,
++    right_base,
++    vocab,
++    left_sampling,
++    right_sampling,
++):
++    left_probs = [math.exp(left_values[left_base + offset]) for offset in range(vocab)]
++    right_probs = [
++        math.exp(right_values[right_base + offset]) for offset in range(vocab)
++    ]
++    full_max = 0.0
++    full_tv = 0.0
++    for left_p, right_p in zip(left_probs, right_probs):
++        difference = abs(left_p - right_p)
++        if difference > full_max:
++            full_max = difference
++        full_tv += difference
++    full_tv *= 0.5
++    left_lps = left_values[left_base : left_base + vocab]
++    right_lps = right_values[right_base : right_base + vocab]
++    left_support = _effective_support(left_lps, left_sampling)
++    right_support = _effective_support(right_lps, right_sampling)
++    left_mass = math.fsum(left_probs[i] for i in left_support)
++    right_mass = math.fsum(right_probs[i] for i in right_support)
++    effective_max = 0.0
++    effective_tv = 0.0
++    for index in range(vocab):
++        left_p = left_probs[index] / left_mass if index in left_support else 0.0
++        right_p = right_probs[index] / right_mass if index in right_support else 0.0
++        difference = abs(left_p - right_p)
++        if difference > effective_max:
++            effective_max = difference
++        effective_tv += difference
++    effective_tv *= 0.5
++    return (
++        full_max,
++        full_tv,
++        effective_max,
++        effective_tv,
++        left_support != right_support,
++    )
++
++
+ def _verify(doc, expected):
+     _keys(doc, ("schema", "recipe", "runs", "observations", "traces"))
+     if doc["schema"] != SCHEMA:
+@@ -1061,6 +1181,17 @@
+         if run["tokenizer"]["vocab_size"] != expected_recipe["vocab_size"]:
+             fails.add("tokenizer_vocab_mismatch")
+             diff_fields.add("tokenizer.vocab_size")
++        for field in ("model_id", "weights_sha256"):
++            if run["model"][field] != expected_recipe["model"][field]:
++                fails.add("artifact_mismatch")
++                diff_fields.add(f"model.{field}")
++        for field in ("tokenizer_id", "tokenizer_sha256"):
++            if run["tokenizer"][field] != expected_recipe["tokenizer"][field]:
++                fails.add("artifact_mismatch")
++                diff_fields.add(f"tokenizer.{field}")
++        if run["backend"]["build_sha256"] != expected_recipe["builds"][role]:
++            fails.add("build_mismatch")
++            diff_fields.add("backend.build_sha256")
+         if run["repeats"] != expected_recipe["repeats"]:
+             fails.add("repeat_count_mismatch")
+             diff_fields.add("repeats")
+@@ -1078,7 +1209,7 @@
+                 fails.add("effective_recipe_mismatch")
+                 diff_fields.add(f"backend.effective.{key}")
+         run_ids = [p["prompt_id"] for p in run["prompts"]]
+-        if run_ids != expected_ids:
++        if set(run_ids) != set(expected_ids) or len(run_ids) != len(expected_ids):
+             fails.add("prompt_inventory_mismatch")
+             diff_fields.add("prompts.prompt_id")
+         for prompt_id in set(run_ids) & set(expected_ids):
+@@ -1193,6 +1324,10 @@
+                 if obs["finish_reason"] != expected_policy["finish_reason"]:
+                     fails.add("termination_policy_mismatch")
+                     diff_fields.add("finish_reason")
++            expected_seed = expected_recipe["repeat_seeds"][obs["repeat"]]
++            if not _same_value(obs["sampling"]["seed"], expected_seed):
++                fails.add("sampling_schedule_mismatch")
++                diff_fields.add("sampling.seed")
+         reference = observations[0]["sampling"]
+         if recipe["kind"] == "deterministic":
+             if any(obs["sampling"]["temperature"] != 0.0 for obs in observations):
+@@ -1221,6 +1356,7 @@
+ 
+     # Coverage grid: one observation per (role, prompt_id, repeat).
+     grid = {}
++    coverage_complete = {"baseline": True, "candidate": True}
+     for role in ("baseline", "candidate"):
+         run = run_by_role[role]
+         S = run["stream_count"]
+@@ -1250,13 +1386,12 @@
+             for prompt in run["prompts"]:
+                 if (role, prompt["prompt_id"], repeat) not in seen:
+                     inconclusive.add("incomplete_coverage")
++                    coverage_complete[role] = False
+ 
+-    # Canonical prompt ordinals are internal only; numbers may appear in report.
+-    prompt_ordinal = {}
+-    for index, prompt_id in enumerate(baseline_prompt_ids):
+-        prompt_ordinal.setdefault(prompt_id, index)
+-    for prompt_id in sorted(set(candidate_prompt_ids) - set(baseline_prompt_ids)):
+-        prompt_ordinal.setdefault(prompt_id, len(prompt_ordinal))
++    # Canonical prompt ordinals come from the external inventory, not manifest order.
++    prompt_ordinal = {prompt_id: index for index, prompt_id in enumerate(expected_ids)}
++    for prompt_id in sorted((set(baseline_prompt_ids) | set(candidate_prompt_ids)) - set(prompt_ordinal)):
++        prompt_ordinal[prompt_id] = len(prompt_ordinal)
+ 
+     # Step grouping, membership, concurrency witnesses and path exercise.
+     max_batch = {"baseline": 0, "candidate": 0}
+@@ -1266,6 +1401,7 @@
+     spec_any_path = {"baseline": False, "candidate": False}
+     groups = {}
+     all_traces_complete = True
++    complete_trace_count = {"baseline": 0, "candidate": 0}
+     for obs in observations:
+         trace = obs["trace"]
+         if trace is None:
+@@ -1276,6 +1412,7 @@
+             all_traces_complete = False
+             continue
+         role = obs["run_role"]
++        complete_trace_count[role] += 1
+         for step in trace["steps"]:
+             groups.setdefault((obs["run_id"], step["step"]), []).append((obs, step))
+             has_spec = any(p in SPEC_PATHS for p in step["paths"]) or step["drafts"] > 0
+@@ -1370,7 +1507,13 @@
+                 fails.add("solo_request_overlap")
+                 solo_clean[role] = False
+             max_end = interval[1] if max_end is None else max(max_end, interval[1])
+-    solo_verified = solo_clean["baseline"] and solo_clean["candidate"]
++    solo_verified = all(
++        run_by_role[role]["stream_count"] == 1
++        and solo_clean[role]
++        and coverage_complete[role]
++        and complete_trace_count[role] > 0
++        for role in ("baseline", "candidate")
++    )
+ 
+     # Requests sharing a concurrent slot across repeats must not overlap in step time.
+     slot_intervals = {"baseline": {}, "candidate": {}}
+@@ -1414,6 +1557,7 @@
+                     "missing_repeats": missing,
+                 }
+             )
++        spec_coverage[role].sort(key=lambda item: item["prompt_ordinal"])
+ 
+     for role in ("baseline", "candidate"):
+         run = run_by_role[role]
+@@ -1449,8 +1593,15 @@
+                     return False
+         return True
+ 
+-    spec_paths_verified = all_traces_complete and all(
+-        _role_spec_verified(role) for role in ("baseline", "candidate")
++    spec_paths_verified = (
++        all_traces_complete
++        and bool(observations)
++        and all(
++            coverage_complete[role]
++            and complete_trace_count[role] > 0
++            and _role_spec_verified(role)
++            for role in ("baseline", "candidate")
++        )
+     )
+ 
+     for obs in observations:
+@@ -1497,10 +1648,11 @@
+             ):
+                 inconclusive.add("unstable_step_profile")
+ 
+-    # Cross-run batch membership/order/row are checked independently of backend
+-    # settings; full step profiles additionally require matching active shape settings.
++    # Cross-run execution shape is aligned per committed token position; scheduler
++    # changes may move step boundaries but not the shape covering each token.
+     if baseline["stream_count"] == candidate["stream_count"]:
+-        shape_same = _active_shape_same(left_eff, right_eff)
++        exec_same = _execution_shape_same(left_eff, right_eff)
++        scheduler_same = _same_value(left_eff["scheduler"], right_eff["scheduler"])
+         for prompt_id in set(baseline_prompt_ids) & set(candidate_prompt_ids):
+             for repeat in range(min(baseline["repeats"], candidate["repeats"])):
+                 left = grid.get(("baseline", prompt_id, repeat))
+@@ -1511,11 +1663,15 @@
+                 right_sig = right["signature"]
+                 if left_sig is None or right_sig is None:
+                     continue
+-                if _compressed_batch_profile(left_sig) != _compressed_batch_profile(
+-                    right_sig
++                if _position_profile(left_sig, False) != _position_profile(
++                    right_sig, False
++                ):
++                    inconclusive.add("batch_profile_mismatch")
++                elif exec_same and _position_profile(left_sig, True) != _position_profile(
++                    right_sig, True
+                 ):
+                     inconclusive.add("batch_profile_mismatch")
+-                elif shape_same and left_sig != right_sig:
++                elif exec_same and scheduler_same and left_sig != right_sig:
+                     inconclusive.add("batch_profile_mismatch")
+ 
+     divergences = {
+@@ -1550,12 +1706,34 @@
+             }
+         return finish_diff, length_diff
+ 
++    ordered_prompt_ids = [
++        prompt_id
++        for prompt_id in expected_ids
++        if prompt_id in baseline["prompt_by_id"]
++        and prompt_id in candidate["prompt_by_id"]
++    ]
++    ordered_prompt_ids += sorted(
++        (set(baseline_prompt_ids) & set(candidate_prompt_ids))
++        - set(ordered_prompt_ids)
++    )
++
++    def _prompt_comparable(prompt_id):
++        left_prompt = baseline["prompt_by_id"][prompt_id]
++        right_prompt = candidate["prompt_by_id"][prompt_id]
++        return (
++            left_prompt["history_id"] == right_prompt["history_id"]
++            and left_prompt["prompt_token_ids"] == right_prompt["prompt_token_ids"]
++        )
++
+     if recipe["kind"] == "deterministic":
++        repeat_pairs_checked = {"baseline": 0, "candidate": 0}
+         for role in ("baseline", "candidate"):
+             run = run_by_role[role]
+             bucket = divergences[f"{role}_repeats"]
+-            for prompt in run["prompts"]:
+-                prompt_id = prompt["prompt_id"]
++            for prompt_id in sorted(
++                (prompt["prompt_id"] for prompt in run["prompts"]),
++                key=lambda pid: (prompt_ordinal.get(pid, -1), pid),
++            ):
+                 available = []
+                 for repeat in range(run["repeats"]):
+                     candidate_obs = grid.get((role, prompt_id, repeat))
+@@ -1565,28 +1743,52 @@
+                     continue
+                 reference_repeat, reference = available[0]
+                 for repeat, current in available[1:]:
++                    repeat_pairs_checked[role] += 1
+                     ids_diff, finish_diff = _compare_sequences(
+                         reference,
+                         current,
+                         bucket,
+                         paired=False,
+                         prompt_ordinal=prompt_ordinal[prompt_id],
+-                        repeat=repeat,
+-                        reference_repeat=reference_repeat,
++                        repeat_a=reference_repeat,
++                        repeat_b=repeat,
++                        bump_counts=True,
+                     )
+                     if ids_diff:
+                         fails.add("repeat_divergence")
+                     if finish_diff:
+                         fails.add("repeat_termination_mismatch")
+-
+-        for prompt_id in baseline_prompt_ids:
+-            if prompt_id not in candidate["prompt_by_id"]:
+-                continue
++                for i in range(1, len(available)):
++                    repeat_a, left = available[i]
++                    for j in range(i + 1, len(available)):
++                        repeat_b, right = available[j]
++                        ids_diff, finish_diff = _compare_sequences(
++                            left,
++                            right,
++                            bucket,
++                            paired=False,
++                            prompt_ordinal=prompt_ordinal[prompt_id],
++                            repeat_a=repeat_a,
++                            repeat_b=repeat_b,
++                            bump_counts=False,
++                        )
++                        if ids_diff:
++                            fails.add("repeat_divergence")
++                        if finish_diff:
++                            fails.add("repeat_termination_mismatch")
++            bucket["assessed"] = repeat_pairs_checked[role] > 0
++
++        incomparable_pairs = 0
++        for prompt_id in ordered_prompt_ids:
++            comparable = _prompt_comparable(prompt_id)
+             for repeat in range(min(baseline["repeats"], candidate["repeats"])):
+                 left = grid.get(("baseline", prompt_id, repeat))
+                 right = grid.get(("candidate", prompt_id, repeat))
+                 if left is None or right is None:
+                     continue
++                if not comparable:
++                    incomparable_pairs += 1
++                    continue
+                 paired_observations += 1
+                 ids_diff, finish_diff = _compare_sequences(
+                     left,
+@@ -1594,21 +1796,33 @@
+                     divergences["paired"],
+                     paired=True,
+                     prompt_ordinal=prompt_ordinal[prompt_id],
+-                    repeat=repeat,
++                    repeat_a=repeat,
++                    repeat_b=repeat,
+                 )
+                 _note_termination(left, right, prompt_ordinal[prompt_id], repeat)
+                 if ids_diff:
+                     fails.add("paired_divergence")
+                 if finish_diff:
+                     fails.add("paired_termination_mismatch")
+-
+-        completion_check = {
+-            "assessed": True,
+-            "status": "assessed",
+-            "paired_records": paired_observations,
+-            "mismatch_count": divergences["paired"]["count"],
+-            "note": "paired completion token sequences compared; termination agreement is reported separately",
+-        }
++        divergences["paired"]["assessed"] = paired_observations > 0
++        if paired_observations:
++            completion_check = {
++                "assessed": True,
++                "status": "assessed",
++                "paired_records": paired_observations,
++                "mismatch_count": divergences["paired"]["count"],
++                "incomparable_pairs": incomparable_pairs,
++                "note": "paired completion token sequences compared; termination agreement is reported separately",
++            }
++        else:
++            completion_check = {
++                "assessed": False,
++                "status": "unassessed",
++                "paired_records": 0,
++                "mismatch_count": None,
++                "incomparable_pairs": incomparable_pairs,
++                "note": "zero comparable paired completion records",
++            }
+     else:
+         for bucket in divergences.values():
+             bucket.clear()
+@@ -1619,22 +1833,52 @@
+         aligned_positions = 0
+         mismatched_positions = 0
+         unaligned_pairs = 0
++        incomparable_pairs = 0
+         first_mismatch = None
+         max_probability_difference = None
+         max_total_variation_difference = None
+-        for prompt_id in baseline_prompt_ids:
+-            if prompt_id not in candidate["prompt_by_id"]:
+-                continue
+-            left_prompt_tokens = baseline["prompt_by_id"][prompt_id]["prompt_token_ids"]
+-            right_prompt_tokens = candidate["prompt_by_id"][prompt_id]["prompt_token_ids"]
++        effective_mismatched_positions = 0
++        effective_support_mismatch_positions = 0
++        first_effective_mismatch = None
++        max_effective_probability_difference = None
++        max_effective_total_variation_difference = None
++
++        def _note_first(store, index, ordinal, repeat_a, repeat_b=None):
++            if repeat_b is None:
++                repeat_b = repeat_a
++            entry = {
++                "zero_based_index": index,
++                "prompt_ordinal": ordinal,
++                "repeat": repeat_b,
++                "repeat_a": repeat_a,
++                "repeat_b": repeat_b,
++            }
++            key = (index, ordinal, repeat_a, repeat_b)
++            if store is None:
++                return entry
++            if key < (
++                store["zero_based_index"],
++                store["prompt_ordinal"],
++                store["repeat_a"],
++                store["repeat_b"],
++            ):
++                return entry
++            return store
++
++        for prompt_id in ordered_prompt_ids:
++            comparable = _prompt_comparable(prompt_id)
++            ordinal = prompt_ordinal[prompt_id]
+             for repeat in range(min(baseline["repeats"], candidate["repeats"])):
+                 left = grid.get(("baseline", prompt_id, repeat))
+                 right = grid.get(("candidate", prompt_id, repeat))
+                 if left is None or right is None:
+                     continue
++                if not comparable:
++                    incomparable_pairs += 1
++                    continue
+                 paired_observations += 1
+                 finish_diff, length_diff = _note_termination(
+-                    left, right, prompt_ordinal[prompt_id], repeat
++                    left, right, ordinal, repeat
+                 )
+                 if finish_diff or length_diff:
+                     fails.add("paired_termination_mismatch")
+@@ -1661,28 +1905,27 @@
+                     if left_ids[token_index] != right_ids[token_index]:
+                         divergence_index = token_index
+                         break
+-                prompt_same = left_prompt_tokens == right_prompt_tokens
+                 pair_unaligned = False
+                 for index in range(common):
+-                    if (
+-                        not prompt_same
+-                        or left_base != right_base
+-                        or index > divergence_index
+-                    ):
++                    if left_base != right_base or index > divergence_index:
+                         pair_unaligned = True
+                         break
+                     base = index * vocab
+-                    local_max = 0.0
+-                    total_variation = 0.0
+-                    for offset in range(vocab):
+-                        difference = abs(
+-                            math.exp(left_values[base + offset])
+-                            - math.exp(right_values[base + offset])
+-                        )
+-                        total_variation += difference
+-                        if difference > local_max:
+-                            local_max = difference
+-                    total_variation *= 0.5
++                    (
++                        local_max,
++                        total_variation,
++                        effective_max,
++                        effective_tv,
++                        support_differs,
++                    ) = _distribution_metrics(
++                        left_values,
++                        base,
++                        right_values,
++                        base,
++                        vocab,
++                        left["sampling"],
++                        right["sampling"],
++                    )
+                     aligned_positions += 1
+                     if max_probability_difference is None or local_max > max_probability_difference:
+                         max_probability_difference = local_max
+@@ -1696,31 +1939,177 @@
+                         or total_variation > TOTAL_VARIATION_TOLERANCE
+                     ):
+                         mismatched_positions += 1
+-                        if first_mismatch is None or index < first_mismatch:
+-                            first_mismatch = index
++                        first_mismatch = _note_first(
++                            first_mismatch, index, ordinal, repeat
++                        )
++                    if support_differs:
++                        effective_support_mismatch_positions += 1
++                    if (
++                        max_effective_probability_difference is None
++                        or effective_max > max_effective_probability_difference
++                    ):
++                        max_effective_probability_difference = effective_max
++                    if (
++                        max_effective_total_variation_difference is None
++                        or effective_tv > max_effective_total_variation_difference
++                    ):
++                        max_effective_total_variation_difference = effective_tv
++                    if (
++                        effective_max > PROBABILITY_TOLERANCE
++                        or effective_tv > TOTAL_VARIATION_TOLERANCE
++                    ):
++                        effective_mismatched_positions += 1
++                        first_effective_mismatch = _note_first(
++                            first_effective_mismatch, index, ordinal, repeat
++                        )
+                 if pair_unaligned or left_count != right_count or left_base != right_base:
+                     unaligned_pairs += 1
++
++        repeat_positions_compared = 0
++        repeat_mismatched_positions = 0
++        repeat_effective_mismatched_positions = 0
++        first_repeat_mismatch = None
++        first_repeat_effective_mismatch = None
++        max_repeat_probability_difference = None
++        max_repeat_total_variation_difference = None
++        for role in ("baseline", "candidate"):
++            run = run_by_role[role]
++            for prompt_id in sorted(
++                (prompt["prompt_id"] for prompt in run["prompts"]),
++                key=lambda pid: (prompt_ordinal.get(pid, -1), pid),
++            ):
++                available = []
++                for repeat in range(run["repeats"]):
++                    candidate_obs = grid.get((role, prompt_id, repeat))
++                    if candidate_obs is not None and candidate_obs["logprobs"] is not None:
++                        available.append((repeat, candidate_obs))
++                ordinal = prompt_ordinal[prompt_id]
++                for i in range(len(available)):
++                    repeat_a, left = available[i]
++                    for j in range(i + 1, len(available)):
++                        repeat_b, right = available[j]
++                        left_lp = left["logprobs"]
++                        right_lp = right["logprobs"]
++                        if left_lp["vocab_size"] != right_lp["vocab_size"]:
++                            _fail("logprob_support_mismatch")
++                        vocab = left_lp["vocab_size"]
++                        left_ids = left["completion_ids"]
++                        right_ids = right["completion_ids"]
++                        limit = min(len(left_ids), len(right_ids))
++                        left_base = left_lp["prompt_len"]
++                        right_base = right_lp["prompt_len"]
++                        for index in range(limit):
++                            if index > 0 and left_ids[index - 1] != right_ids[index - 1]:
++                                break
++                            if left_base != right_base:
++                                break
++                            base_a = index * vocab
++                            base_b = index * vocab
++                            (
++                                local_max,
++                                total_variation,
++                                effective_max,
++                                effective_tv,
++                                _,
++                            ) = _distribution_metrics(
++                                left_lp["values"],
++                                base_a,
++                                right_lp["values"],
++                                base_b,
++                                vocab,
++                                left["sampling"],
++                                right["sampling"],
++                            )
++                            repeat_positions_compared += 1
++                            if (
++                                max_repeat_probability_difference is None
++                                or local_max > max_repeat_probability_difference
++                            ):
++                                max_repeat_probability_difference = local_max
++                            if (
++                                max_repeat_total_variation_difference is None
++                                or total_variation > max_repeat_total_variation_difference
++                            ):
++                                max_repeat_total_variation_difference = total_variation
++                            if (
++                                local_max > PROBABILITY_TOLERANCE
++                                or total_variation > TOTAL_VARIATION_TOLERANCE
++                            ):
++                                repeat_mismatched_positions += 1
++                                first_repeat_mismatch = _note_first(
++                                    first_repeat_mismatch,
++                                    index,
++                                    ordinal,
++                                    repeat_a,
++                                    repeat_b,
++                                )
++                            if (
++                                effective_max > PROBABILITY_TOLERANCE
++                                or effective_tv > TOTAL_VARIATION_TOLERANCE
++                            ):
++                                repeat_effective_mismatched_positions += 1
++                                first_repeat_effective_mismatch = _note_first(
++                                    first_repeat_effective_mismatch,
++                                    index,
++                                    ordinal,
++                                    repeat_a,
++                                    repeat_b,
++                                )
++
+         if unaligned_pairs:
+             inconclusive.add("unaligned_conditionals")
+         if mismatched_positions:
+             fails.add("conditional_probability_mismatch")
++        if effective_mismatched_positions:
++            fails.add("effective_distribution_mismatch")
++        if repeat_mismatched_positions:
++            fails.add("conditional_repeat_mismatch")
++        if repeat_effective_mismatched_positions:
++            fails.add("effective_repeat_mismatch")
+         completion_check = _unassessed_completion_check()
++        completion_check["incomparable_pairs"] = incomparable_pairs
++        paired_assessed = paired_records > 0
+         conditional_check = {
+-            "assessed": True,
++            "assessed": paired_assessed,
++            "status": "assessed" if paired_assessed else "unassessed",
+             "paired_records": paired_records,
+             "aligned_positions": aligned_positions,
+             "mismatched_positions": mismatched_positions,
+-            "first_mismatch_zero_based_index": first_mismatch,
++            "first_mismatch_zero_based_index": (
++                first_mismatch["zero_based_index"] if first_mismatch is not None else None
++            ),
++            "first_mismatch": first_mismatch,
+             "unaligned_pairs": unaligned_pairs,
++            "incomparable_pairs": incomparable_pairs,
+             "max_abs_probability_difference": max_probability_difference,
+             "max_total_variation_difference": max_total_variation_difference,
+             "tolerance": PROBABILITY_TOLERANCE,
+             "total_variation_tolerance": TOTAL_VARIATION_TOLERANCE,
++            "effective_assessed": aligned_positions > 0,
++            "effective_mismatched_positions": effective_mismatched_positions,
++            "effective_support_mismatch_positions": effective_support_mismatch_positions,
++            "first_effective_mismatch_zero_based_index": (
++                first_effective_mismatch["zero_based_index"]
++                if first_effective_mismatch is not None
++                else None
++            ),
++            "first_effective_mismatch": first_effective_mismatch,
++            "max_effective_abs_probability_difference": max_effective_probability_difference,
++            "max_effective_total_variation_difference": max_effective_total_variation_difference,
++            "repeat_stability_assessed": repeat_positions_compared > 0,
++            "repeat_positions_compared": repeat_positions_compared,
++            "repeat_mismatched_positions": repeat_mismatched_positions,
++            "repeat_effective_mismatched_positions": repeat_effective_mismatched_positions,
++            "first_repeat_mismatch": first_repeat_mismatch,
++            "first_repeat_effective_mismatch": first_repeat_effective_mismatch,
++            "max_repeat_abs_probability_difference": max_repeat_probability_difference,
++            "max_repeat_total_variation_difference": max_repeat_total_variation_difference,
+             "note": (
+-                "complete recorded conditional probabilities under identical prompt identity and "
+-                "validated prefix offsets only; emitted tokens are validated against greedy "
+-                "argmax or the effective sampling support; completion token identity is "
+-                "unassessed; no finite-sample distribution claim"
++                "raw mass validated then normalized; pre-filter and post-filter effective "
++                "distributions plus same-prefix repeat conditionals are checked separately "
++                "under identical prompt identity and validated prefix offsets; emitted "
++                "tokens match greedy argmax or normalized effective support; completion "
++                "token identity is unassessed and there is no finite-sample distribution claim"
+             ),
+         }
+ 
+--- a/test_replay_gate.py
++++ b/test_replay_gate.py
+@@ -213,6 +213,16 @@
+         "min_repeats": min_repeats,
+         "repeats": repeats,
+         "vocab_size": vocab_size,
++        "model": _model(),
++        "tokenizer": {
++            "tokenizer_id": RAW["tokenizer"],
++            "tokenizer_sha256": TOKENIZER_SHA,
++        },
++        "builds": {"baseline": BUILD_SHA, "candidate": BUILD_SHA},
++        "repeat_seeds": [
++            None if kind == "deterministic" else 7000 + repeat
++            for repeat in range(repeats)
++        ],
+         "prompts": prompts,
+         "request_policy": request_policy,
+         "stream_counts": {"baseline": streams[0], "candidate": streams[1]},
+@@ -1030,6 +1040,7 @@
+ 
+         ev = base_evidence(intended=("backend.build_sha256",))
+         run_for(ev, "candidate")["backend"]["build_sha256"] = "f" * 64
++        ev.expected["builds"]["candidate"] = "f" * 64
+         v = verify(ev)
+         self.assertEqual(v["status"], "PASS", v)
+ 
+@@ -2469,6 +2480,343 @@
+         self.assertGreaterEqual(v["conditional_check"]["mismatched_positions"], 1)
+ 
+ 
++class J71RegressionTests(unittest.TestCase):
++    def _set_probs(self, ev, role, prompt_index, repeat, rows):
++        obs = obs_for(ev, role, prompt_index, repeat)
++        run = run_for(ev, role)
++        prompt = prompt_for(run, prompt_index)
++        obs["logprobs"] = _logprobs(
++            prompt["prompt_token_ids"],
++            obs["response"]["completion_token_ids"],
++            [0.5] * len(rows),
++            run["tokenizer"]["vocab_size"],
++        )
++        for position, probs in zip(obs["logprobs"]["positions"], rows):
++            position["logprobs"] = [math.log(value) for value in probs]
++
++    def _pin_j71_expected(self, ev):
++        ev.expected["model"] = {"model_id": RAW["model"], "weights_sha256": WEIGHTS}
++        ev.expected["tokenizer"] = {
++            "tokenizer_id": RAW["tokenizer"],
++            "tokenizer_sha256": TOKENIZER_SHA,
++        }
++        ev.expected["builds"] = {"baseline": BUILD_SHA, "candidate": BUILD_SHA}
++        ev.expected["repeat_seeds"] = [
++            None if ev["recipe"]["kind"] == "deterministic" else 7000 + repeat
++            for repeat in range(ev.expected["repeats"])
++        ]
++
++    def _mixed_schedule(self, ev, role, split):
++        for repeat in (0, 1):
++            order = [
++                obs_for(ev, role, 0, repeat)["request_id"],
++                obs_for(ev, role, 1, repeat)["request_id"],
++            ]
++            base = 20 * repeat
++            for prompt_index in (0, 1):
++                obs = obs_for(ev, role, prompt_index, repeat)
++                trace = trace_for(ev, obs)
++                template = trace["steps"][0]
++                steps = []
++                for position in range(4):
++                    concurrent = position < split
++                    step = copy.deepcopy(template)
++                    step.update(
++                        {
++                            "step": (
++                                base + position
++                                if concurrent
++                                else base + 4 + 4 * prompt_index + (position - split)
++                            ),
++                            "batch_size": 2 if concurrent else 1,
++                            "batch_order": list(order) if concurrent else [obs["request_id"]],
++                            "row": prompt_index if concurrent else 0,
++                            "paths": ["target_decode"],
++                            "drafts": 0,
++                            "accepted": 0,
++                            "rejected": 0,
++                            "committed_start": position,
++                            "committed_end": position + 1,
++                        }
++                    )
++                    steps.append(step)
++                trace["steps"] = steps
++
++    def test_j71_01_mixed_schedule_transition_positions_checked(self):
++        for kind in ("deterministic", "sampled_diagnostic"):
++            with self.subTest(kind=kind):
++                ev = base_evidence(
++                    kind=kind,
++                    streams=(2, 2),
++                    completion_ids=[910001, 910002, 910003, 910004] if kind == "deterministic" else [0, 1, 0, 1],
++                    intended=("backend.effective.scheduler",),
++                    effective_overrides={"candidate": {"scheduler": "raw-scheduler-other-SENTINEL"}},
++                )
++                self._mixed_schedule(ev, "baseline", 2)
++                self._mixed_schedule(ev, "candidate", 1)
++                v = verify(ev)
++                self.assertEqual(v["status"], "INCONCLUSIVE", v)
++                self.assertIn("batch_profile_mismatch", v["reasons"])
++                self.assertEqual(v["measured"]["baseline_max_batch_size"], 2)
++                self.assertEqual(v["measured"]["candidate_max_batch_size"], 2)
++
++    def test_j71_02_normalize_mass_before_support_and_tv(self):
++        base_probs = [0.7840107409977533, 0.0440401974077375, 0.1719490615945092]
++        cand_probs = [0.7840112067668252, 0.04403972642130168, 0.1719481427147332]
++        ev = base_evidence(
++            kind="sampled_diagnostic",
++            vocab_size=3,
++            completion_ids=[0],
++        )
++        for role, probs in (("baseline", base_probs), ("candidate", cand_probs)):
++            for prompt_index in (0, 1):
++                for repeat in (0, 1):
++                    self._set_probs(ev, role, prompt_index, repeat, [probs])
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertIn("conditional_probability_mismatch", v["reasons"])
++        self.assertGreater(v["conditional_check"]["max_total_variation_difference"], 1e-6)
++
++        ev = base_evidence(
++            kind="sampled_diagnostic",
++            vocab_size=3,
++            completion_ids=[1],
++            sampling_controls={"top_p": 0.5},
++        )
++        probs = [0.4999999, 0.4999998, 0.0000001]
++        for role in ("baseline", "candidate"):
++            for prompt_index in (0, 1):
++                for repeat in (0, 1):
++                    self._set_probs(ev, role, prompt_index, repeat, [probs])
++        v = verify(ev)
++        self.assertEqual(v["status"], "INVALID", v)
++        self.assertIn("sampled_selection_outside_support", v["reasons"])
++
++    def test_j71_03_expected_pins_identity_builds_and_seed_schedule(self):
++        cases = []
++
++        def both_weights(ev):
++            for role in ("baseline", "candidate"):
++                run_for(ev, role)["model"]["weights_sha256"] = "d" * 64
++
++        cases.append((both_weights, "artifact_mismatch", "model.weights_sha256"))
++
++        def both_tokenizer(ev):
++            for role in ("baseline", "candidate"):
++                run_for(ev, role)["tokenizer"]["tokenizer_sha256"] = "e" * 64
++
++        cases.append((both_tokenizer, "artifact_mismatch", "tokenizer.tokenizer_sha256"))
++
++        def both_builds(ev):
++            for role in ("baseline", "candidate"):
++                run_for(ev, role)["backend"]["build_sha256"] = "f" * 64
++
++        cases.append((both_builds, "build_mismatch", "backend.build_sha256"))
++
++        def both_seed_schedule(ev):
++            for obs in ev["observations"]:
++                obs["sampling"]["seed"] = 8100 + obs["repeat"]
++
++        cases.append((both_seed_schedule, "sampling_schedule_mismatch", "sampling.seed"))
++
++        ev = base_evidence(kind="sampled_diagnostic")
++        self._pin_j71_expected(ev)
++        self.assertEqual(verify(ev)["status"], "PASS")
++        for mutate, reason, field in cases:
++            with self.subTest(field=field):
++                ev = base_evidence(kind="sampled_diagnostic")
++                self._pin_j71_expected(ev)
++                mutate(ev)
++                v = verify(ev)
++                self.assertEqual(v["status"], "FAIL", v)
++                self.assertIn(reason, v["reasons"])
++                self.assertIn(field, v["diff_fields"])
++
++    def test_j71_04_incomparable_prompts_excluded_and_external_ordinals(self):
++        ev = base_evidence()
++        cand = run_for(ev, "candidate")
++        prompt0 = prompt_for(cand, 0)
++        new_tokens = list(prompt0["prompt_token_ids"])
++        new_tokens[0] += 7
++        prompt0["prompt_token_ids"] = new_tokens
++        prompt0["history_id"] = "raw-history-0-changed-SENTINEL"
++        for obs in [
++            o
++            for o in ev["observations"]
++            if o["run_id"] == cand["run_id"] and o["prompt_id"] == prompt0["prompt_id"]
++        ]:
++            obs["history_id"] = prompt0["history_id"]
++            trace_for(ev, obs)["prompt_token_ids"] = list(new_tokens)
++        for repeat in (0, 1):
++            set_completion(ev, "candidate", 0, repeat, [919999, 910002, 910003], "length")
++            set_completion(ev, "candidate", 1, repeat, [910001, 910002, 919999], "length")
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertIn("prompt_identity_mismatch", v["reasons"])
++        self.assertIn("paired_divergence", v["reasons"])
++        first = v["divergences"]["paired"]["earliest_token_difference"]
++        self.assertEqual(first["zero_based_index"], 2)
++        self.assertEqual(first["prompt_ordinal"], 1)
++        self.assertEqual(v["divergences"]["paired"]["count"], 2)
++
++        ev = base_evidence()
++        for repeat in (0, 1):
++            set_completion(ev, "candidate", 1, repeat, [910001, 910002, 919999], "length")
++        for role in ("baseline", "candidate"):
++            run_for(ev, role)["prompts"] = list(reversed(run_for(ev, role)["prompts"]))
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        first = v["divergences"]["paired"]["earliest_token_difference"]
++        self.assertEqual(first["zero_based_index"], 2)
++        self.assertEqual(first["prompt_ordinal"], 1)
++
++        ev = base_evidence()
++        for role in ("baseline", "candidate"):
++            run_for(ev, role)["prompts"] = list(reversed(run_for(ev, role)["prompts"]))
++        v = verify(ev)
++        self.assertEqual(v["status"], "PASS", v)
++        self.assertEqual(
++            [entry["prompt_ordinal"] for entry in v["spec_coverage"]["baseline"]],
++            [0, 1],
++        )
++
++        ev = base_evidence(kind="sampled_diagnostic")
++        cand = run_for(ev, "candidate")
++        prompt0 = prompt_for(cand, 0)
++        prompt0["history_id"] = "raw-history-0-changed-SENTINEL"
++        for obs in [
++            o
++            for o in ev["observations"]
++            if o["run_id"] == cand["run_id"] and o["prompt_id"] == prompt0["prompt_id"]
++        ]:
++            obs["history_id"] = prompt0["history_id"]
++        self._set_probs(ev, "baseline", 0, 0, [[0.7, 0.3], [0.7, 0.3]])
++        self._set_probs(ev, "candidate", 0, 0, [[0.2, 0.8], [0.7, 0.3]])
++        self._set_probs(ev, "baseline", 1, 0, [[0.7, 0.3], [0.7, 0.3]])
++        self._set_probs(ev, "candidate", 1, 0, [[0.2, 0.8], [0.7, 0.3]])
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        cc = v["conditional_check"]
++        self.assertEqual(cc["paired_records"], 2)
++        self.assertEqual(cc["aligned_positions"], 4)
++        self.assertEqual(cc["mismatched_positions"], 1)
++        self.assertEqual(cc["incomparable_pairs"], 2)
++        self.assertEqual(cc["first_mismatch"]["prompt_ordinal"], 1)
++
++    def test_j71_05_short_reference_keeps_later_repeat_divergence_and_witnesses(self):
++        ev = base_evidence(repeats=3)
++        for role in ("baseline", "candidate"):
++            set_completion(ev, role, 0, 0, [910001], "stop")
++        set_completion(ev, "candidate", 0, 2, [910001, 919999, 910003], "length")
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertIn("repeat_divergence", v["reasons"])
++        cand_first = v["divergences"]["candidate_repeats"]["earliest_token_difference"]
++        self.assertEqual(cand_first["zero_based_index"], 1)
++        self.assertEqual({cand_first["repeat_a"], cand_first["repeat_b"]}, {1, 2})
++        self.assertIsNone(v["divergences"]["baseline_repeats"]["earliest_token_difference"])
++        term = v["divergences"]["candidate_repeats"]["earlier_termination"]
++        self.assertEqual(term["zero_based_index"], 1)
++        self.assertIn("repeat_a", term)
++        self.assertIn("repeat_b", term)
++        self.assertNotEqual(term["repeat_a"], term["repeat_b"])
++
++    def test_j71_06_empty_and_zero_comparable_are_unassessed(self):
++        for kind in ("deterministic", "sampled_diagnostic"):
++            with self.subTest(kind=kind):
++                ev = base_evidence(kind=kind)
++                ev["observations"] = []
++                ev["traces"] = []
++                v = verify(ev)
++                self.assertEqual(v["status"], "INCONCLUSIVE", v)
++                self.assertFalse(v["measured"]["solo_verified"])
++                self.assertFalse(v["measured"]["spec_paths_verified"])
++                self.assertFalse(v["termination_check"]["assessed"])
++                self.assertFalse(v["completion_check"]["assessed"])
++                if kind == "deterministic":
++                    self.assertFalse(v["divergences"]["paired"]["assessed"])
++                    self.assertFalse(v["divergences"]["baseline_repeats"]["assessed"])
++                    self.assertFalse(v["divergences"]["candidate_repeats"]["assessed"])
++                else:
++                    self.assertIsNotNone(v["conditional_check"])
++                    self.assertFalse(v["conditional_check"]["assessed"])
++
++        ev = base_evidence(kind="sampled_diagnostic")
++        cand = run_for(ev, "candidate")
++        for prompt_index in (0, 1):
++            prompt = prompt_for(cand, prompt_index)
++            prompt["history_id"] = f"raw-history-changed-{prompt_index}-SENTINEL"
++            for obs in [
++                o
++                for o in ev["observations"]
++                if o["run_id"] == cand["run_id"] and o["prompt_id"] == prompt["prompt_id"]
++            ]:
++                obs["history_id"] = prompt["history_id"]
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertFalse(v["conditional_check"]["assessed"])
++        self.assertEqual(v["conditional_check"]["paired_records"], 0)
++
++    def test_j71_07_postfilter_discontinuity_and_same_prefix_repeat_drift(self):
++        ev = base_evidence(
++            kind="sampled_diagnostic",
++            vocab_size=2,
++            completion_ids=[0],
++            sampling_controls={"top_k": 1},
++        )
++        for role, p1, token in (("baseline", 0.4999996, 0), ("candidate", 0.5000004, 1)):
++            for prompt_index in (0, 1):
++                for repeat in (0, 1):
++                    set_observation(
++                        ev,
++                        role,
++                        prompt_index,
++                        repeat,
++                        [token],
++                        [p1],
++                        max_tokens=1,
++                        finish_reason="length",
++                    )
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertIn("effective_distribution_mismatch", v["reasons"])
++        cc = v["conditional_check"]
++        self.assertEqual(cc["mismatched_positions"], 0)
++        self.assertGreaterEqual(cc["effective_mismatched_positions"], 1)
++        self.assertGreater(cc["max_effective_total_variation_difference"], 0.9)
++
++        ev = base_evidence(
++            kind="sampled_diagnostic",
++            vocab_size=3,
++            completion_ids=[0],
++            sampling_controls={"top_p": 0.5},
++        )
++        for role, probs in (
++            ("baseline", [0.5000003, 0.3, 0.1999997]),
++            ("candidate", [0.4999997, 0.3, 0.2000003]),
++        ):
++            for prompt_index in (0, 1):
++                for repeat in (0, 1):
++                    self._set_probs(ev, role, prompt_index, repeat, [probs])
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertIn("effective_distribution_mismatch", v["reasons"])
++
++        ev = base_evidence(kind="sampled_diagnostic", vocab_size=2, completion_ids=[0])
++        for role in ("baseline", "candidate"):
++            for prompt_index in (0, 1):
++                for repeat in (0, 1):
++                    p1 = 0.3 if repeat == 0 else 0.8
++                    self._set_probs(ev, role, prompt_index, repeat, [[1.0 - p1, p1]])
++        v = verify(ev)
++        self.assertEqual(v["status"], "FAIL", v)
++        self.assertIn("conditional_repeat_mismatch", v["reasons"])
++        cc = v["conditional_check"]
++        self.assertEqual(cc["mismatched_positions"], 0)
++        self.assertGreaterEqual(cc["repeat_mismatched_positions"], 4)
++        self.assertTrue(cc["repeat_stability_assessed"])
++
++
+ class MutationSweepTests(unittest.TestCase):
+     def test_single_record_mutations_never_pass(self):
+         mutations = []

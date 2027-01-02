@@ -1,0 +1,224 @@
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/d63/test_replay_gate.py	2026-12-30 08:10:03.672523519 +0000
++++ /tmp/hm-delivery-study.CoKUaGGX/review/cycle/f06/test_replay_gate.py	2026-12-30 08:36:32.122558143 +0000
+@@ -3526,5 +3526,221 @@
+         self.assertGreater(checked, 100)
+ 
+ 
++class F06NumericalRegressionTests(unittest.TestCase):
++    """Adversarial regression tests for three numerical errors of the published
++    d63 comparator: normalization that destroys strict rank, a min_p threshold
++    decided in rounded log space, and an order-dependent total variation sum.
++
++    Every assertion goes through the public verify path, so this class is red on
++    the published file and green on the fixed copy.
++    """
++
++    RANK_VECTOR = [-1.0, -0.9999999999999999, -1.330892889761888]
++    MIN_P_BASE = [-0.49648450649533293, -1.1896316870552783, -2.4418471603275536]
++    TV_A = -0.6931471805599453
++    TV_B = -0.6931491805619453
++    TV_X = -19.33697147582652
++    TV_Y = -19.336971482515377
++    TV_Z = -19.33697147582655
++    TV_W = -13.831639939856377
++    TV_LEFT = [TV_A, TV_B, TV_X, TV_Y, TV_X, TV_Z, TV_W]
++    TV_RIGHT = [TV_B, TV_A, TV_Y, TV_X, TV_Z, TV_X, TV_W]
++
++    def _set_vector(self, ev, role, vector):
++        for prompt_index in (0, 1):
++            for repeat in (0, 1):
++                obs = obs_for(ev, role, prompt_index, repeat)
++                prompt = prompt_for(run_for(ev, role), prompt_index)
++                obs["logprobs"] = {
++                    "complete": True,
++                    "vocab_size": len(vector),
++                    "history_token_ids": list(prompt["prompt_token_ids"])
++                    + list(obs["response"]["completion_token_ids"]),
++                    "positions": [
++                        {
++                            "prefix_offset": len(prompt["prompt_token_ids"]),
++                            "logprobs": list(vector),
++                        }
++                    ],
++                }
++
++    def _finite_probabilities(self, vector):
++        """Independent restatement of the gate's finite normalized mass."""
++        total = math.fsum(math.exp(value) for value in vector)
++        shift = math.log(total)
++        return [math.exp(value - shift) for value in vector]
++
++    def _full_controls(self, kind, overrides):
++        controls = {
++            "temperature": 0.0 if kind == "deterministic" else 0.7,
++            "top_p": 1.0,
++            "top_k": 0,
++            "min_p": 0.0,
++            "stop": [],
++            "presence_penalty": 0.0,
++            "frequency_penalty": 0.0,
++        }
++        controls.update(overrides)
++        return controls
++
++    def _oracle_support(self, vector, controls):
++        """Exact small-vocabulary oracle over the same binary64 values.
++
++        Ranking uses the recorded logprobs; every threshold is decided with
++        Fraction (integer ratio) arithmetic, never with a rounded double.
++        """
++        probabilities = self._finite_probabilities(vector)
++        if controls["temperature"] == 0.0:
++            best = max(vector)
++            return {min(i for i, value in enumerate(vector) if value == best)}
++        order = sorted(range(len(vector)), key=lambda i: (-vector[i], i))
++        support = set(range(len(vector)))
++        if controls["top_k"] > 0:
++            support &= set(order[: controls["top_k"]])
++        if controls["top_p"] < 1.0:
++            total = Fraction(0)
++            for probability in probabilities:
++                total += Fraction(probability)
++            threshold = Fraction(controls["top_p"]) * total
++            prefix = Fraction(0)
++            selected = set()
++            for index in order:
++                selected.add(index)
++                prefix += Fraction(probabilities[index])
++                if prefix >= threshold:
++                    break
++            support &= selected
++        if controls["min_p"] > 0.0:
++            limit = Fraction(controls["min_p"]) * Fraction(max(probabilities))
++            support = {i for i in support if Fraction(probabilities[i]) >= limit}
++        return support
++
++    def _verdict(self, kind, left, overrides, emitted, right=None):
++        ev = base_evidence(
++            kind=kind,
++            vocab_size=len(left),
++            prompt_token_sequences=([0, 1], [1, 0, 1]),
++            completion_ids=[emitted],
++            sampling_controls=dict(overrides),
++        )
++        self._set_vector(ev, "baseline", left)
++        self._set_vector(ev, "candidate", left if right is None else right)
++        return verify(ev)
++
++    def test_f06_01_strict_rank_survives_normalization_greedy(self):
++        for emitted, expected in ((1, "PASS"), (0, "INVALID")):
++            with self.subTest(emitted=emitted):
++                v = self._verdict("deterministic", self.RANK_VECTOR, {}, emitted)
++                self.assertEqual(v["status"], expected, v)
++                if expected == "INVALID":
++                    self.assertIn("greedy_selection_mismatch", v["reasons"])
++
++    def test_f06_02_strict_rank_survives_normalization_top_k_and_top_p(self):
++        for overrides in ({"top_k": 1}, {"top_p": 0.1}):
++            for emitted, expected in ((1, "PASS"), (0, "INVALID")):
++                with self.subTest(overrides=overrides, emitted=emitted):
++                    v = self._verdict(
++                        "sampled_diagnostic", self.RANK_VECTOR, overrides, emitted
++                    )
++                    self.assertEqual(v["status"], expected, v)
++                    if expected == "INVALID":
++                        self.assertIn(
++                            "sampled_selection_outside_support", v["reasons"]
++                        )
++
++    def test_f06_03_min_p_one_ulp_boundary_matches_integer_ratio_oracle(self):
++        raised = list(self.MIN_P_BASE)
++        raised[1] = math.nextafter(raised[1], math.inf)
++        overrides = {"min_p": 0.5}
++        controls = self._full_controls("sampled_diagnostic", overrides)
++        base_support = self._oracle_support(self.MIN_P_BASE, controls)
++        raised_support = self._oracle_support(raised, controls)
++        # The two vectors differ by one ULP and must not share a verdict.
++        self.assertNotIn(1, base_support)
++        self.assertIn(1, raised_support)
++        for name, vector, support in (
++            ("base", self.MIN_P_BASE, base_support),
++            ("raised", raised, raised_support),
++        ):
++            for emitted in range(len(vector)):
++                with self.subTest(vector=name, emitted=emitted):
++                    v = self._verdict(
++                        "sampled_diagnostic", vector, overrides, emitted
++                    )
++                    expected = "PASS" if emitted in support else "INVALID"
++                    self.assertEqual(v["status"], expected, v)
++                    if expected == "INVALID":
++                        self.assertIn(
++                            "sampled_selection_outside_support", v["reasons"]
++                        )
++
++    def test_f06_04_total_variation_verdict_is_permutation_invariant(self):
++        size = len(self.TV_LEFT)
++        permutations = [tuple(range(size))]
++        for i in range(size):
++            for j in range(i + 1, size):
++                perm = list(range(size))
++                perm[i], perm[j] = perm[j], perm[i]
++                permutations.append(tuple(perm))
++        permutations.append(tuple(reversed(range(size))))
++        left_p = self._finite_probabilities(self.TV_LEFT)
++        right_p = self._finite_probabilities(self.TV_RIGHT)
++        expected_tv = 0.5 * math.fsum(
++            abs(a - b) for a, b in zip(left_p, right_p)
++        )
++        self.assertGreater(expected_tv, replay_gate.TOTAL_VARIATION_TOLERANCE)
++        for perm in permutations:
++            with self.subTest(perm=perm):
++                left = [self.TV_LEFT[i] for i in perm]
++                right = [self.TV_RIGHT[i] for i in perm]
++                v = self._verdict("sampled_diagnostic", left, {}, 0, right=right)
++                self.assertEqual(v["status"], "FAIL", v)
++                self.assertIn("conditional_probability_mismatch", v["reasons"])
++                check = v["conditional_check"]
++                self.assertEqual(
++                    check["max_total_variation_difference"], expected_tv, v
++                )
++                self.assertEqual(
++                    check["max_effective_total_variation_difference"],
++                    expected_tv,
++                    v,
++                )
++                self.assertLessEqual(
++                    check["max_abs_probability_difference"],
++                    replay_gate.PROBABILITY_TOLERANCE,
++                    v,
++                )
++
++    def test_f06_05_exact_small_vocabulary_oracle(self):
++        def log_vector(probabilities):
++            return [math.log(value) for value in probabilities]
++
++        cases = (
++            (log_vector([0.5, 0.25, 0.25]), {"top_p": 0.75}),
++            (log_vector([0.4, 0.3, 0.2, 0.1]), {"top_k": 2}),
++            (log_vector([0.4, 0.3, 0.2, 0.1]), {"min_p": 0.5}),
++            (log_vector([0.34, 0.33, 0.33]), {"top_p": 0.6, "min_p": 0.5}),
++            (log_vector([0.25, 0.25, 0.25, 0.25]), {"top_p": 0.5}),
++            (log_vector([0.5, 0.5]), {"top_k": 1}),
++            (log_vector([0.7, 0.2, 0.1]), {"top_p": 0.95, "top_k": 3, "min_p": 0.1}),
++            (log_vector([0.6, 0.4]), {"min_p": 0.6}),
++            (log_vector([0.9, 0.05, 0.03, 0.02]), {"top_p": 0.9, "min_p": 0.2}),
++            (self.RANK_VECTOR, {"top_k": 2, "top_p": 0.9}),
++        )
++        for vector, overrides in cases:
++            controls = self._full_controls("sampled_diagnostic", overrides)
++            support = self._oracle_support(vector, controls)
++            for emitted in range(len(vector)):
++                with self.subTest(overrides=overrides, emitted=emitted):
++                    v = self._verdict(
++                        "sampled_diagnostic", vector, overrides, emitted
++                    )
++                    expected = "PASS" if emitted in support else "INVALID"
++                    self.assertEqual(v["status"], expected, v)
++                    if expected == "INVALID":
++                        self.assertIn(
++                            "sampled_selection_outside_support", v["reasons"]
++                        )
++
+ if __name__ == "__main__":
+     unittest.main(verbosity=2)

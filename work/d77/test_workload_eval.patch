@@ -1,0 +1,293 @@
+--- a/test_workload_eval.py
++++ b/test_workload_eval.py
+@@ -13,13 +13,16 @@
+ 
+ class SseDecoderTests(unittest.TestCase):
+     def test_byte_fragmented_json_and_split_think_tags(self):
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
+         payloads = [
+-            {"choices": [{"delta": {"content": "<thi"}, "finish_reason": None}]},
+-            {"choices": [{"delta": {"content": "nk>plan"}, "finish_reason": None}]},
+-            {"choices": [{"delta": {"content": " ok</th"}, "finish_reason": None}]},
+-            {"choices": [{"delta": {"content": "ink>\n{\"a\":"}, "finish_reason": None}]},
+-            {"choices": [{"delta": {"content": " 7}"}, "finish_reason": None}]},
+-            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
++            {**env, "choices": [{"delta": {"content": "<thi"}, "finish_reason": None}]},
++            {**env, "choices": [{"delta": {"content": "nk>plan"}, "finish_reason": None}]},
++            {**env, "choices": [{"delta": {"content": " ok</th"}, "finish_reason": None}]},
++            {**env, "choices": [{"delta": {"content": "ink>\n{\"a\":"}, "finish_reason": None}]},
++            {**env, "choices": [{"delta": {"content": " 7}"}, "finish_reason": None}]},
++            {**env, "choices": [{"delta": {}, "finish_reason": "stop"}]},
+         ]
+         wire = b"".join(
+             b"data: " + json.dumps(p, separators=(",", ":")).encode() + b"\n\n"
+@@ -92,20 +95,23 @@
+ 
+ class StreamAnalysisTests(unittest.TestCase):
+     def make_raw(self, chunks, usage=None, finish="stop", done=True, headers=None, ticks=None):
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
+         rows = []
+         ns = 1_000_000
+         for offset_ms, delta in chunks:
+             ns = offset_ms * 1_000_000
+-            obj = {"choices": [{"delta": delta, "finish_reason": None}]}
++            obj = {**env, "choices": [{"delta": delta, "finish_reason": None}]}
+             if ticks and offset_ms in ticks:
+                 obj["token_ticks"] = ticks[offset_ms]
+             rows.append((ns, obj))
+         if finish is not None:
+             ns += 1_000_000
+-            rows.append((ns, {"choices": [{"delta": {}, "finish_reason": finish}]}))
++            rows.append((ns, {**env, "choices": [{"delta": {}, "finish_reason": finish}]}))
+         if usage:
+             ns += 1_000_000
+-            rows.append((ns, {"choices": [], "usage": usage}))
++            rows.append((ns, {**env, "choices": [], "usage": usage}))
+         if done:
+             ns += 1_000_000
+             rows.append((ns, "[DONE]"))
+@@ -529,7 +535,7 @@
+         res = we.run_case(tr, case, session_id="pm")
+         self.assertEqual(res["status"], "PROMPT_TOKEN_MISMATCH")
+         self.assertFalse(res["prompt_tokens_match"])
+-        # Tamper fixture after build: run_case re-verifies native framing before accepting.
++        # Tamper fixture after build: run_case re-verifies synthetic framing before accepting.
+         case["turns"][0]["messages"][0]["content"] += "x"
+         res2 = we.run_case(we.mock_case_transport(case, session_id="tm"), case, session_id="tm")
+         self.assertNotEqual(res2["status"], "PASS")
+@@ -618,14 +624,18 @@
+         self.assertIsNotNone(summary["aggregate_tok_s_coarse"])
+         self.assertIsNotNone(summary["worst_chunk_gap_ms"])
+ 
+-    def make_tick_raw(self, case, offer_ns, tick_times, finish_ns, done_ns):
++    def make_tick_raw(self, case, offer_ns, tick_times, finish_ns, done_ns,
++                      model="mock-model"):
+         turn = case["turns"][0]
+         canon = turn["canonical"]
+         usage_ns = finish_ns + 100_000_000
+-        events = [(tick_times[-1], {"choices": [{"index": 0, "delta": {"content": canon["visible"]},
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": model}
++        events = [(tick_times[-1], {**env, "choices": [{"index": 0, "delta": {"content": canon["visible"]},
+                                                         "finish_reason": None}]}),
+-                  (finish_ns, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+-                  (usage_ns, {"choices": [], "usage": {
++                  (finish_ns, {**env, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
++                  (usage_ns, {**env, "choices": [], "usage": {
+                       "prompt_tokens": 10, "completion_tokens": len(tick_times),
+                       "prompt_tokens_details": {"cached_tokens": 0},
+                       "completion_tokens_details": {"reasoning_tokens": 0}}})]
+@@ -657,8 +667,8 @@
+         case_b = we.build_case("new_implementation", stream=1)
+         ticks_a = [1_000_000_000 + i * 25_000_000 for i in range(401)]   # 1..11 s at 40 tok/s
+         ticks_b = [2_000_000_000 + i * 30_000_000 for i in range(401)]   # 2..14 s at 33.3 tok/s
+-        raw_a = self.make_tick_raw(case_a, 0, ticks_a, 12_000_000_000, 12_100_000_000)
+-        raw_b = self.make_tick_raw(case_b, 0, ticks_b, 14_500_000_000, 15_000_000_000)
++        raw_a = self.make_tick_raw(case_a, 0, ticks_a, 12_000_000_000, 12_100_000_000, model="m")
++        raw_b = self.make_tick_raw(case_b, 0, ticks_b, 14_500_000_000, 15_000_000_000, model="m")
+         transport = we.ScriptedTransport({"A": [raw_a], "B": [raw_b]})
+         entries = [{"case": case_a, "session_id": "A", "workload": "new_implementation", "stream": 0},
+                    {"case": case_b, "session_id": "B", "workload": "new_implementation", "stream": 1}]
+@@ -733,7 +743,8 @@
+         import tempfile
+         import threading
+         case = we.build_case("structured_tool_invocation", stream=0)
+-        raw = we.mock_raws_for_case(case, session_id="loop", no_ticks=True)[0]
++        raw = we.mock_raws_for_case(case, session_id="loop", no_ticks=True,
++                                    model="loop-model")[0]
+         wire = b"".join(
+             b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n"
+             if obj != we.DONE else b"data: [DONE]\n\n"
+@@ -778,7 +789,8 @@
+             self.assertEqual(res["status"], "PASS", res)
+             self.assertEqual(captured["path"], "/v1/chat/completions")
+             self.assertEqual(captured["auth"], "Bearer sk-test-not-real")
+-            self.assertEqual(captured["session"], "loop")
++            self.assertRegex(captured["session"], r"^[0-9a-f]{32}$")
++            self.assertEqual(captured["session"], res["wire_session_id"])
+             self.assertEqual(captured["accept"], "text/event-stream")
+             self.assertTrue(captured["body"]["stream"])
+             self.assertEqual(captured["body"]["stream_options"], {"include_usage": True})
+@@ -883,12 +895,15 @@
+         canon = case["turns"][0]["canonical"]
+         content = canon["visible"] if visible is None else visible
+         usage_ns = finish_ns + 100_000_000
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
+         events = [
+-            (tick_times[-1] if tick_times else offer_ns + 10_000_000, {"choices": [{"index": 0,
++            (tick_times[-1] if tick_times else offer_ns + 10_000_000, {**env, "choices": [{"index": 0,
+                 "delta": {"content": content}, "finish_reason": None}]}),
+-            (finish_ns, {"choices": [{"index": 0, "delta": {},
++            (finish_ns, {**env, "choices": [{"index": 0, "delta": {},
+                                       "finish_reason": finish}]}),
+-            (usage_ns, {"choices": [], "usage": {
++            (usage_ns, {**env, "choices": [], "usage": {
+                 "prompt_tokens": 10,
+                 "completion_tokens": (len(tick_times) if completion_tokens is None
+                                       else completion_tokens),
+@@ -916,12 +931,15 @@
+                 self.assertEqual(last["validated_calls"], [])
+ 
+     def test_post_finish_delta_rejected_and_credit_withheld(self):
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
+         raw = we.RawStream(
+             offer_ns=0, start_ns=0, end_ns=100, status=200, headers={}, error=None,
+             events=[
+-                (10, {"choices": [{"index": 0, "delta": {"content": "A"},
++                (10, {**env, "choices": [{"index": 0, "delta": {"content": "A"},
+                                    "finish_reason": "stop"}]}),
+-                (20, {"choices": [{"index": 0, "delta": {"content": "B"},
++                (20, {**env, "choices": [{"index": 0, "delta": {"content": "B"},
+                                    "finish_reason": None}]}),
+                 (30, we.DONE),
+             ])
+@@ -1327,13 +1345,16 @@
+         usage_ns = finish_ns + 1_000_000
+         if done_ns is None:
+             done_ns = usage_ns + 1_000_000
+-        content_obj = {"choices": [{"index": 0, "delta": {"content": content},
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
++        content_obj = {**env, "choices": [{"index": 0, "delta": {"content": content},
+                                     "finish_reason": None}]}
+         if tick_times:
+             content_obj["token_ticks"] = [
+                 {"tick_ns": t, "channel": tick_channel} for t in tick_times]
+         events = [(deliver_ns, content_obj),
+-                  (finish_ns, {"choices": [{"index": 0, "delta": {},
++                  (finish_ns, {**env, "choices": [{"index": 0, "delta": {},
+                                             "finish_reason": finish}]})]
+         if not omit_usage:
+             u = {"prompt_tokens": 10, "completion_tokens": len(tick_times),
+@@ -1342,7 +1363,7 @@
+                  "completion_tokens_details": {"reasoning_tokens": 0}}
+             if usage is not None:
+                 u = usage(u) or u
+-            events.append((usage_ns, {"choices": [], "usage": u}))
++            events.append((usage_ns, {**env, "choices": [], "usage": u}))
+         end_ns = done_ns if include_done else usage_ns
+         if include_done:
+             events.append((done_ns, we.DONE))
+@@ -1449,14 +1470,17 @@
+     def test_token_ticks_after_finish_and_before_start_rejected(self):
+         # Post-finish no-delta usage frame with a tick at 400ms after finish at 10ms.
+         case = we.build_case("math", stream=0)
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
+         raw = we.RawStream(
+             offer_ns=0, start_ns=0, end_ns=600_000_000, status=200, headers={}, error=None,
+             events=[
+-                (5_000_000, {"choices": [{"index": 0, "delta": {"content": "x"},
++                (5_000_000, {**env, "choices": [{"index": 0, "delta": {"content": "x"},
+                                           "finish_reason": None}]}),
+-                (10_000_000, {"choices": [{"index": 0, "delta": {},
++                (10_000_000, {**env, "choices": [{"index": 0, "delta": {},
+                                            "finish_reason": "stop"}]}),
+-                (500_000_000, {"choices": [], "token_ticks": [
++                (500_000_000, {**env, "choices": [], "token_ticks": [
+                     {"tick_ns": 400_000_000, "channel": "visible"}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 1,
+                               "total_tokens": 11}}),
+@@ -1472,17 +1496,20 @@
+         self.assertIsNone(res["turns"][0]["diagnostic_token_timing"]["exact_token_ticks"])
+ 
+         # Tick before stream start (500ms < start 999ms), delivered at 1500ms, finish 1600ms.
++        cid2 = we.new_completion_id()
++        env2 = {"id": cid2, "object": we.V3D_CHUNK_OBJECT,
++                "created": 1_700_000_000, "model": "mock-model"}
+         raw2 = we.RawStream(
+             offer_ns=0, start_ns=999_000_000, end_ns=1_700_000_000, status=200,
+             headers={}, error=None,
+             events=[
+-                (1_000_000_000, {"choices": [{"index": 0, "delta": {"content": "x"},
++                (1_000_000_000, {**env2, "choices": [{"index": 0, "delta": {"content": "x"},
+                                               "finish_reason": None}]}),
+-                (1_500_000_000, {"choices": [], "token_ticks": [
++                (1_500_000_000, {**env2, "choices": [], "token_ticks": [
+                     {"tick_ns": 500_000_000, "channel": "visible"}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 1,
+                               "total_tokens": 11}}),
+-                (1_600_000_000, {"choices": [{"index": 0, "delta": {},
++                (1_600_000_000, {**env2, "choices": [{"index": 0, "delta": {},
+                                               "finish_reason": "stop"}]}),
+                 (1_700_000_000, we.DONE),
+             ])
+@@ -1795,15 +1822,18 @@
+         finish_ns = deliver + 1_000_000
+         usage_ns = finish_ns + 1_000_000
+         done_ns = usage_ns + 1_000_000
+-        events = [(deliver, {"choices": [{"index": 0, "delta": {"content": content},
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
++        events = [(deliver, {**env, "choices": [{"index": 0, "delta": {"content": content},
+                                           "finish_reason": None}],
+                              "token_ticks": tick_objs}),
+-                  (finish_ns, {"choices": [{"index": 0, "delta": {},
++                  (finish_ns, {**env, "choices": [{"index": 0, "delta": {},
+                                             "finish_reason": finish}]})]
+         prompt = case["prompt_tokens"] or 0
+         frames = usage_frames if usage_frames is not None else [len(tick_times)]
+         for i, completion in enumerate(frames):
+-            events.append((usage_ns + i * 1_000_000, {"choices": [], "usage": {
++            events.append((usage_ns + i * 1_000_000, {**env, "choices": [], "usage": {
+                 "prompt_tokens": prompt, "completion_tokens": completion,
+                 "total_tokens": prompt + completion,
+                 "prompt_tokens_details": {"cached_tokens": 0},
+@@ -1824,16 +1854,19 @@
+             t1, t2 = ticks[:200], ticks[200:]
+             ns1 = t1[-1] + 10_000_000
+             ns2 = t2[-1] + 10_000_000
++            cid = we.new_completion_id()
++            env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++                   "created": 1_700_000_000, "model": "mock-model"}
+             events = [
+-                (ns1, {"choices": [{"index": 0, "delta": {"content": visible[:cut]},
++                (ns1, {**env, "choices": [{"index": 0, "delta": {"content": visible[:cut]},
+                                     "finish_reason": None}],
+                        "token_ticks": [{"tick_ns": t, "channel": "visible"} for t in t1]}),
+-                (ns2, {"choices": [{"index": idx2, "delta": {"content": visible[cut:]},
++                (ns2, {**env, "choices": [{"index": idx2, "delta": {"content": visible[cut:]},
+                                     "finish_reason": None}],
+                        "token_ticks": [{"tick_ns": t, "channel": "visible"} for t in t2]}),
+-                (ns2 + 1_000_000, {"choices": [{"index": 0, "delta": {},
++                (ns2 + 1_000_000, {**env, "choices": [{"index": 0, "delta": {},
+                                                "finish_reason": "stop"}]}),
+-                (ns2 + 2_000_000, {"choices": [], "usage": {
++                (ns2 + 2_000_000, {**env, "choices": [], "usage": {
+                     "prompt_tokens": prompt, "completion_tokens": 401,
+                     "total_tokens": prompt + 401,
+                     "prompt_tokens_details": {"cached_tokens": 0},
+@@ -2031,15 +2064,18 @@
+         ticks = [1_000_000_000 + i * 25_000_000 for i in range(401)]
+         end = ticks[-1]
+         prompt = case["prompt_tokens"]
+-        content_obj = {"choices": [{"index": 0, "delta": {"content": visible},
++        cid = we.new_completion_id()
++        env = {"id": cid, "object": we.V3D_CHUNK_OBJECT,
++               "created": 1_700_000_000, "model": "mock-model"}
++        content_obj = {**env, "choices": [{"index": 0, "delta": {"content": visible},
+                                     "finish_reason": None}],
+                        "token_ticks": [{"tick_ns": t, "channel": "visible"} for t in ticks]}
+         raw = we.RawStream(
+             offer_ns=0, start_ns=0, end_ns=end, status=200, headers={}, error=None,
+             events=[
+                 (end, content_obj),
+-                (end, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+-                (end, {"choices": [], "usage": {
++                (end, {**env, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
++                (end, {**env, "choices": [], "usage": {
+                     "prompt_tokens": prompt, "completion_tokens": 401,
+                     "total_tokens": prompt + 401,
+                     "prompt_tokens_details": {"cached_tokens": 0},

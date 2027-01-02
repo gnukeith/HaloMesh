@@ -1,0 +1,72 @@
+--- a/armor/src/model.cpp
++++ b/armor/src/model.cpp
+@@ -772,9 +772,11 @@
+             }
+         });
+ 
++        if (!check_deadline(deadline, err)) return false;
+         kernels::ffn_swiglu_pack_a(ap_h_.data(), packed_weights_.data() + l.w1.packed_off,
+                                    packed_weights_.data() + l.w3.packed_off, ap_i_.data(), m, I, H,
+                                    pool_.get());
++        if (!check_deadline(deadline, err)) return false;
+         gemm(ap_i_.data(), l.w2, hn_.data(), m);
+ 
+         if (next_op_norm) {
+@@ -804,6 +806,7 @@
+                 }
+             });
+         }
++        return true;
+     };
+ 
+     // Fused 4-head GQA attention reading L2-resident k_pack_/v_pack_ once per group and packing
+@@ -972,6 +975,7 @@
+             const int offset = li < 2 ? first : 0;
+             const int count = li < 2 ? live : T;
+             gemm(ap_h_.data(), l.conv_in, p1_.data(), count);
++            if (!check_deadline(deadline, err)) return HM_ARMOR_ERR_TIMEOUT;
+             if (li < 2) {
+                 if (req_slot)
+                     std::copy_n(req_slot->conv_tail[li].data(), size_t(history) * H,
+@@ -1028,7 +1032,8 @@
+                 }
+             });
+             gemm(ap_h_.data(), l.conv_out, hn_.data(), count);
+-            run_post_op_and_ffn(l, h_.data() + size_t(offset) * H, hn_.data(), count, next_op);
++            if (!run_post_op_and_ffn(l, h_.data() + size_t(offset) * H, hn_.data(), count, next_op))
++                return HM_ARMOR_ERR_TIMEOUT;
+         } else {
+             const int qkvg_stride = H + 2 * KV + NH;
+             const size_t kv_head_stride = size_t(T) * size_t(HD);
+@@ -1093,7 +1098,8 @@
+                 return HM_ARMOR_ERR_NUMERIC;
+             }
+             gemm(ap_h_.data(), l.o_proj, hn_.data(), T);
+-            run_post_op_and_ffn(l, h_.data(), hn_.data(), T, next_op);
++            if (!run_post_op_and_ffn(l, h_.data(), hn_.data(), T, next_op))
++                return HM_ARMOR_ERR_TIMEOUT;
+         }
+     }
+ 
+@@ -1182,8 +1188,9 @@
+                 return HM_ARMOR_ERR_NUMERIC;
+             }
+             gemm(ap_h_.data(), l.o_proj, hn_.data(), M_22);
+-            run_post_op_and_ffn(l, h_sub_.data(), hn_.data(), M_22,
+-                                layers_[size_t(cfg_.layers - 1)].op_norm);
++            if (!run_post_op_and_ffn(l, h_sub_.data(), hn_.data(), M_22,
++                                     layers_[size_t(cfg_.layers - 1)].op_norm))
++                return HM_ARMOR_ERR_TIMEOUT;
+         }
+ 
+         // --- Layer 23 (Conv): conv_in over S_22 (ap_h_ pre-packed by Layer 22), conv_out & FFN over S_out only ---
+@@ -1234,7 +1241,8 @@
+                 zero_ap_tail_rows(ap_strip, rows, H);
+             }
+             gemm(ap_h_.data(), l.conv_out, hn_.data(), M_out);
+-            run_post_op_and_ffn(l, h_out_.data(), hn_.data(), M_out);
++            if (!run_post_op_and_ffn(l, h_out_.data(), hn_.data(), M_out))
++                return HM_ARMOR_ERR_TIMEOUT;
+         }
+     }
+ 

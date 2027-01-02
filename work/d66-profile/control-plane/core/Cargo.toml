@@ -1,0 +1,13 @@
+[package]
+name = "halomesh_core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pointer-free scalar safety core for the HaloMesh control plane"
+
+[lib]
+name = "halomesh_core"
+path = "src/lib.rs"
+
+[dependencies]
+

@@ -1,0 +1,640 @@
+--- a/workload_eval.py
++++ b/workload_eval.py
+@@ -1,9 +1,10 @@
+ #!/usr/bin/env python3
+ """Compact stdlib evaluation harness for the 12 Department C/F complete-task workloads.
+ 
+-Development-only: streaming SSE/JSON/think/tool parser, exact token-tick timing,
++Development-only: streaming SSE/JSON/think/tool parser, explicit token-tick timing,
+ exact rolling-10s floor, S=1/2/4/8 concurrency overlap, long-history fixtures with
+-verified tokenizer counts, validators that never execute model code/commands.
++synthetic tokenizer/framing counts (not native v3d counts), validators that never
++execute model code/commands.
+ """
+ from __future__ import annotations
+ 
+@@ -16,17 +17,18 @@
+ import math
+ import random
+ import re
++import secrets
+ import statistics
+ import sys
+ import threading
+ import time
+ import urllib.parse
+ import zlib
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from fractions import Fraction
+ from pathlib import Path
+ 
+-HARNESS_VERSION = "d39-workload-eval-v1"
++HARNESS_VERSION = "d77-workload-eval-v1"
+ SECOND_NS = 1_000_000_000
+ WINDOW_NS = 10 * SECOND_NS
+ MIN_ROLLING_TOKENS = 400
+@@ -36,6 +38,10 @@
+ DEFAULT_SPECULATIVE = 256
+ DONE = "[DONE]"
+ CHANNELS = ("reasoning", "visible", "tool")
++V3D_CHUNK_OBJECT = "chat.completion.chunk"
++V3D_COMPLETION_ID_RE = re.compile(r"^chatcmpl-[0-9a-f]{24}$")
++V3D_SESSION_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
++POSITIONS_KIND = "synthetic"
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -54,6 +60,47 @@
+     return None if ns is None else round(ns / 1e6, 3)
+ 
+ 
++def is_v3d_wire_session_id(value):
++    return isinstance(value, str) and V3D_SESSION_ID_RE.fullmatch(value) is not None
++
++
++def new_wire_session_id():
++    """Fresh lowercase 32-hex v3d session header value for one return chain."""
++    return secrets.token_hex(16)
++
++
++def new_completion_id():
++    """Mock/test completion id in the exact shape emitted by v3d completion_id()."""
++    return "chatcmpl-" + secrets.token_hex(12)
++
++
++def _valid_tool_call_id(value):
++    return (isinstance(value, str) and bool(value)
++            and all(33 <= ord(ch) <= 126 for ch in value))
++
++
++class _CompletionIdentityRegistry:
++    """Per-transport replay gate: each v3d completion id may appear once per run."""
++
++    def __init__(self):
++        self._lock = threading.Lock()
++        self._seen = set()
++
++    def claim(self, completion_id):
++        with self._lock:
++            if completion_id in self._seen:
++                return False
++            self._seen.add(completion_id)
++            return True
++
++
++def _claim_transport_completion_id(transport, completion_id):
++    registry = getattr(transport, "_completion_registry", None)
++    if isinstance(registry, _CompletionIdentityRegistry):
++        return registry.claim(completion_id)
++    return True
++
++
+ def _elapsed_ms(ns, origin):
+     if type(ns) is not int or type(origin) is not int:
+         return None
+@@ -304,6 +351,7 @@
+     headers: dict
+     events: list  # [(arrival_ns, dict | DONE)]
+     error: str | None
++    echo_model: bool = False  # scripted mock: bind model to the request like v3d
+ 
+ 
+ @dataclass
+@@ -335,6 +383,10 @@
+     queue_engine_observable: bool = False
+     queue_engine_source: str | None = None
+     unclosed_think: bool = False
++    completion_id: str | None = None
++    completion_object: str | None = None
++    completion_created: int | None = None
++    completion_model: str | None = None
+ 
+ 
+ def _header(headers, name):
+@@ -371,6 +423,42 @@
+         parsed.queue_engine_source = source
+ 
+ 
++def _error_once(parsed, message):
++    if message not in parsed.errors:
++        parsed.errors.append(message)
++
++
++def _validate_completion_identity(parsed, payload):
++    missing = [key for key in ("id", "object", "created", "model") if key not in payload]
++    if missing:
++        _error_once(parsed, "missing completion identity field(s): " + ",".join(missing))
++        return
++    cid = payload.get("id")
++    obj = payload.get("object")
++    created = payload.get("created")
++    model = payload.get("model")
++    if not isinstance(cid, str) or V3D_COMPLETION_ID_RE.fullmatch(cid) is None:
++        _error_once(parsed, "invalid completion identity: id")
++        return
++    if obj != V3D_CHUNK_OBJECT:
++        _error_once(parsed, "invalid completion identity: object")
++        return
++    if type(created) is not int or created < 0:
++        _error_once(parsed, "invalid completion identity: created")
++        return
++    if not isinstance(model, str) or not model.strip():
++        _error_once(parsed, "invalid completion identity: model")
++        return
++    if parsed.completion_id is None:
++        parsed.completion_id = cid
++        parsed.completion_object = obj
++        parsed.completion_created = created
++        parsed.completion_model = model
++    elif (cid, obj, created, model) != (parsed.completion_id, parsed.completion_object,
++                                        parsed.completion_created, parsed.completion_model):
++        _error_once(parsed, "completion identity mismatch across stream frames")
++
++
+ def _sanitize_usage(usage, errors):
+     """Validate and keep only typed usage fields; malformed values are errors, never raw."""
+     if not isinstance(usage, dict):
+@@ -457,6 +545,7 @@
+             msg = payload["error"].get("message") if isinstance(payload["error"], dict) else str(payload["error"])
+             p.errors.append(f"server error frame: {msg}")
+             continue
++        _validate_completion_identity(p, payload)
+         if payload.get("halomesh_timings") is not None:
+             _read_explicit_timings(payload["halomesh_timings"], p, "chunk.halomesh_timings")
+         if payload.get("timings") is not None:
+@@ -579,13 +668,37 @@
+                         continue
+                     name_frag = fn.get("name") or ""
+                     args_frag = fn.get("arguments") or ""
+-                    id_frag = tc.get("id") or ""
+-                    if not all(isinstance(x, str) for x in (name_frag, args_frag, id_frag)):
++                    if not all(isinstance(x, str) for x in (name_frag, args_frag)):
+                         p.errors.append("non-string tool_call fragment")
+                         continue
+-                    entry = tools.setdefault(idx, {"index": idx, "id": "", "name": "", "arguments": ""})
+-                    if id_frag and not entry["id"]:
+-                        entry["id"] = id_frag
++                    is_start = idx not in tools
++                    entry = tools.setdefault(idx, {
++                        "index": idx, "id": "", "type": "", "name": "", "arguments": ""})
++                    if is_start:
++                        # v3d tool_start_chunk carries id + type; args fragments omit both.
++                        if "id" not in tc:
++                            p.errors.append("missing tool_call id")
++                        elif not _valid_tool_call_id(tc["id"]):
++                            p.errors.append("invalid tool_call id")
++                        else:
++                            entry["id"] = tc["id"]
++                        if "type" not in tc:
++                            p.errors.append("missing tool_call type")
++                        elif type(tc["type"]) is not str or tc["type"] != "function":
++                            p.errors.append("invalid tool_call type")
++                        else:
++                            entry["type"] = "function"
++                    else:
++                        if "id" in tc:
++                            if not _valid_tool_call_id(tc["id"]):
++                                p.errors.append("invalid tool_call id")
++                            elif tc["id"] != entry["id"]:
++                                p.errors.append("conflicting tool_call id")
++                        if "type" in tc:
++                            if type(tc["type"]) is not str or tc["type"] != "function":
++                                p.errors.append("invalid tool_call type")
++                            elif entry["type"] and entry["type"] != tc["type"]:
++                                p.errors.append("conflicting tool_call type")
+                     entry["name"] += name_frag
+                     entry["arguments"] += args_frag
+                     chunk_had_fragment = True
+@@ -613,8 +726,13 @@
+         p.errors.append("dangling <think> tag prefix")
+     # Tool call finalize (strict JSON object).
+     calls = []
++    seen_tool_ids = set()
+     for idx in sorted(tools):
+         entry = dict(tools[idx])
++        if entry["id"]:
++            if entry["id"] in seen_tool_ids:
++                p.errors.append("duplicate tool_call id")
++            seen_tool_ids.add(entry["id"])
+         raw_args = entry["arguments"]
+         entry["args_error"] = None
+         entry["parsed_args"] = None
+@@ -688,6 +806,8 @@
+         p.errors.append("token_tick after stream end")
+     if not p.done_seen:
+         p.errors.append("stream ended without [DONE]") if not p.errors else None
++    if raw.status == 200 and p.server_error is None and p.completion_id is None:
++        _error_once(p, "missing completion identity")
+     return p
+ 
+ 
+@@ -733,7 +853,8 @@
+ 
+ _TIMING_ERROR_MARKERS = (
+     "timeline bounds", "non-monotone stream event", "event timestamp outside",
+-    "token_tick", "usage", "choice",
++    "token_tick", "usage", "choice", "completion identity", "completion model",
++    "tool_call id", "tool_call type",
+ )
+ 
+ 
+@@ -848,11 +969,11 @@
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Exact stdlib tokenizer + native mandatory framing + long-history fixtures
++# Synthetic stdlib tokenizer + synthetic chat framing + long-history fixtures
+ # ---------------------------------------------------------------------------
+ 
+ TOKENIZER_ID = "hm-synth-regex-v1"
+-FRAMING_ID = "hm-native-chat-framing-v1"
++FRAMING_ID = "hm-synthetic-chat-framing-v1"
+ _TOKEN_RE = re.compile(r"\n|[ \t]+|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|.", re.S)
+ _FRAME_IDS = {
+     "BOS": 0x10, "USER": 0x11, "ASSISTANT": 0x12, "TOOL": 0x13,
+@@ -892,7 +1013,7 @@
+ 
+ 
+ def native_layout(tok, messages, tools=None, thinking=False):
+-    """Count native mandatory framing separately from content and tool schema tokens."""
++    """Count synthetic framing separately from content/tool tokens; not DeepSeek native framing."""
+     content_ids = []
+     framing_ids = list([_FRAME_IDS["BOS"]])
+     tool_ids = []
+@@ -924,6 +1045,7 @@
+ 
+ 
+ def count_native_positions(tok, messages, tools=None, thinking=False):
++    """Synthetic position count (name kept for test compatibility; not a native v3d count)."""
+     layout = native_layout(tok, messages, tools, thinking)
+     # Independent sum path must equal rendered IDs.
+     assert layout["content_tokens"] + layout["framing_tokens"] + layout["tool_tokens"] == len(layout["_rendered"])
+@@ -957,7 +1079,7 @@
+ def build_long_history(stream, target=DEFAULT_LONG_TARGET, task=None, tools=None,
+                        thinking=False, tok=None, reserve=DEFAULT_RESERVE,
+                        speculative=DEFAULT_SPECULATIVE):
+-    """Build user content = whole blocks + task with exact native positions == target."""
++    """Build user content = whole blocks + task with exact synthetic positions == target."""
+     if type(stream) is not int or stream < 0:
+         raise ValueError("stream must be nonnegative int")
+     if type(target) is not int or target < 64:
+@@ -1022,7 +1144,7 @@
+     whole = tok.encode(content)
+     layout = native_layout(tok, [{"role": "user", "content": content}], tools, thinking)
+     if len(whole) + layout["framing_tokens"] + layout["tool_tokens"] != target:
+-        raise ValueError("native positions mismatch")
++        raise ValueError("synthetic positions mismatch")
+     if layout["total"] != target or len(layout["_rendered"]) != target:
+         raise ValueError(f"long history positions {layout['total']} != {target}")
+     if layout["_content"] != whole:
+@@ -1040,6 +1162,8 @@
+         "stream": stream,
+         "tokenizer": tok.id,
+         "framing": FRAMING_ID,
++        "positions_kind": POSITIONS_KIND,
++        "native_count_verified": False,
+         "target": target,
+         "positions": layout["total"],
+         "content_tokens": len(whole),
+@@ -1067,7 +1191,7 @@
+ 
+ def verify_long_histories(streams=8, target=DEFAULT_LONG_TARGET, tasks=None, tools=None,
+                           thinking=False):
+-    """Build independent histories, verify exact counts/pairwise content prefix, return receipts."""
++    """Build independent histories, verify synthetic counts and pairwise content prefix."""
+     receipts = []
+     contents = []
+     for stream in range(streams):
+@@ -1091,6 +1215,8 @@
+         "target": target,
+         "tokenizer": TOKENIZER_ID,
+         "framing": FRAMING_ID,
++        "positions_kind": POSITIONS_KIND,
++        "native_count_verified": False,
+         "sessions": receipts,
+         "pairwise_content_lcp": {"pairs": len(lcps), "min": min(lcps) if lcps else 0,
+                                  "max": max(lcps) if lcps else 0},
+@@ -2394,6 +2520,10 @@
+     if len(parsed.tool_calls) != 1:
+         return False, f"expected 1 tool call, got {len(parsed.tool_calls)}", []
+     call = parsed.tool_calls[0]
++    if not _valid_tool_call_id(call.get("id")):
++        return False, "missing or invalid tool call id", []
++    if call.get("type") != "function":
++        return False, "invalid tool call type", []
+     if call.get("args_error"):
+         return False, call["args_error"], []
+     if call.get("name") != expected["name"]:
+@@ -2572,7 +2702,7 @@
+     args = call.get("arguments", "")
+     if not isinstance(args, str):
+         args = json.dumps(args, sort_keys=True, separators=(",", ":"))
+-    return {"id": call.get("id") or "call_1", "name": call.get("name", ""), "args": args}
++    return {"id": call.get("id", ""), "name": call.get("name", ""), "args": args}
+ 
+ 
+ def _split_chars(text, seed):
+@@ -2613,8 +2743,16 @@
+ 
+ def _scripted_turn_raw(canon, offer_ns, prompt_tokens, *, rate_tps=60.0,
+                        think_tags=False, omit_done=False, no_ticks=False,
+-                       headers=None, timings=None, seed=0):
++                       headers=None, timings=None, seed=0,
++                       completion_id=None, model="mock-model", created=1_700_000_000):
+     tok = SyntheticTokenizer()
++    cid = completion_id or new_completion_id()
++
++    def frame(choices, **extra):
++        obj = {"id": cid, "object": V3D_CHUNK_OBJECT, "created": created,
++               "model": model, "choices": choices, "usage": None}
++        obj.update(extra)
++        return obj
+     reasoning = canon.get("reasoning") or ""
+     visible = canon.get("visible") or ""
+     calls = [_script_call(c) for c in (canon.get("tool_calls") or [])]
+@@ -2677,8 +2815,8 @@
+         tool_cursor += sum(per)
+     # Emit events with explicit token_ticks on each chunk.
+     role_ns = offer_ns + 1_000_000
+-    events = [(role_ns, {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
+-                                      "finish_reason": None}]})]
++    events = [(role_ns, frame([{"index": 0, "delta": {"role": "assistant", "content": ""},
++                                "finish_reason": None}]))]
+     prev_arrival = role_ns
+     delivery_ns = 2_000_000
+     for plan in plans:
+@@ -2704,7 +2842,7 @@
+                                              "function": {"arguments": frag}}]}
+                 if pkind == "args" and frag == "":
+                     continue
+-                obj = {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
++                obj = frame([{"index": 0, "delta": delta, "finish_reason": None}])
+                 if not no_ticks and chunk_ticks:
+                     obj["token_ticks"] = chunk_ticks
+                 events.append((ns, obj))
+@@ -2720,26 +2858,26 @@
+                     continue
+                 delta = ({"reasoning_content": frag} if channel == "reasoning" and plan["mode"] == "explicit"
+                          else {"content": frag})
+-                obj = {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
++                obj = frame([{"index": 0, "delta": delta, "finish_reason": None}])
+                 if not no_ticks and chunk_ticks:
+                     obj["token_ticks"] = chunk_ticks
+                 events.append((ns, obj))
+                 prev_arrival = ns
+     last_tick = ticks[-1]["tick_ns"] if ticks else prev_arrival
+     finish_ns = max(prev_arrival + 4_000_000, last_tick + 4_000_000)
+-    finish_obj = {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
++    finish_obj = frame([{"index": 0, "delta": {}, "finish_reason": finish_reason}])
+     if timings:
+         finish_obj["halomesh_timings"] = timings
+     events.append((finish_ns, finish_obj))
+     usage_ns = finish_ns + 1_000_000
+     cached = min(prompt_tokens, 0)
+-    events.append((usage_ns, {"choices": [], "usage": {
++    events.append((usage_ns, frame([], usage={
+         "prompt_tokens": prompt_tokens,
+         "completion_tokens": len(ticks),
+         "total_tokens": prompt_tokens + len(ticks),
+         "prompt_tokens_details": {"cached_tokens": cached},
+         "completion_tokens_details": {"reasoning_tokens": counts["reasoning"]},
+-    }}))
++    })))
+     end_ns = usage_ns
+     if not omit_done:
+         end_ns = usage_ns + 1_000_000
+@@ -2751,7 +2889,7 @@
+         if "engine_ms" in timings and "x-halomesh-engine-ms" not in hdrs:
+             hdrs["x-halomesh-engine-ms"] = str(timings["engine_ms"])
+     return RawStream(offer_ns=offer_ns, start_ns=offer_ns + 500_000, end_ns=end_ns,
+-                     status=200, headers=hdrs, events=events, error=None)
++                     status=200, headers=hdrs, events=events, error=None, echo_model=True)
+ 
+ 
+ def _apply_turn_override(turn, override):
+@@ -2784,7 +2922,8 @@
+ 
+ def mock_raws_for_case(case, session_id="s1", base_ns=1_000_000_000, rate_tps=60.0,
+                        turn_overrides=None, think_in_content=None, gap_ms=2.0,
+-                       session_offset_ms=0.0, extra_headers=None, no_ticks=False):
++                       session_offset_ms=0.0, extra_headers=None, no_ticks=False,
++                       model="mock-model"):
+     turn_overrides = turn_overrides or {}
+     think_tags = ((case["stream"] % 2 == 0) if think_in_content is None else think_in_content)
+     raws = []
+@@ -2803,7 +2942,8 @@
+                                  think_tags=think_tags, omit_done=omit_done, no_ticks=nt,
+                                  headers={**(extra_headers or {}), **(headers or {})},
+                                  timings=timings,
+-                                 seed=case["stream"] * 97 + i * 13 + case["variant"])
++                                 seed=case["stream"] * 97 + i * 13 + case["variant"],
++                                 model=model)
+         raws.append(raw)
+         prev_turn = turn
+     return raws
+@@ -2811,11 +2951,13 @@
+ 
+ def mock_case_transport(case, session_id="s1", base_ns=1_000_000_000, rate_tps=60.0,
+                         turn_overrides=None, think_in_content=None, gap_ms=2.0,
+-                        session_offset_ms=0.0, extra_headers=None, no_ticks=False):
++                        session_offset_ms=0.0, extra_headers=None, no_ticks=False,
++                        model="mock-model"):
+     return ScriptedTransport({session_id: mock_raws_for_case(
+         case, session_id=session_id, base_ns=base_ns, rate_tps=rate_tps,
+         turn_overrides=turn_overrides, think_in_content=think_in_content, gap_ms=gap_ms,
+-        session_offset_ms=session_offset_ms, extra_headers=extra_headers, no_ticks=no_ticks)})
++        session_offset_ms=session_offset_ms, extra_headers=extra_headers, no_ticks=no_ticks,
++        model=model)})
+ 
+ 
+ class ScriptedTransport:
+@@ -2824,17 +2966,31 @@
+         self._counts = {}
+         self._lock = threading.Lock()
+         self.requests = []
++        self.wire_requests = []
++        self._completion_registry = _CompletionIdentityRegistry()
+ 
+-    def post_stream(self, payload, session_id=None, timeout=None):
++    def post_stream(self, payload, session_id=None, timeout=None, wire_session_id=None):
++        if wire_session_id is not None and not is_v3d_wire_session_id(wire_session_id):
++            raise ValueError("wire_session_id must be exactly 32 hexadecimal characters")
+         with self._lock:
+             self.requests.append((session_id, json.loads(json.dumps(payload))))
++            self.wire_requests.append((session_id, wire_session_id))
+             idx = self._counts.get(session_id, 0)
+             self._counts[session_id] = idx + 1
+             seq = self.raws.get(session_id)
+             if not seq or idx >= len(seq):
+                 return RawStream(offer_ns=0, start_ns=0, end_ns=0, status=0, headers={},
+                                  events=[], error=f"no scripted response for {session_id}[{idx}]")
+-            return seq[idx]
++            raw = seq[idx]
++            if raw.echo_model and isinstance(payload, dict) and isinstance(payload.get("model"), str):
++                model = payload["model"]
++                events = []
++                for ns, obj in raw.events:
++                    if isinstance(obj, dict) and "model" in obj:
++                        obj = dict(obj, model=model)
++                    events.append((ns, obj))
++                raw = replace(raw, events=events, echo_model=False)
++            return raw
+ 
+ 
+ def _classify(parsed, ok, valid_idx, turn, raw, prompt_mismatch=False):
+@@ -2918,6 +3074,8 @@
+         return False, "invalid long receipt sha256"
+     if receipt.get("tokenizer") != TOKENIZER_ID or receipt.get("framing") != FRAMING_ID:
+         return False, "invalid long receipt tokenizer or framing"
++    if receipt.get("positions_kind") != POSITIONS_KIND or receipt.get("native_count_verified") is not False:
++        return False, "long receipt must mark synthetic positions, not native counts"
+     counts = {}
+     for key in ("content_tokens", "framing_tokens", "tool_tokens", "history_tokens",
+                 "task_tokens", "remaining"):
+@@ -2978,13 +3136,15 @@
+     if type(prompt_tokens) is not int:
+         return False, "usage prompt_tokens missing or non-integer"
+     if prompt_tokens != positions:
+-        return False, f"usage prompt_tokens {prompt_tokens} != verified {positions}"
++        return False, f"usage prompt_tokens {prompt_tokens} != synthetic fixture positions {positions}"
+     return True, "ok"
+ 
+ 
+ def run_case(transport, case, session_id=None, model="mock-model", timeout=900,
+              expected_long_target=None):
+     sid = session_id or f"{case['id']}-s{case['stream']}-v{case['variant']}"
++    wire_sid = new_wire_session_id()
++    seen_completion_ids = set()
+     conversation = []
+     turn_results = []
+     prev_turn = None
+@@ -3004,7 +3164,7 @@
+             assistant_msg = {"role": "assistant", "content": prev_parsed.visible_text or ""}
+             if prev_calls:
+                 assistant_msg["tool_calls"] = [
+-                    {"id": c["id"] or f"call_{i}", "type": "function",
++                    {"id": c["id"], "type": c["type"],
+                      "function": {"name": c["name"], "arguments": c["arguments"]}}
+                     for c in prev_calls]
+             conversation.append(assistant_msg)
+@@ -3012,7 +3172,7 @@
+             for j, c in enumerate(prev_calls or []):
+                 conversation.append({
+                     "role": "tool",
+-                    "tool_call_id": (c["id"] or f"call_{i}"),
++                    "tool_call_id": c["id"],
+                     "content": tool_content if tool_content is not None else "{}",
+                 })
+             for m in turn["messages"]:
+@@ -3031,11 +3191,21 @@
+         if turn.get("tools"):
+             payload["tools"] = turn["tools"]
+         try:
+-            raw = transport.post_stream(payload, session_id=sid, timeout=timeout)
++            raw = transport.post_stream(payload, session_id=sid, timeout=timeout,
++                                        wire_session_id=wire_sid)
+         except Exception as exc:  # fail closed; message never includes auth headers
+             raw = RawStream(offer_ns=0, start_ns=0, end_ns=0, status=0, headers={},
+                             events=[], error=f"transport error: {type(exc).__name__}: {exc}")
+         parsed = analyze_raw(raw)
++        if parsed.completion_model is not None and parsed.completion_model != model:
++            _error_once(parsed, "completion model mismatch with request")
++        if parsed.completion_id is not None:
++            if parsed.completion_id in seen_completion_ids:
++                _error_once(parsed, "replayed completion identity within return chain")
++            else:
++                seen_completion_ids.add(parsed.completion_id)
++                if not _claim_transport_completion_id(transport, parsed.completion_id):
++                    _error_once(parsed, "replayed completion identity in transport run")
+         if i == 0:
+             first_offer_ns = raw.offer_ns
+         if i > 0 and prev_end_ns is not None and type(raw.offer_ns) is int:
+@@ -3202,6 +3372,7 @@
+         "stream": case["stream"],
+         "variant": case["variant"],
+         "session_id": sid,
++        "wire_session_id": wire_sid,
+         "status": case_status,
+         "reason": next((t["reason"] for t in turn_results if not t["pass"]), "ok"),
+         "turns": turn_results,
+@@ -3235,10 +3406,11 @@
+ MOCK_SCALE_RATES = {1: 88.0, 2: 66.0, 4: 50.0, 8: 38.0}
+ LIMITATIONS = [
+     "Development-only mock/loopback verification; no live model or cluster run was performed or approved.",
+-    "Synthetic regex tokenizer + explicit native framing spec; replace the tokenizer adapter before qualifying a real DeepSeek prompt count.",
+-    "Token ITL/silence/rolling-10s require explicit token_ticks on the same monotonic clock; chunks alone never yield token timings.",
+-    "Queue/engine timings require explicit metadata (halomesh_timings/timings or x-halomesh-*-ms headers); current wire does not emit them.",
++    "Prompt positions use the synthetic hm-synth-regex-v1 tokenizer and synthetic framing, not DeepSeek-V4.1 native tokenization/framing or v3d HfTokenizer counts; mock prompt_tokens_match is self-consistent, not native verification.",
++    "v3d streaming frames carry no token_ticks; token ITL/silence/decode and rolling-10s qualification require explicit token_ticks on the same monotonic clock and are unobservable on the real v3d wire.",
++    "Queue/engine timings require explicit metadata (halomesh_timings/timings or x-halomesh-*-ms headers); v3d does not emit them.",
+     "Multi-turn tool commands/results are fixture-provided and never executed; followup excludes configured external tool time and reports it separately.",
++    "Completion identity validation enforces v3d framing and per-run uniqueness; replay across separate client processes cannot be detected client-side.",
+     "Mock scaling timing is a deterministic simulated schedule (chosen rates), not measured model/hardware throughput.",
+     "Validators grade strict contracts (JSON/code fences/prose facts); natural prose grading is lexical, and the safe Python AST interpreter supports a compact pure-Python subset.",
+     "Mock short answers usually finish under 10 s, so per-session rolling_10s is ineligible in the mock report; the exact floor is exercised by long/repetitive and unit fixtures.",
+@@ -3742,6 +3914,14 @@
+         "mock": bool(mock),
+         "tokenizer": TOKENIZER_ID,
+         "framing": FRAMING_ID,
++        "provenance": {
++            "prompt_positions": POSITIONS_KIND,
++            "native_prompt_tokens_verified": False,
++            "token_timestamps": "explicit_token_ticks_only",
++            "v3d_wire_token_ticks": False,
++            "completion_identity": "v3d_envelope_per_completion",
++            "wire_session_ids": "fresh_32_hex_per_run_return_chain",
++        },
+         "workloads": list(plan["workloads"]),
+         "variant": plan["variant"],
+         "long_target": plan["long_target"],
+@@ -3768,17 +3948,37 @@
+         self.api_key = api_key
+         self.timeout = timeout
+         self.clock = clock
++        self._wire_session_lock = threading.Lock()
++        self._logical_wire_sessions = {}
++        self._completion_registry = _CompletionIdentityRegistry()
+ 
+-    def post_stream(self, payload, session_id=None, timeout=None):
++    def _resolve_wire_session_id(self, session_id, wire_session_id):
++        if wire_session_id is not None:
++            if not is_v3d_wire_session_id(wire_session_id):
++                raise ValueError("wire_session_id must be exactly 32 hexadecimal characters")
++            return wire_session_id
++        if not session_id:
++            return None
++        if is_v3d_wire_session_id(session_id):
++            return session_id
++        with self._wire_session_lock:
++            resolved = self._logical_wire_sessions.get(session_id)
++            if resolved is None:
++                resolved = new_wire_session_id()
++                self._logical_wire_sessions[session_id] = resolved
++            return resolved
++
++    def post_stream(self, payload, session_id=None, timeout=None, wire_session_id=None):
+         offer = self.clock()
+         body = json.dumps(payload).encode("utf-8")
++        wire_session_id = self._resolve_wire_session_id(session_id, wire_session_id)
+         headers = {
+             "Content-Type": "application/json",
+             "Authorization": f"Bearer {self.api_key}",
+             "Accept": "text/event-stream",
+         }
+-        if session_id:
+-            headers["x-halomesh-session-id"] = session_id
++        if wire_session_id:
++            headers["x-halomesh-session-id"] = wire_session_id
+         cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+         conn = cls(self.host, self.port, timeout=timeout or self.timeout)
+         try:
+@@ -3838,7 +4038,7 @@
+     ap.add_argument("--sessions", default="1,2,4,8", help="comma concurrency counts (roster has 1,2,4,8)")
+     ap.add_argument("--variant", type=int, default=0)
+     ap.add_argument("--long-target", type=int, default=0,
+-                    help="attach exact independent long-history fixture at this native position target (e.g. 409600)")
++                    help="attach independent long-history fixture at this synthetic position target (e.g. 409600)")
+     ap.add_argument("--verify-long-history", type=int, default=0,
+                     help="only build+verify independent histories at this target; no network")
+     ap.add_argument("--long-streams", type=int, default=8)

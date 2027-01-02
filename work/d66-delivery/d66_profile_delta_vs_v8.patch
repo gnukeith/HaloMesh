@@ -1,0 +1,4281 @@
+diff -ruN a/kernels/runtime/CMakeLists.txt b/kernels/runtime/CMakeLists.txt
+--- a/kernels/runtime/CMakeLists.txt	2026-12-30 07:02:37.147780818 +0000
++++ b/kernels/runtime/CMakeLists.txt	2026-12-30 08:01:50.751275374 +0000
+@@ -136,6 +136,14 @@
+     -fno-fast-math -ffp-contract=off)
+ target_compile_features(vision_exact PRIVATE cxx_std_20)
+ 
++add_executable(test_step_profile tests/test_step_profile.cpp)
++target_include_directories(test_step_profile PRIVATE "${ROOT}/src")
++target_compile_options(test_step_profile PRIVATE -Wall -Wextra -Werror
++    -fno-fast-math -ffp-contract=off)
++target_compile_features(test_step_profile PRIVATE cxx_std_20)
++target_link_libraries(test_step_profile PRIVATE Threads::Threads)
++add_test(NAME test_step_profile COMMAND test_step_profile)
++
+ enable_testing()
+ # Header-only exactness / fusion / cancellation tests and the runtime-linked
+ # dispatch, lifecycle, eviction and Pod-13 reviewer tests share one object
+diff -ruN a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+--- a/kernels/runtime/src/collectives.cpp	2026-12-30 07:02:37.147804633 +0000
++++ b/kernels/runtime/src/collectives.cpp	2026-12-30 07:58:05.819433305 +0000
+@@ -402,6 +402,7 @@
+ }
+ 
+ hm_engine_status_t OutputReduction::begin(Engine &e, uint32_t count, bool fp32, bool overlap) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (e.pipe) return HM_ENGINE_OK;
+     if (e.cp_capture()) {
+         if (overlap || count > kChunkElems) return HM_ENGINE_E_PROTOCOL;
+@@ -431,6 +432,7 @@
+ 
+ hm_engine_status_t OutputReduction::finish(Engine &e, const void *input, uint16_t *output,
+                                             const uint16_t **direct) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (e.cp_capture()) {
+         if (!direct) return HM_ENGINE_E_PROTOCOL;
+         *direct = output;
+@@ -470,6 +472,7 @@
+ 
+ template<class Input, class Output>
+ static hm_engine_status_t reduce(Engine &e, const Input *src, Output *dst, uint32_t count) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     hipStream_t stream = static_cast<hipStream_t>(e.stream);
+     for (uint32_t off = 0; off < count; off += kChunkElems) {
+         uint32_t n = std::min(kChunkElems, count - off);
+@@ -502,6 +505,7 @@
+     return reduce(e, dev, dev, count);
+ }
+ hm_engine_status_t F32HostReduction::begin(Engine &e, uint32_t n) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     slot = {};
+     count = n;
+     pad = (n + 31u) & ~31u;
+@@ -511,6 +515,7 @@
+     return acquire(e, pad * 4u, mode, slot);
+ }
+ hm_engine_status_t F32HostReduction::finish(Engine &e, float *fallback, float *host_out) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!count) return HM_ENGINE_OK;
+     if (!slot.tx) {
+         auto st = allreduce_f32(e, fallback, count);
+@@ -541,6 +546,7 @@
+ template<class T>
+ static hm_engine_status_t gather_columns(Engine &e, const T *local, unsigned rows,
+         unsigned cols, unsigned offset, unsigned total, T *full, ShardSplit split) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     RawGather g{};
+     auto r = e.cfg.rank;
+     if (!e.gather_buf || !local || !full || !g.layout(split,r,rows,cols,offset,total,sizeof(T)))
+@@ -633,6 +639,7 @@
+                                          const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                          const size_t bytes[HM_RDMA_WORLD_SIZE],
+                                          uint8_t *wire_buf) {
++    step_profile::StageScope prof(step_prof(lane), step_profile::Stage::Collectives, lane.stream);
+     auto &root = lane.owner ? *lane.owner : lane;
+     if (!wire_buf || !root.fabric.connected || !root.fabric.rdma ||
+         root.cfg.rank >= HM_RDMA_WORLD_SIZE)
+@@ -673,6 +680,7 @@
+ }
+ 
+ hm_engine_status_t gather_engram_wkv_chunk(Engine &e, size_t len) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (e.pipe || !e.fabric.connected || !e.fabric.rdma || !e.gather_buf ||
+         e.cfg.rank >= HM_RDMA_WORLD_SIZE || !len || len > kGatherBytes / HM_RDMA_WORLD_SIZE)
+         return HM_ENGINE_E_PROTOCOL;
+@@ -687,6 +695,7 @@
+ 
+ hm_engine_status_t allgather_engram_embed(Engine &e, const uint16_t *local_dev, uint32_t rows,
+                                           uint16_t *full_dev) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     engram_ag::EmbedGatherPlan plan{};
+     if (!e.gather_buf || !local_dev || !full_dev || e.cfg.rank >= HM_RDMA_WORLD_SIZE ||
+         !engram_ag::build_embed_gather_plan(rows, kEngramChunkRows, kGatherBytes, plan))
+@@ -719,6 +728,7 @@
+ 
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
+         per_rank_bytes * 3u > HM_RDMA_MAX_PAYLOAD_BYTES)
+         return HM_ENGINE_E_PROTOCOL;
+@@ -769,6 +779,7 @@
+ 
+ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
+                                       uint32_t col_off, float *host_full) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     RawGather g{};
+     if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full ||
+         !g.layout(ShardSplit::Block32,e.cfg.rank,1,n_local,col_off,kVocab,sizeof(float)))
+@@ -784,6 +795,7 @@
+                                                   uint32_t n_rows, uint32_t n_local,
+                                                   uint32_t col_off, uint32_t owner_rank,
+                                                   uint32_t world, float *host_full) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full || !n_rows ||
+         n_rows > kMaxBatchLogitsRows || size_t(n_rows)*n_local > size_t(n_rows)*kVocab ||
+         !world || owner_rank >= world)
+@@ -823,6 +835,7 @@
+ }
+ 
+ hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
+     hm_transport_status_t st = hm_rdma_engine_exchange_inline(e.fabric.rdma, &ex, timeout_ns);
+     if (__builtin_expect(st != HM_TRANSPORT_OK, 0))
+@@ -832,6 +845,7 @@
+ 
+ hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
+                                         uint64_t timeout_ns, uint32_t step_cmd) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
+     hm_transport_status_t st = hm_rdma_exchange_idle_worker(e.fabric.rdma, &ex, timeout_ns, step_cmd);
+     if (__builtin_expect(st != HM_TRANSPORT_OK, 0))
+@@ -1139,6 +1153,7 @@
+ }
+ 
+ hm_engine_status_t check_device_error(Engine &e) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::DeviceWait, e.stream);
+     if (!e.device_error) return HM_ENGINE_OK;
+     uint32_t err = 0;
+     if (e.device_error_mapped && e.device_error_host) {
+diff -ruN a/kernels/runtime/src/dspine2.cpp b/kernels/runtime/src/dspine2.cpp
+--- a/kernels/runtime/src/dspine2.cpp	2026-12-30 07:02:37.147824430 +0000
++++ b/kernels/runtime/src/dspine2.cpp	2026-12-30 07:58:05.819743142 +0000
+@@ -34,6 +34,7 @@
+                                           const float *dev_vals, uint32_t rows, uint32_t k,
+                                           uint32_t *merged_ids, float *merged_vals,
+                                           bool ordered = true, bool already_synced = false) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     const size_t n = size_t(rows) * k;
+     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
+     if (n > kDspine2MaxP1 || !e.dspine2_pkt_local_pin || !merged_ids || !merged_vals)
+diff -ruN a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+--- a/kernels/runtime/src/engine.cpp	2026-12-30 07:02:37.147846953 +0000
++++ b/kernels/runtime/src/engine.cpp	2026-12-30 08:01:16.884208434 +0000
+@@ -90,6 +90,7 @@
+ 
+ hm_engine_status_t DecodeGraph::begin(void *stream) {
+     if (!stream || exec) return HM_ENGINE_E_PROTOCOL;
++    profile = {};
+     return hipStreamBeginCapture(static_cast<hipStream_t>(stream),hipStreamCaptureModeThreadLocal)
+         == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+@@ -119,6 +120,7 @@
+ void DecodeGraph::reset() {
+     if (exec) report_cleanup(hipGraphExecDestroy(static_cast<hipGraphExec_t>(exec)));
+     exec = tx = nullptr;
++    profile = {};
+ }
+ 
+ hm_engine_status_t DecodeGraph::reset_checked() {
+@@ -131,6 +133,7 @@
+         }
+     }
+     exec = tx = nullptr;
++    profile = {};
+     return status;
+ }
+ 
+@@ -140,6 +143,8 @@
+                      hipGetErrorString(static_cast<hipError_t>(status)));
+ }
+ 
++static void emit_step_profile_lines(Engine &e, uint64_t step);
++
+ static void wipe_images_vec(std::vector<ImageStore> &images) {
+     for (auto &img : images) {
+         scrub_host_vec(img.bytes, false);
+@@ -536,6 +541,11 @@
+         e.signals = nullptr;
+     }
+     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
++    if (e.prof) {
++        emit_step_profile_lines(e, e.step_counter);
++        e.prof->shutdown();
++        e.prof.reset();
++    }
+     e.cp.reset();
+     for (auto &graph : e.graphs) graph.reset();
+     e.graphs.clear();
+@@ -728,6 +738,41 @@
+     });
+ }
+ 
++static bool step_prof_event_create(void *, void **out) noexcept {
++    hipEvent_t event = nullptr;
++    if (hipEventCreate(&event) != hipSuccess || !event) return false;
++    *out = event;
++    return true;
++}
++static void step_prof_event_destroy(void *, void *event) noexcept {
++    if (event) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(event)));
++}
++static bool step_prof_event_record(void *, void *event, void *stream) noexcept {
++    return event && stream &&
++           hipEventRecord(static_cast<hipEvent_t>(event), static_cast<hipStream_t>(stream)) ==
++               hipSuccess;
++}
++static bool step_prof_event_sync(void *, void *event) noexcept {
++    return event && hipEventSynchronize(static_cast<hipEvent_t>(event)) == hipSuccess;
++}
++static bool step_prof_event_elapsed(void *, void *start, void *end, float *out_ms) noexcept {
++    if (!start || !end || !out_ms) return false;
++    return hipEventElapsedTime(out_ms, static_cast<hipEvent_t>(start),
++                               static_cast<hipEvent_t>(end)) == hipSuccess;
++}
++static uint64_t step_prof_clock_ns(void *) noexcept {
++    using namespace std::chrono;
++    return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
++}
++static void emit_step_profile_lines(Engine &e, uint64_t step) {
++    if (!e.prof) return;
++    e.prof->emit_summary_to([](const char *line) { std::fputs(line, stderr); }, step, true);
++}
++static void maybe_emit_step_profile(Engine &e) {
++    if (!e.prof || !e.prof->enabled() || !step_profile::should_emit(e.step_counter)) return;
++    emit_step_profile_lines(e, e.step_counter);
++}
++
+ hm_engine_status_t workspace_init(Engine &e) {
+     hipStream_t stream = nullptr;
+     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
+@@ -861,6 +906,23 @@
+     if (hipMemsetAsync(e.hc_counters, 0, 256, stream) != hipSuccess) return HM_ENGINE_E_HIP;
+     /* Env validation */
+     ops::set_ctx(e.stream, e.device_error);
++    if (e.step_profile_opt) {
++        const step_profile::EventOps ops{nullptr,
++                                         &step_prof_event_create,
++                                         &step_prof_event_destroy,
++                                         &step_prof_event_record,
++                                         &step_prof_event_sync,
++                                         &step_prof_event_elapsed};
++        try {
++            e.prof = std::make_unique<step_profile::StepProfiler>();
++        } catch (...) {
++            return HM_ENGINE_E_CAPACITY;
++        }
++        if (!e.prof->init(ops, &step_prof_clock_ns, nullptr)) {
++            e.prof.reset();
++            return HM_ENGINE_E_HIP;
++        }
++    }
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -1147,6 +1209,9 @@
+     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
+     uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, mr_ffn = 0, dist_idx_opt = 0;
+     uint32_t eng_ag = 0, eng_ag_min = engram_ag::kDefaultMinRows;
++    bool step_profile_on = false;
++    if (!step_profile::parse_env_flag(std::getenv("HALOMESH_STEP_PROFILE"), step_profile_on))
++        return false;
+     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
+         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
+         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
+@@ -1215,6 +1280,7 @@
+     e.gpu_spin_sync = spin;
+     e.rdma_zero_copy = zero;
+     e.pingpong = ping;
++    e.step_profile_opt = step_profile_on;
+     if (full) e.shortlist = 0;
+     return true;
+ }
+@@ -2048,6 +2114,7 @@
+     }
+     st = execute_and_clear_images(e, plan, cb, ctx);
+     if (st == HM_ENGINE_OK) st = snapshot_publish(e);
++    step_profile::finish_publication(step_prof(e), st == HM_ENGINE_OK);
+     if (st != HM_ENGINE_OK) {
+         std::fprintf(stderr, "halomesh_runtime: forward_execute failed: %d step=%llu hip_last=%d\n",
+                      int(st), static_cast<unsigned long long>(batch.step_id),
+@@ -2057,6 +2124,7 @@
+     }
+     e.last_step_id = batch.step_id;
+     ++e.step_counter;
++    maybe_emit_step_profile(e);
+     if (e.decode_telemetry && (e.step_counter % 256u) == 0u) emit_mr_ffn_telemetry(e);
+     return HM_ENGINE_OK;
+ }
+@@ -2418,6 +2486,7 @@
+         clear_device_error(e);
+         st = execute_and_clear_images(e, plan, nullptr, nullptr);
+         if (st == HM_ENGINE_OK) st = snapshot_publish(e);
++        step_profile::finish_publication(step_prof(e), st == HM_ENGINE_OK);
+         if (st != HM_ENGINE_OK) {
+             std::fprintf(stderr,
+                          "halomesh_runtime: worker forward_execute failed: %d step=%llu hip_last=%d\n",
+@@ -2428,6 +2497,7 @@
+         }
+         e.last_step_id = plan.step_id;
+         ++e.step_counter;
++        maybe_emit_step_profile(e);
+         if (e.decode_telemetry && (e.step_counter % 256u) == 0u) emit_mr_ffn_telemetry(e);
+     }
+ }
+diff -ruN a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+--- a/kernels/runtime/src/forward.cpp	2026-12-30 07:02:37.147872551 +0000
++++ b/kernels/runtime/src/forward.cpp	2026-12-30 08:01:50.751275374 +0000
+@@ -17,6 +17,9 @@
+ }
+ static inline uint16_t *bf_ptr(const TensorRef &t) { return const_cast<uint16_t *>(reinterpret_cast<const uint16_t *>(t.ptr)); }
+ static inline float *f32_ptr(const TensorRef &t) { return const_cast<float *>(reinterpret_cast<const float *>(t.ptr)); }
++static inline void note_graph_replay_profile(Engine &e, const DecodeGraph &graph) noexcept {
++    if (auto *p = step_prof(e)) p->note_graph_replay(graph.profile);
++}
+ 
+ // Only a clipped short span needs padding. The grouped expert arena is
+ // idle during projections. Neither the collective nor the cache sees padding.
+@@ -859,6 +862,7 @@
+ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
+         unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0,
+         bool in_graph = false, bool is_prefill = false) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Index, e.stream);
+     const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
+     const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
+     if (n <= kIndexTopK) {
+@@ -901,11 +905,14 @@
+         positions = e.group_start_dev;
+     }
+     if (!groups) return HM_ENGINE_OK;
+-    auto st = project_runs(e,l.idx_wk,e.comp_latent,e.comp_key,runs,cr);
+-    if (st != HM_ENGINE_OK) return st;
+-    if (hm_rmsnorm_bf16(ctx,e.comp_key,bf_ptr(l.idx_k_norm),e.comp_key,groups,kIndexDim,1e-20f) != HM_OK)
+-        return HM_ENGINE_E_HIP;
+-    ops::rope_apply(e.comp_key,positions,groups,kIndexDim,kRopeDim,layer,0);
++    {
++        step_profile::StageScope idx_prof(step_prof(e), step_profile::Stage::Index, e.stream);
++        auto st = project_runs(e,l.idx_wk,e.comp_latent,e.comp_key,runs,cr);
++        if (st != HM_ENGINE_OK) return st;
++        if (hm_rmsnorm_bf16(ctx,e.comp_key,bf_ptr(l.idx_k_norm),e.comp_key,groups,kIndexDim,1e-20f) != HM_OK)
++            return HM_ENGINE_E_HIP;
++        ops::rope_apply(e.comp_key,positions,groups,kIndexDim,kRopeDim,layer,0);
++    }
+     ops::rope_apply(e.comp_latent,positions,groups,kKVDim,kRopeDim,layer,0);
+     const unsigned stride = index_stride(batch->max_groups,cr);
+     const unsigned cap = kSeqPageTableTmpBytes/(stride*4);
+@@ -995,6 +1002,7 @@
+                                       OutputReduction *reserved, ProjectionSlice slice, bool second,
+                                       bool long_attn) {
+     if (!slice.original) slice.original = rows;
++    step_profile::StageScope attn_prof(step_prof(e), step_profile::Stage::AttnMla, e.stream);
+     bool graph = reserved != nullptr;
+     hm_context ctx = ctx_of(e);
+     uint32_t local_heads = L.local_heads;
+@@ -1067,6 +1075,7 @@
+         }
+     }
+     if (need_idx_q) {
++        step_profile::StageScope idx_prof(step_prof(e), step_profile::Stage::Index, e.stream);
+         st = linear_bf16_to_bf16(e, e.qr_full, L.idx_wq_b, &L.idx_wq_b_scale, rows, e.index_q_bf16, slice.original);
+         if (st != HM_ENGINE_OK) return st;
+         ops::rope_apply_heads(e.index_q_bf16, (e.row_pos_dev + base), rows, kIndexHeads, kIndexDim,
+@@ -1234,6 +1243,7 @@
+             if (graph) ops::decode_groups(e,cr,gcount);
+             else ops::fill_group_bounds(p0,cr,gcount,e.group_last_dev,e.group_start_dev);
+             if (idx_src) {
++                step_profile::StageScope idx_prof(step_prof(e), step_profile::Stage::Index, e.stream);
+                 /* key from pre-RoPE latent */
+                 const auto prompt = prompt_projection(e,base+r0);
+                 st = linear_bf16_to_bf16(e,e.comp_latent,L.idx_wk,nullptr,gcount,e.comp_key,
+@@ -1500,6 +1510,11 @@
+ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t rows,
+                                  const uint16_t *x_norm, uint32_t base, const uint16_t **direct,
+                                  OutputReduction *reserved, ProjectionSlice slice) {
++    // Grouped/dedup/persistent MoE APIs dispatch routed + shared together;
++    // shared time is inside Stage::MoeRouted (inseparable), so these counts
++    // describe combined API dispatches rather than single-kernel fusions.
++    auto *prof = step_prof(e);
++    step_profile::StageScope route_prof(prof, step_profile::Stage::MoeRoute, e.stream);
+     hm_context ctx = ctx_of(e);
+     uint32_t experts = L.experts_count;
+     uint32_t topk = L.moe_topk;
+@@ -1534,18 +1549,21 @@
+             constexpr uint32_t limit = kMoeGroupedMaxRows;
+             for (uint32_t r0 = 0; r0 < rows; r0 += limit) {
+                 uint32_t cnt = std::min(limit, rows - r0);
+-                if (e.plan.n_image_rows == 0) {
+-                    if (hm_moe_route_topk6_fp32(ctx, logits + size_t(r0) * experts, L.gate_bias_all,
+-                                                e.gate_ids, e.gate_routes, e.moe_counts, e.moe_offsets,
+-                                                e.moe_jobs, cnt, experts) != HM_OK)
+-                        return HM_ENGINE_E_HIP;
+-                } else {
+-                    ops::moe_route(logits + size_t(r0) * experts, L.gate_bias_all, L.gate_bias_vl_all,
+-                                   e.row_kind_dev + base + r0, cnt, experts, topk,
+-                                   e.gate_ids, e.gate_routes);
+-                    if (!ops::moe_bucket_jobs(e.gate_ids, e.moe_counts, e.moe_offsets, e.moe_jobs,
+-                                              cnt, topk, experts))
+-                        return HM_ENGINE_E_HIP;
++                {
++                    step_profile::StageScope route_call(prof, step_profile::Stage::MoeRoute, e.stream);
++                    if (e.plan.n_image_rows == 0) {
++                        if (hm_moe_route_topk6_fp32(ctx, logits + size_t(r0) * experts, L.gate_bias_all,
++                                                    e.gate_ids, e.gate_routes, e.moe_counts, e.moe_offsets,
++                                                    e.moe_jobs, cnt, experts) != HM_OK)
++                            return HM_ENGINE_E_HIP;
++                    } else {
++                        ops::moe_route(logits + size_t(r0) * experts, L.gate_bias_all, L.gate_bias_vl_all,
++                                       e.row_kind_dev + base + r0, cnt, experts, topk,
++                                       e.gate_ids, e.gate_routes);
++                        if (!ops::moe_bucket_jobs(e.gate_ids, e.moe_counts, e.moe_offsets, e.moe_jobs,
++                                                  cnt, topk, experts))
++                            return HM_ENGINE_E_HIP;
++                    }
+                 }
+                 hm_moe_grouped gp{};
+                 gp.x = reinterpret_cast<const hm_bf16 *>(x_norm + size_t(r0) * kHidden);
+@@ -1560,9 +1578,13 @@
+                 gp.k = kHidden;
+                 gp.hidden = kMoeInter / 3;
+                 gp.experts = experts;
+-                auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
+-                                            hm_moe_grouped_prefill(ctx,gp);
+-                if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                {
++                    step_profile::StageScope routed_prof(prof, step_profile::Stage::MoeRouted, e.stream);
++                    auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
++                                                hm_moe_grouped_prefill(ctx,gp);
++                    if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                    if (prof) prof->note_moe_shared_api_dispatch();
++                }
+             }
+         } else {
+             // The fused schedule takes raw routed weights and the text bias.
+@@ -1571,9 +1593,11 @@
+                                      !e.plan.n_image_rows && rows >= 2 && slice.original <= 16;
+             const bool fused_m1 = e.tier1_fusions && !e.plan.n_image_rows &&
+                                   rows == 1 && slice.original == 1;
+-            if (!fused_dedup && !fused_m1)
++            if (!fused_dedup && !fused_m1) {
++                step_profile::StageScope route_call(prof, step_profile::Stage::MoeRoute, e.stream);
+                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
+                                experts,topk,e.gate_ids,e.gate_routes);
++            }
+             for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
+                 auto tile = slice.tile(r0,kDedupChunkRows);
+                 cnt = std::min(tile.original-tile.offset,rows-r0);
+@@ -1582,16 +1606,23 @@
+                                     e.gate_ids + size_t(r0)*topk, e.gate_routes + size_t(r0)*topk,
+                                     e.moe_dedup_scratch, e.moe_dedup_bytes, partial + size_t(r0)*kHidden,
+                                     cnt, kHidden, kMoeInter/3, experts, topk};
+-                    auto rc = fused_dedup
+-                        ? (L.experts_u2_dev
+-                               ? hm_topk6_dedup_schedule_u2(ctx, logits, L.gate_bias_all,
+-                                                            e.gate_ids, e.gate_routes,
+-                                                            {md, L.experts_u2_dev}, 0)
+-                               : hm_topk6_dedup_schedule(ctx, logits, L.gate_bias_all, e.gate_ids,
+-                                                         e.gate_routes, md, 0))
+-                        : (L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
+-                                            : hm_moe_decode_dedup(ctx, md));
+-                    if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                    {
++                        step_profile::StageScope routed_prof(prof, step_profile::Stage::MoeRouted, e.stream);
++                        auto rc = fused_dedup
++                            ? (L.experts_u2_dev
++                                   ? hm_topk6_dedup_schedule_u2(ctx, logits, L.gate_bias_all,
++                                                                e.gate_ids, e.gate_routes,
++                                                                {md, L.experts_u2_dev}, 0)
++                                   : hm_topk6_dedup_schedule(ctx, logits, L.gate_bias_all, e.gate_ids,
++                                                             e.gate_routes, md, 0))
++                            : (L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
++                                                : hm_moe_decode_dedup(ctx, md));
++                        if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                        if (prof) {
++                            if (fused_dedup) prof->note_moe_route_api_dispatch();
++                            prof->note_moe_shared_api_dispatch();
++                        }
++                    }
+                     continue;
+                 }
+                 hm_moe p{};
+@@ -1606,18 +1637,25 @@
+                 p.hidden = kMoeInter / 3;
+                 p.experts = experts;
+                 p.poll_limit = 10000000u;
+-                hm_status_t mst = fused_m1
+-                    ? (L.experts_u2_dev
+-                           ? hm_moe_persistent_fast_route_u2(ctx, logits, L.gate_bias_all,
+-                                                             e.gate_ids, e.gate_routes,
+-                                                             {p, L.experts_u2_dev},
+-                                                             e.moe_coop_blocks, 0)
+-                           : hm_moe_persistent_fast_route(ctx, logits, L.gate_bias_all, e.gate_ids,
+-                                                          e.gate_routes, p, e.moe_coop_blocks, 0))
+-                    : (L.experts_u2_dev
+-                           ? hm_moe_persistent_fast_u2(ctx, {p, L.experts_u2_dev}, e.moe_coop_blocks)
+-                           : hm_moe_persistent_fast(ctx, p, e.moe_coop_blocks));
+-                if (mst != HM_OK) return HM_ENGINE_E_HIP;
++                {
++                    step_profile::StageScope routed_prof(prof, step_profile::Stage::MoeRouted, e.stream);
++                    hm_status_t mst = fused_m1
++                        ? (L.experts_u2_dev
++                               ? hm_moe_persistent_fast_route_u2(ctx, logits, L.gate_bias_all,
++                                                                 e.gate_ids, e.gate_routes,
++                                                                 {p, L.experts_u2_dev},
++                                                                 e.moe_coop_blocks, 0)
++                               : hm_moe_persistent_fast_route(ctx, logits, L.gate_bias_all, e.gate_ids,
++                                                              e.gate_routes, p, e.moe_coop_blocks, 0))
++                        : (L.experts_u2_dev
++                               ? hm_moe_persistent_fast_u2(ctx, {p, L.experts_u2_dev}, e.moe_coop_blocks)
++                               : hm_moe_persistent_fast(ctx, p, e.moe_coop_blocks));
++                    if (mst != HM_OK) return HM_ENGINE_E_HIP;
++                    if (prof) {
++                        if (fused_m1) prof->note_moe_route_api_dispatch();
++                        prof->note_moe_shared_api_dispatch();
++                    }
++                }
+             }
+         }
+     } else {
+@@ -1778,6 +1816,8 @@
+         if (st != HM_ENGINE_OK) {
+             if (!e.mr_ffn_graphs->record_replay_failure(key, destroy_exec))
+                 e.mr_ffn_graphs->disable_admission();
++        } else {
++            note_graph_replay_profile(e, *res.exec);
+         }
+         return st;
+     }
+@@ -1785,8 +1825,18 @@
+         if (!res.exec) return HM_ENGINE_E_PROTOCOL;
+         auto &g = *res.exec;
+         g.tx = slot.tx;
+-        hm_engine_status_t st = g.begin(e.stream);
+-        if (st == HM_ENGINE_OK) st = g.end(e.stream, launch(&reduction));
++        hm_engine_status_t st;
++        {
++            step_profile::CaptureSuppressGuard cap(step_prof(e));
++            st = g.begin(e.stream);
++            if (st == HM_ENGINE_OK) st = g.end(e.stream, launch(&reduction));
++            if (st == HM_ENGINE_OK) {
++                g.profile.route_api_dispatch = cap.route_api_dispatch();
++                g.profile.shared_api_dispatch = cap.shared_api_dispatch();
++                g.profile.observable = cap.observable();
++                if (auto *p = step_prof(e)) p->note_graph_capture();
++            }
++        }
+         if (st != HM_ENGINE_OK) {
+             if (!e.mr_ffn_graphs->abort_capture(key, destroy_exec))
+                 e.mr_ffn_graphs->disable_admission();
+@@ -1798,6 +1848,7 @@
+                 e.mr_ffn_graphs->disable_admission();
+             return st;
+         }
++        note_graph_replay_profile(e, g);
+         return e.mr_ffn_graphs->publish_capture(key) ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;
+     }
+     case MrFfnLookup::MissCold: {
+@@ -1843,6 +1894,7 @@
+     auto &L = w.layers[layer];
+     auto ctx = ctx_of(e);
+     if (!ffn && is_engram_layer(layer)) {
++        step_profile::StageScope eng_prof(step_prof(e), step_profile::Stage::Engram, e.stream);
+         auto off = size_t(batch.start)*kHcDim;
+         auto st = apply_engram(e,layer == 1 ? 0 : 1,L.engram_wkv,L.engram_wkv_scale,
+                                L.engram_q,L.engram_k,batch.count,batch.cur+off,batch.next+off,
+@@ -1878,10 +1930,16 @@
+                                        bf_ptr(ffn ? L.ffn_norm : L.attn_norm),n,x);
+         };
+         if (part.kv_only) {
+-            auto st = normalize();
+-            if (st != HM_ENGINE_OK) return st;
+-            st = do_late_kv_prologue(e,L,layer,base,runs.front(),x,source.original);
+-            if (st != HM_ENGINE_OK) return st;
++            {
++                step_profile::StageScope norm_prof(step_prof(e), step_profile::Stage::Norm, e.stream);
++                auto st = normalize();
++                if (st != HM_ENGINE_OK) return st;
++            }
++            {
++                step_profile::StageScope attn_prof(step_prof(e), step_profile::Stage::AttnMla, e.stream);
++                auto st = do_late_kv_prologue(e,L,layer,base,runs.front(),x,source.original);
++                if (st != HM_ENGINE_OK) return st;
++            }
+             continue;
+         }
+         const uint16_t *result = nullptr;
+@@ -1897,28 +1955,31 @@
+                                  unsigned(layer - 37) * kHidden, kMtpLayers * kHidden);
+                 }
+             }
+-            auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
+-            const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
+-                                      n <= 16u && source.original <= 16u &&
+-                                      !(n == 1u && source.original > 1u);
+             hm_engine_status_t st;
+-            if (fuse_hc_sink) {
+-                st = ops::hc_proj_sinkhorn(cur, f32_ptr(fn), n,
+-                                           f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+-                                           f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),
+-                                           e.hc_mix, mix, e.hc_partial, e.hc_counters);
+-                if (st != HM_ENGINE_OK) return st;
+-            } else {
+-                st = project_hc(e, cur, fn, n, source.original);
++            {
++                step_profile::StageScope norm_prof(step_prof(e), step_profile::Stage::Norm, e.stream);
++                auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
++                const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
++                                          n <= 16u && source.original <= 16u &&
++                                          !(n == 1u && source.original > 1u);
++                if (fuse_hc_sink) {
++                    st = ops::hc_proj_sinkhorn(cur, f32_ptr(fn), n,
++                                               f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
++                                               f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),
++                                               e.hc_mix, mix, e.hc_partial, e.hc_counters);
++                    if (st != HM_ENGINE_OK) return st;
++                } else {
++                    st = project_hc(e, cur, fn, n, source.original);
++                    if (st != HM_ENGINE_OK) return st;
++                    if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix,
++                                             f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
++                                             f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base), mix,
++                                             n) != HM_OK)
++                        return HM_ENGINE_E_HIP;
++                }
++                st = normalize();
+                 if (st != HM_ENGINE_OK) return st;
+-                if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix,
+-                                         f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+-                                         f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base), mix,
+-                                         n) != HM_OK)
+-                    return HM_ENGINE_E_HIP;
+             }
+-            st = normalize();
+-            if (st != HM_ENGINE_OK) return st;
+             const bool long_attn = long_graph && !ffn && !is_index_source(layer);
+             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
+@@ -1926,6 +1987,10 @@
+                                             long_attn);
+         };
+         hm_engine_status_t st;
++        {
++        step_profile::StageScope stage_prof(
++            step_prof(e), ffn ? step_profile::Stage::MoeRouted : step_profile::Stage::AttnMla,
++            e.stream);
+         const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);
+         const int stage_shape = (long_graph && !ffn && is_index_source(layer)) ? -1 : shape;
+         const bool stage_mr_ffn = stage_shape < 0 && ffn && mr_ffn && mr_ffn->admitted &&
+@@ -1968,13 +2033,22 @@
+                 } else {
+                     if (!graph.exec) {
+                         graph.tx = slot.tx;
+-                        st = graph.begin(e.stream);
+-                        if (st != HM_ENGINE_OK) return st;
+-                        st = graph.end(e.stream,launch(&reduction));
++                        {
++                            step_profile::CaptureSuppressGuard cap(step_prof(e));
++                            st = graph.begin(e.stream);
++                            if (st == HM_ENGINE_OK) st = graph.end(e.stream,launch(&reduction));
++                            if (st == HM_ENGINE_OK) {
++                                graph.profile.route_api_dispatch = cap.route_api_dispatch();
++                                graph.profile.shared_api_dispatch = cap.shared_api_dispatch();
++                                graph.profile.observable = cap.observable();
++                                if (auto *p = step_prof(e)) p->note_graph_capture();
++                            }
++                        }
+                         if (st != HM_ENGINE_OK) return st;
+                     }
+                     if (graph.tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
+                     st = graph.replay(e.stream);
++                    if (st == HM_ENGINE_OK) note_graph_replay_profile(e, graph);
+                 }
+             }
+             if (st != HM_ENGINE_OK) return st;
+@@ -1982,8 +2056,11 @@
+             st = reduction.finish(e,src,ffn ? e.ffn_out_x : e.attn_out_x,direct);
+         }
+         if (st != HM_ENGINE_OK) return st;
++        }
+         bool final = ffn && layer == kLayers-1;
+         bool fuse = (e.tier1_fusions ? n >= 1u : n >= 64u) && (!ffn || !is_engram_layer(layer+1));
++        {
++        step_profile::StageScope post_prof(step_prof(e), step_profile::Stage::Norm, e.stream);
+         if (fuse) {
+             auto *weight = bf_ptr(!ffn ? L.ffn_norm : final ? w.norm : w.layers[layer+1].attn_norm);
+             if (hm_hc_post_collapse_rmsnorm_bf16(ctx,result,cur,mix,weight,next,x,n,kHidden,1e-20f) != HM_OK)
+@@ -1995,6 +2072,7 @@
+                 if (st != HM_ENGINE_OK) return st;
+             }
+         }
++        }
+         if (result != (ffn ? e.ffn_out_x : e.attn_out_x)+size_t(base)*kHidden) {
+             st = record_consumed(e);
+             if (st != HM_ENGINE_OK) return st;
+@@ -2031,6 +2109,7 @@
+     } binding(e, b, pipe);
+     auto compute = [&](unsigned index) {
+         auto &lane = index ? b : e;
++        step_profile::LaneScope lane_prof(step_prof(lane));
+         ops::set_ctx(lane.stream,lane.device_error);
+         for (int layer = 0; layer < kLayers; ++layer) {
+             if (!yoco.spans(layer,0,run.count).size()) continue;
+@@ -2162,20 +2241,36 @@
+         if (!e.cp) return HM_ENGINE_E_PROTOCOL;
+         auto &cp = *e.cp;
+         auto &graph = cp.graphs[shape];
++        step_profile::StageScope target_graph_prof(
++            step_prof(e), step_profile::Stage::TargetGraph, e.stream);
+         if (!graph.exec) {
+-            auto status = graph.begin(e.stream);
+-            if (status != HM_ENGINE_OK) return status;
+-            cp.rows = rows;
+-            cp.cursor = 0;
+-            cp.capturing = true;
+-            status = embed_rows(e,rows);
+-            if (status == HM_ENGINE_OK) status = execute();
+-            cp.capturing = false;
+-            if (status == HM_ENGINE_OK && cp.cursor != kCpOps) status = HM_ENGINE_E_PROTOCOL;
+-            status = graph.end(e.stream,status);
++            hm_engine_status_t status;
++            {
++                step_profile::CaptureSuppressGuard cap(step_prof(e));
++                status = graph.begin(e.stream);
++                if (status == HM_ENGINE_OK) {
++                    cp.rows = rows;
++                    cp.cursor = 0;
++                    cp.capturing = true;
++                    status = embed_rows(e,rows);
++                    if (status == HM_ENGINE_OK) status = execute();
++                    cp.capturing = false;
++                    if (status == HM_ENGINE_OK && cp.cursor != kCpOps)
++                        status = HM_ENGINE_E_PROTOCOL;
++                    status = graph.end(e.stream,status);
++                }
++                if (status == HM_ENGINE_OK) {
++                    graph.profile.route_api_dispatch = cap.route_api_dispatch();
++                    graph.profile.shared_api_dispatch = cap.shared_api_dispatch();
++                    graph.profile.observable = cap.observable();
++                    if (auto *p = step_prof(e)) p->note_graph_capture();
++                }
++            }
+             if (status != HM_ENGINE_OK) return status;
+         }
+-        return cp.replay(e,shape,prefetch);
++        const auto status = cp.replay(e,shape,prefetch);
++        if (status == HM_ENGINE_OK) note_graph_replay_profile(e, graph);
++        return status;
+     }
+     auto status = embed_rows(e,rows);
+     if (status != HM_ENGINE_OK) return status;
+@@ -2268,6 +2363,7 @@
+     HeadChunk current{};
+ 
+     hm_engine_status_t load(unsigned row, const float *&logits) {
++        step_profile::StageScope prof(step_prof(e), step_profile::Stage::LmHead, e.stream);
+         if (row < current.first || row-current.first >= current.count) {
+             current = head_chunk(row,head.size,e.w.head_rows);
+             if (!current.count || e.w.head_rows != e.w.head.rows) return HM_ENGINE_E_CAPACITY;
+@@ -2286,6 +2382,7 @@
+     }
+ 
+     hm_engine_status_t prepare(unsigned *picks, bool exchange) {
++        step_profile::StageScope prof(step_prof(e), step_profile::Stage::LmHead, e.stream);
+         if (!head.size) return HM_ENGINE_OK;
+         if (head.source[head.size-1]-head.source[0]+1 != head.size) {
+             std::copy_n(head.source,head.size,e.arg_host_buf);
+@@ -2335,6 +2432,7 @@
+     }
+ 
+     hm_engine_status_t sample(unsigned row, const SeqState &seq, unsigned emitted, uint32_t *out) {
++        step_profile::StageScope prof(step_prof(e), step_profile::Stage::Sampling, e.stream);
+         const float *logits;
+         auto st = load(row,logits);
+         if (st != HM_ENGINE_OK) return st;
+@@ -2768,8 +2866,24 @@
+         for (uint32_t i = 1; i < rows; ++i)
+             if (plan.rows[i].token_id != plan.spec_drafts[i - 1]) return HM_ENGINE_E_PROTOCOL;
+     }
++    auto step_phase = [&]() {
++        bool has_decode = false, has_prefill = false;
++        for (const auto &sm : plan.slots) {
++            if (sm.kind == 1) has_prefill = true;
++            else if (sm.kind == 0) has_decode = true;
++        }
++        return step_profile::classify_step_phase(has_decode, has_prefill);
++    };
++    auto *prof = step_prof(e);
++    step_profile::StepScope step_scope(prof, prof ? step_phase() : step_profile::Phase::Decode,
++                                       rows, e.stream, uint32_t(plan.slots.size()));
+     if (plan.spec_verify && e.suffix_limit) {
+-        auto st = resolve_drafts(e, plan);
++        hm_engine_status_t st;
++        {
++            step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                e.stream);
++            st = resolve_drafts(e, plan);
++        }
+         if (st != HM_ENGINE_OK) return st;
+         rows = uint32_t(plan.rows.size());
+         if (!rows || rows > uint32_t(kMaxRows)) return HM_ENGINE_E_PROTOCOL;
+@@ -2838,6 +2952,8 @@
+         int64_t hist[3];
+     } snapshots[HM_STEP_MAX_SLOTS];
+     if (plan.spec_verify) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         auto stream = static_cast<hipStream_t>(e.stream);
+         for (const auto &run : runs) {
+             if (plan.slots[run.slot_index].kind || run.count == 1) continue;
+@@ -2921,6 +3037,8 @@
+     if (!e.eng_reader[0] || !e.eng_reader[1] || !e.engram_token_map) return HM_ENGINE_E_LOAD;
+     auto &eng_prefetch = e.prefetch.next();
+     {
++        step_profile::StageScope engram_prof(step_prof(e), step_profile::Stage::Engram,
++                                             e.stream);
+         EngCols ec[2];
+         if (!engram_local_cols(e, 0, ec[0]) || !engram_local_cols(e, 1, ec[1]))
+             return HM_ENGINE_E_LOAD;
+@@ -2943,9 +3061,9 @@
+             for (auto [end,id] : s->captures)
+                 if (pos[r]+1 == end) std::copy_n(s->eng_hist,3,e.prefixes[id].eng_hist);
+         }
++        /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
++        e.prefetch.post(rows);
+     }
+-    /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
+-    e.prefetch.post(rows);
+     hm_engine_status_t st;
+     auto &first_seq = *e.slot_seq[runs.front().seqslot];
+     const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
+@@ -2956,6 +3074,8 @@
+                                   plan.slots[0].total_prompt_tokens : 0;
+     const bool dspine2_pre_save = bool(e.w.dspine2) && plan.spec_verify;
+     if (e.w.dfly || dspine2_pre_save) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         if (e.w.dspine2 && e.dspine2_batch_save) {
+             Dspine2SaveRequest saves[HM_STEP_MAX_SLOTS];
+             size_t save_count = 0;
+@@ -2989,6 +3109,8 @@
+     bool spec_any = false;
+     for (const auto &sm : plan.slots)
+         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
++    {
++    step_profile::StageScope draft_seed_prof(step_prof(e), step_profile::Stage::Draft, e.stream);
+     if (!plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill) && rows > 0) {
+         for (auto span : yoco.seeds(rows)) {
+             // An unaligned chunk can round a seed block into dead rows.
+@@ -3009,8 +3131,11 @@
+             if (st != HM_ENGINE_OK) return st;
+         }
+     }
++    }
+     const bool defer_dspine2_capture = bool(e.w.dspine2) && !dspine2_pre_save;
+     if (cache_prefill && !defer_dspine2_capture) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         for (const auto &run : runs) {
+             auto &seq = *e.slot_seq[run.seqslot];
+             for (auto [end,id] : seq.captures) {
+@@ -3033,23 +3158,43 @@
+     unsigned pending = 0, prefill_ready = 0;
+     auto finish = [&]() {
+         const unsigned next_active = std::min(kSpecSlots, decodes + prefill_ready);
+-        auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
++        hm_engine_status_t status;
++        {
++            step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                e.stream);
++            status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
++        }
+         if (status != HM_ENGINE_OK) return status;
+         status = check_device_error(e);
+-        return status != HM_ENGINE_OK ? status : sink.status;
++        if (status != HM_ENGINE_OK || sink.status != HM_ENGINE_OK)
++            return status != HM_ENGINE_OK ? status : sink.status;
++        if (prof) {
++            const auto pst = step_profile::seal_step(
++                step_scope, step_phase(), rows, uint32_t(plan.slots.size()), HM_ENGINE_OK,
++                HM_ENGINE_E_HIP);
++            if (pst != HM_ENGINE_OK) return pst;
++        }
++        return HM_ENGINE_OK;
+     };
+     HeadRows head;
+     if (!head.build(plan)) return HM_ENGINE_E_PROTOCOL;
+     uint32_t picks[kMaxRows];
+     HeadProjection projection{e,head};
+-    st = projection.prepare(picks,multi || !plan.spec_verify);
++    {
++        step_profile::StageScope lm_prof(step_prof(e), step_profile::Stage::LmHead, e.stream);
++        st = projection.prepare(picks,multi || !plan.spec_verify);
++    }
+     if (st != HM_ENGINE_OK) return st;
+     if (plan.spec_verify) {
+         if (!multi && head.size != rows) return HM_ENGINE_E_PROTOCOL;
+         ShardedVerifyResult sharded_results[HM_STEP_MAX_SLOTS]{};
+         Dspine2SaveRequest pending_dspine2_saves[HM_STEP_MAX_SLOTS]{};
+         size_t pending_dspine2_save_count = 0;
+-        st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
++        {
++            step_profile::StageScope samp_prof(step_prof(e), step_profile::Stage::Sampling,
++                                               e.stream);
++            st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
++        }
+         if (st != HM_ENGINE_OK) return st;
+         for (const auto &run : runs) {
+             auto &snap = snapshots[run.slot_index];
+@@ -3064,6 +3209,9 @@
+             const SampleParams &sp = s->sp;
+             auto &emitted_tokens = e.emitted_buf;
+             emitted_tokens.clear();
++            {
++            step_profile::StageScope samp_prof(step_prof(e), step_profile::Stage::Sampling,
++                                               e.stream);
+             SpecVerifyMode vmode = spec_verify_mode(
+                 sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count,
+                 s->sharded_q_count(), uint32_t(s->pending_q_sparse.size()));
+@@ -3237,9 +3385,12 @@
+                     r0 += g;
+                 }
+             }
++            }
+             uint32_t valid_rows = prefill ? count : spec_valid_rows(count, uint32_t(emitted_tokens.size()));
+             auto stream0 = static_cast<hipStream_t>(e.stream);
+             if (valid_rows < count) {
++                step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                                       e.stream);
+                 const uint32_t p0 = run.p0;
+                 /* Transactional rollback: restore only state past valid_rows. */
+                 ops::window_restore_span(e.window_ring + size_t(s->slot) * kSpecSnapWinBytes,
+@@ -3278,6 +3429,8 @@
+                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
+             }
+             if (!prefill && e.w.has_ext_draft()) {
++                step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                                       e.stream);
+                 if (e.w.dspine2 && e.dspine2_batch_save) {
+                     if (pending_dspine2_save_count >= HM_STEP_MAX_SLOTS) return HM_ENGINE_E_CAPACITY;
+                     pending_dspine2_saves[pending_dspine2_save_count++] = {s, run.row0, valid_rows};
+@@ -3287,14 +3440,20 @@
+                     if (st != HM_ENGINE_OK) return st;
+                 }
+             } else if (!multi && !e.w.has_ext_draft() && spec_any) {
++                step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                    e.stream);
+                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
+                 if (st != HM_ENGINE_OK) return st;
+             }
+             if (!prefill) s->observe(count,valid_rows);
+             s->processed += valid_rows;
+-            for (uint32_t tok_id : emitted_tokens) {
+-                sink.emit(*s,run.slot_index,tok_id);
+-                if (s->finished) break;
++            {
++                step_profile::StageScope emit_prof(step_prof(e), step_profile::Stage::Sampling,
++                                                   e.stream);
++                for (uint32_t tok_id : emitted_tokens) {
++                    sink.emit(*s,run.slot_index,tok_id);
++                    if (s->finished) break;
++                }
+             }
+             s->pending_draft_count = 0;
+             s->pending_q_probs.clear();
+@@ -3310,11 +3469,15 @@
+             }
+         }
+         if (pending_dspine2_save_count) {
++            step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                                   e.stream);
+             st = dspine2_save_predecessor_batch(
+                 e, {pending_dspine2_saves, pending_dspine2_save_count});
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (multi && !e.w.has_ext_draft() && spec_any) {
++            step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                e.stream);
+             st = mtp_seed(e,rows,row_seqslot,0,true);
+             if (st != HM_ENGINE_OK) return st;
+         }
+@@ -3330,6 +3493,8 @@
+         if (!(plan.rows[r].flags & 2u)) continue;
+         SeqState *s = e.slot_seq[row_seqslot[r]];
+         if (!s) return HM_ENGINE_E_PROTOCOL;
++        step_profile::StageScope sample_prof(step_prof(e), step_profile::Stage::Sampling,
++                                             e.stream);
+         const SampleParams &sp = s->sp;
+         unsigned index = head.offset[plan.rows[r].slot_index];
+         uint32_t token = 0;
+@@ -3360,6 +3525,8 @@
+     }
+     for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
+     if (e.w.dspine2 && !dspine2_pre_save) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         // Keep aux_hidden_fusion + Hybrid Own-SWA completely off the Token-0 TTFT path,
+         // including for prefix-cached prefills.
+         if (e.dspine2_batch_save) {
+diff -ruN a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+--- a/kernels/runtime/src/runtime_internal.hpp	2026-12-30 07:02:37.147910563 +0000
++++ b/kernels/runtime/src/runtime_internal.hpp	2026-12-30 07:58:05.822586839 +0000
+@@ -6,6 +6,7 @@
+ #include "halomesh_hmidx.h"
+ #include "halomesh_transport.h"
+ #include "pipeline.hpp"
++#include "step_profile.hpp"
+ #include "multirun_ffn_graph.hpp"
+ #include "../../hip/packed.hpp"
+ 
+@@ -1228,6 +1229,7 @@
+ };
+ struct DecodeGraph {
+     void *exec = nullptr, *tx = nullptr;
++    step_profile::GraphProperties profile{};
+     hm_engine_status_t begin(void *stream);
+     hm_engine_status_t end(void *stream, hm_engine_status_t status);
+     hm_engine_status_t replay(void *stream);
+@@ -1542,9 +1544,16 @@
+     uint64_t mr_ffn_epoch = 0;
+     std::unique_ptr<MrFfnTable<DecodeGraph>> mr_ffn_graphs;
+     uint64_t last_rng_seq = 0;
++    bool step_profile_opt = false;
+     uint64_t boot_ns = 0;
++    std::unique_ptr<step_profile::StepProfiler> prof;
+ };
+ 
++inline step_profile::StepProfiler *step_prof(Engine &e) noexcept {
++    Engine &root = e.owner ? *e.owner : e;
++    return root.prof && root.prof->enabled() ? root.prof.get() : nullptr;
++}
++
+ static_assert(kMrFfnLayers == kLayers);
+ static_assert(kMrFfnMaxRowShapes <= 32u);
+ static_assert(kMrFfnMaxFabricSlots == HM_RDMA_MAX_SLOTS);
+diff -ruN a/kernels/runtime/src/step_profile.hpp b/kernels/runtime/src/step_profile.hpp
+--- a/kernels/runtime/src/step_profile.hpp	1970-01-01 00:00:00.000000000 +0000
++++ b/kernels/runtime/src/step_profile.hpp	2026-12-30 08:01:55.490349795 +0000
+@@ -0,0 +1,1275 @@
++#pragma once
++
++// Opt-in per-step host/GPU stage profiler (HALOMESH_STEP_PROFILE=0|1).
++// Header-only so the collector, fake-clock/event tests, and runtime share one
++// implementation. Disabled scopes compile to a pointer check and touch no
++// clock, event, allocation, or log.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++
++namespace hmrt::step_profile {
++
++using ClockFn = uint64_t (*)(void *) noexcept;
++
++struct EventOps {
++    void *ctx = nullptr;
++    bool (*create)(void *ctx, void **event) noexcept = nullptr;
++    void (*destroy)(void *ctx, void *event) noexcept = nullptr;
++    bool (*record)(void *ctx, void *event, void *stream) noexcept = nullptr;
++    bool (*sync)(void *ctx, void *event) noexcept = nullptr;
++    bool (*elapsed_ms)(void *ctx, void *start, void *end, float *out_ms) noexcept = nullptr;
++};
++
++enum class Phase : uint8_t { Decode = 0, Prefill = 1, Mixed = 2, Count = 3 };
++
++enum class Stage : uint8_t {
++    Draft = 0,
++    Engram,
++    Index,
++    AttnMla,
++    MoeRoute,
++    MoeRouted,
++    MoeShared, // reserved; shared launch timing is folded into MoeRouted
++    Norm,
++    Collectives,
++    DeviceWait,
++    LmHead,
++    Sampling,
++    Rollback,
++    TargetGraph,
++    Count
++};
++
++inline constexpr uint64_t kEmitInterval = 128;
++// Fixed capacities stay deliberately bounded. Supported schedules can exceed
++// them; any frame/stack/event exhaustion marks the whole step incomplete and
++// rejects it instead of resizing or publishing partial averages.
++inline constexpr uint32_t kMaxGpuEvents = 8192;
++inline constexpr uint32_t kMaxFrames = 4096;
++inline constexpr uint32_t kMaxStackDepth = 16;
++inline constexpr uint32_t kNoFrame = UINT32_MAX;
++
++// Exact small shapes used by the step census, then powers of two.
++inline constexpr uint32_t kMBuckets[] = {0,   1,   4,   8,    9,    16,   24,   32,   40,
++                                         64,  128, 256, 512,  1024, 2048, 4096, 8192, 16384};
++inline constexpr uint32_t kSBuckets[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256};
++inline constexpr size_t kMBucketCount = std::size(kMBuckets);
++inline constexpr size_t kSBucketCount = std::size(kSBuckets);
++inline constexpr size_t kBucketCount = size_t(Phase::Count) * kMBucketCount * kSBucketCount;
++inline constexpr size_t kStageCount = size_t(Stage::Count);
++
++inline const char *phase_name(Phase p) noexcept {
++    switch (p) {
++    case Phase::Decode: return "decode";
++    case Phase::Prefill: return "prefill";
++    case Phase::Mixed: return "mixed";
++    case Phase::Count: break;
++    }
++    return "invalid";
++}
++
++inline constexpr const char *kStageNames[kStageCount] = {
++    "draft",      "engram",     "index",     "attn_mla",     "moe_route",
++    "moe_routed", "moe_shared", "norm",      "collectives",  "device_wait",
++    "lm_head",    "sampling",   "rollback",  "target_graph"};
++
++inline constexpr const char *kStageFieldNames[kStageCount] = {
++    "draft_ms",      "engram_ms",     "index_ms",     "attn_mla_ms",     "moe_route_ms",
++    "moe_routed_ms", "moe_shared_ms", "norm_ms",      "collectives_ms",  "device_wait_ms",
++    "lm_head_ms",    "sampling_ms",   "rollback_ms",  "target_graph_ms"};
++
++inline Phase classify_phase(bool prefill) noexcept {
++    return prefill ? Phase::Prefill : Phase::Decode;
++}
++
++inline Phase classify_step_phase(bool has_decode, bool has_prefill) noexcept {
++    if (has_decode && has_prefill) return Phase::Mixed;
++    return has_prefill ? Phase::Prefill : Phase::Decode;
++}
++
++inline uint8_t bucket_index(uint32_t m) noexcept {
++    for (size_t i = 0; i < kMBucketCount; ++i)
++        if (m <= kMBuckets[i]) return uint8_t(i);
++    return uint8_t(kMBucketCount - 1);
++}
++
++inline uint8_t slot_bucket_index(uint32_t slots) noexcept {
++    for (size_t i = 0; i < kSBucketCount; ++i)
++        if (slots <= kSBuckets[i]) return uint8_t(i);
++    return uint8_t(kSBucketCount - 1);
++}
++
++inline size_t bucket_key(Phase phase, uint32_t m, uint32_t slots) noexcept {
++    return (size_t(phase) * kMBucketCount + bucket_index(m)) * kSBucketCount +
++           slot_bucket_index(slots);
++}
++
++inline bool parse_env_flag(const char *value, bool &out) noexcept {
++    if (!value) {
++        out = false;
++        return true;
++    }
++    if (value[0] == '0' && value[1] == '\0') {
++        out = false;
++        return true;
++    }
++    if (value[0] == '1' && value[1] == '\0') {
++        out = true;
++        return true;
++    }
++    out = false;
++    return false;
++}
++
++inline bool should_emit(uint64_t step, uint64_t interval = kEmitInterval) noexcept {
++    return step && interval && (step % interval) == 0;
++}
++
++inline uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
++    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max()
++                                                         : a + b;
++}
++
++template <class T>
++struct Span {
++    T lo;
++    T hi;
++};
++
++// Nested children lie inside their root frame, so the union of root spans is
++// the interval-union coverage of all stage spans. Overlap is cumulative stage
++// work minus that union; the gap is wall minus union coverage.
++template <class T>
++inline T union_coverage(std::array<Span<T>, kMaxFrames> &spans, uint32_t count) noexcept {
++    if (!count) return T(0);
++    std::sort(spans.begin(), spans.begin() + count,
++              [](const Span<T> &a, const Span<T> &b) { return a.lo < b.lo; });
++    T total = T(0);
++    T lo = spans[0].lo, hi = spans[0].hi;
++    for (uint32_t i = 1; i < count; ++i) {
++        if (spans[i].lo > hi) {
++            total += hi - lo;
++            lo = spans[i].lo;
++            hi = spans[i].hi;
++        } else if (spans[i].hi > hi) {
++            hi = spans[i].hi;
++        }
++    }
++    return total + (hi - lo);
++}
++
++struct GraphProperties {
++    uint64_t route_api_dispatch = 0;
++    uint64_t shared_api_dispatch = 0;
++    bool observable = false;
++};
++
++struct BucketStats {
++    uint64_t host_steps = 0;
++    uint64_t gpu_steps = 0;
++    uint64_t gpu_unavailable = 0;
++    uint64_t incomplete_steps = 0;
++    uint64_t fusion_unobservable = 0;
++    uint64_t host_wall_ns = 0;
++    uint64_t host_gap_ns = 0;
++    uint64_t host_overlap_ns = 0;
++    double gpu_wall_ms = 0.0;
++    double gpu_gap_ms = 0.0;
++    double gpu_overlap_ms = 0.0;
++    std::array<uint64_t, kStageCount> host_stage_ns{};
++    std::array<double, kStageCount> gpu_stage_ms{};
++    // Event counters are kept for all profiled steps and, separately, for
++    // GPU-timed steps so each summary line's counters share its denominator.
++    uint64_t graph_captures = 0;
++    uint64_t graph_replays = 0;
++    uint64_t suppressed_frames = 0;
++    uint64_t moe_route_api_dispatch = 0;
++    uint64_t moe_shared_api_dispatch = 0;
++    uint64_t gpu_graph_captures = 0;
++    uint64_t gpu_graph_replays = 0;
++    uint64_t gpu_fusion_unobservable = 0;
++    uint64_t gpu_suppressed_frames = 0;
++    uint64_t gpu_moe_route_api_dispatch = 0;
++    uint64_t gpu_moe_shared_api_dispatch = 0;
++};
++
++inline void add_bucket_stats(BucketStats &dst, const BucketStats &src) noexcept {
++    dst.host_steps = sat_add_u64(dst.host_steps, src.host_steps);
++    dst.gpu_steps = sat_add_u64(dst.gpu_steps, src.gpu_steps);
++    dst.gpu_unavailable = sat_add_u64(dst.gpu_unavailable, src.gpu_unavailable);
++    dst.incomplete_steps = sat_add_u64(dst.incomplete_steps, src.incomplete_steps);
++    dst.fusion_unobservable = sat_add_u64(dst.fusion_unobservable, src.fusion_unobservable);
++    dst.host_wall_ns = sat_add_u64(dst.host_wall_ns, src.host_wall_ns);
++    dst.host_gap_ns = sat_add_u64(dst.host_gap_ns, src.host_gap_ns);
++    dst.host_overlap_ns = sat_add_u64(dst.host_overlap_ns, src.host_overlap_ns);
++    dst.gpu_wall_ms += src.gpu_wall_ms;
++    dst.gpu_gap_ms += src.gpu_gap_ms;
++    dst.gpu_overlap_ms += src.gpu_overlap_ms;
++    for (size_t s = 0; s < kStageCount; ++s) {
++        dst.host_stage_ns[s] = sat_add_u64(dst.host_stage_ns[s], src.host_stage_ns[s]);
++        dst.gpu_stage_ms[s] += src.gpu_stage_ms[s];
++    }
++    dst.graph_captures = sat_add_u64(dst.graph_captures, src.graph_captures);
++    dst.graph_replays = sat_add_u64(dst.graph_replays, src.graph_replays);
++    dst.suppressed_frames = sat_add_u64(dst.suppressed_frames, src.suppressed_frames);
++    dst.moe_route_api_dispatch =
++        sat_add_u64(dst.moe_route_api_dispatch, src.moe_route_api_dispatch);
++    dst.moe_shared_api_dispatch =
++        sat_add_u64(dst.moe_shared_api_dispatch, src.moe_shared_api_dispatch);
++    dst.gpu_graph_captures = sat_add_u64(dst.gpu_graph_captures, src.gpu_graph_captures);
++    dst.gpu_graph_replays = sat_add_u64(dst.gpu_graph_replays, src.gpu_graph_replays);
++    dst.gpu_fusion_unobservable =
++        sat_add_u64(dst.gpu_fusion_unobservable, src.gpu_fusion_unobservable);
++    dst.gpu_suppressed_frames =
++        sat_add_u64(dst.gpu_suppressed_frames, src.gpu_suppressed_frames);
++    dst.gpu_moe_route_api_dispatch =
++        sat_add_u64(dst.gpu_moe_route_api_dispatch, src.gpu_moe_route_api_dispatch);
++    dst.gpu_moe_shared_api_dispatch =
++        sat_add_u64(dst.gpu_moe_shared_api_dispatch, src.gpu_moe_shared_api_dispatch);
++}
++
++inline void format_bucket_extra(char *buf, size_t cap, const BucketStats &b,
++                                bool gpu = false) noexcept {
++    if (!buf || !cap) return;
++    buf[0] = '\0';
++    const uint64_t fusion = gpu ? b.gpu_fusion_unobservable : b.fusion_unobservable;
++    if (!b.incomplete_steps && !fusion) return;
++    const int n = std::snprintf(
++        buf, cap, " incomplete_steps=%llu fusion_unobservable=%llu",
++        static_cast<unsigned long long>(b.incomplete_steps),
++        static_cast<unsigned long long>(fusion));
++    if (n <= 0 || size_t(n) >= cap) buf[0] = '\0';
++}
++
++inline bool format_bucket_line(char *buf, size_t cap, uint64_t step, Phase phase,
++                               uint32_t m_bucket, uint32_t s_bucket, bool gpu,
++                               const BucketStats &b, uint64_t errs, uint64_t ovf,
++                               uint64_t clamps) noexcept;
++
++struct Frame {
++    uint64_t start_ns = 0;
++    uint64_t end_ns = 0;
++    uint64_t host_child = 0;
++    double gpu_child = 0.0;
++    uint32_t parent = kNoFrame;
++    uint32_t evt_start = kNoFrame;
++    uint32_t evt_end = kNoFrame;
++    uint8_t stage = 0;
++    uint8_t depth = 0;
++    uint8_t flags = 0;
++};
++
++class StepProfiler;
++inline thread_local StepProfiler *t_step_owner = nullptr;
++inline thread_local uint64_t t_step_gen = 0;
++inline thread_local StepProfiler *t_lane_owner = nullptr;
++inline thread_local uint64_t t_lane_gen = 0;
++inline thread_local uint32_t t_top_idx = kNoFrame;
++inline thread_local StepProfiler *t_top_prof = nullptr;
++inline thread_local uint64_t t_top_gen = 0;
++
++class StepProfiler {
++    friend class StepScope;
++    friend class StageScope;
++    friend class CaptureSuppressGuard;
++    friend class LaneScope;
++
++    EventOps ev_{};
++    ClockFn clock_ = nullptr;
++    void *clock_ctx_ = nullptr;
++    std::array<void *, kMaxGpuEvents> events_{};
++    std::array<Frame, kMaxFrames> frames_{};
++    std::array<BucketStats, kBucketCount> buckets_{};
++    uint32_t events_created_ = 0;
++    std::atomic<uint32_t> event_cursor_{0};
++    std::atomic<uint32_t> frame_count_{0};
++    std::atomic<uint32_t> open_frames_{0};
++    std::atomic<uint64_t> generation_{0};
++    uint32_t start_event_ = kNoFrame;
++    uint32_t end_event_ = kNoFrame;
++    void *root_stream_ = nullptr;
++    uint64_t start_ns_ = 0;
++    uint64_t end_ns_ = 0;
++    bool enabled_ = false;
++    bool gpu_enabled_ = false;
++    bool active_ = false;
++    std::atomic<bool> gpu_step_ok_{false};
++    std::atomic<bool> step_overflow_{false};
++    int suppress_depth_ = 0;
++    uint64_t capture_route_api_dispatch_ = 0;
++    uint64_t capture_shared_api_dispatch_ = 0;
++    std::atomic<uint64_t> pending_graph_captures_{0};
++    std::atomic<uint64_t> pending_graph_replays_{0};
++    std::atomic<uint64_t> pending_fusion_unobservable_{0};
++    std::atomic<uint64_t> pending_suppressed_{0};
++    std::atomic<uint64_t> pending_route_api_dispatch_{0};
++    std::atomic<uint64_t> pending_shared_api_dispatch_{0};
++    std::atomic<uint64_t> total_gpu_errors_{0};
++    std::atomic<uint64_t> total_gpu_neg_clamps_{0};
++    std::atomic<uint64_t> total_host_neg_clamps_{0};
++    std::atomic<uint64_t> total_gpu_pool_overflows_{0};
++    std::atomic<uint64_t> total_stack_overflows_{0};
++    std::atomic<uint64_t> total_frame_overflows_{0};
++    std::atomic<uint64_t> total_incomplete_steps_{0};
++    std::atomic<uint64_t> total_stale_scopes_{0};
++    std::atomic<uint64_t> total_unfinished_scopes_{0};
++    bool pending_valid_ = false;
++    uint64_t pending_gen_ = 0;
++    size_t pending_key_ = 0;
++    BucketStats pending_delta_{};
++
++    inline uint64_t now() const noexcept { return clock_(clock_ctx_); }
++
++    void clear_step_counters() noexcept {
++        pending_graph_captures_.store(0, std::memory_order_relaxed);
++        pending_graph_replays_.store(0, std::memory_order_relaxed);
++        pending_fusion_unobservable_.store(0, std::memory_order_relaxed);
++        pending_suppressed_.store(0, std::memory_order_relaxed);
++        pending_route_api_dispatch_.store(0, std::memory_order_relaxed);
++        pending_shared_api_dispatch_.store(0, std::memory_order_relaxed);
++        capture_route_api_dispatch_ = 0;
++        capture_shared_api_dispatch_ = 0;
++    }
++
++    void invalidate_step() noexcept {
++        active_ = false;
++        frame_count_.store(0, std::memory_order_relaxed);
++        event_cursor_.store(0, std::memory_order_relaxed);
++        open_frames_.store(0, std::memory_order_relaxed);
++        gpu_step_ok_.store(false, std::memory_order_relaxed);
++        step_overflow_.store(false, std::memory_order_relaxed);
++        suppress_depth_ = 0;
++        start_event_ = end_event_ = kNoFrame;
++        clear_step_counters();
++    }
++
++    void reset_state() noexcept {
++        discard_pending();
++        generation_.fetch_add(1, std::memory_order_relaxed);
++        events_created_ = 0;
++        event_cursor_.store(0, std::memory_order_relaxed);
++        frame_count_.store(0, std::memory_order_relaxed);
++        open_frames_.store(0, std::memory_order_relaxed);
++        step_overflow_.store(false, std::memory_order_relaxed);
++        start_event_ = end_event_ = kNoFrame;
++        start_ns_ = end_ns_ = 0;
++        active_ = false;
++        gpu_step_ok_.store(false, std::memory_order_relaxed);
++        suppress_depth_ = 0;
++        clear_step_counters();
++        total_gpu_errors_.store(0, std::memory_order_relaxed);
++        total_gpu_neg_clamps_.store(0, std::memory_order_relaxed);
++        total_host_neg_clamps_.store(0, std::memory_order_relaxed);
++        total_gpu_pool_overflows_.store(0, std::memory_order_relaxed);
++        total_stack_overflows_.store(0, std::memory_order_relaxed);
++        total_frame_overflows_.store(0, std::memory_order_relaxed);
++        total_incomplete_steps_.store(0, std::memory_order_relaxed);
++        total_stale_scopes_.store(0, std::memory_order_relaxed);
++        total_unfinished_scopes_.store(0, std::memory_order_relaxed);
++        buckets_.fill(BucketStats{});
++        events_.fill(nullptr);
++    }
++
++    bool begin_step(void *stream) noexcept {
++        if (!enabled_ || active_) return false;
++        discard_pending();
++        const uint64_t gen = generation_.fetch_add(1, std::memory_order_relaxed) + 1u;
++        if (t_step_owner == this) t_step_gen = gen;
++        if (t_lane_owner == this) t_lane_gen = gen;
++        active_ = true;
++        frame_count_.store(0, std::memory_order_relaxed);
++        event_cursor_.store(0, std::memory_order_relaxed);
++        open_frames_.store(0, std::memory_order_relaxed);
++        step_overflow_.store(false, std::memory_order_relaxed);
++        suppress_depth_ = 0;
++        clear_step_counters();
++        start_event_ = end_event_ = kNoFrame;
++        root_stream_ = stream;
++        start_ns_ = now();
++        gpu_step_ok_.store(gpu_enabled_, std::memory_order_relaxed);
++        if (gpu_enabled_) {
++            const uint32_t slot = event_cursor_.fetch_add(1, std::memory_order_relaxed);
++            if (slot < kMaxGpuEvents) {
++                if (ev_.record && ev_.record(ev_.ctx, events_[slot], stream))
++                    start_event_ = slot;
++                else {
++                    total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            } else {
++                total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                step_overflow_.store(true, std::memory_order_relaxed);
++                gpu_step_ok_.store(false, std::memory_order_relaxed);
++            }
++        }
++        return true;
++    }
++
++    bool abort_step(uint64_t gen) noexcept {
++        if (!active_ || gen != generation_.load(std::memory_order_relaxed)) return false;
++        const uint32_t open = open_frames_.exchange(0, std::memory_order_relaxed);
++        const uint32_t guards = suppress_depth_ > 0 ? uint32_t(suppress_depth_) : 0;
++        if (open || guards)
++            total_unfinished_scopes_.fetch_add(uint64_t(open) + guards,
++                                               std::memory_order_relaxed);
++        invalidate_step();
++        return true;
++    }
++
++    bool finish_step(Phase phase, uint32_t m, uint32_t slots, uint64_t gen,
++                     bool defer) noexcept {
++        if (!active_ || gen != generation_.load(std::memory_order_relaxed)) return false;
++        BucketStats &b = buckets_[bucket_key(phase, m, slots)];
++        auto reject = [&](bool unfinished) noexcept {
++            const uint32_t open = open_frames_.exchange(0, std::memory_order_relaxed);
++            const uint32_t guards = suppress_depth_ > 0 ? uint32_t(suppress_depth_) : 0;
++            if (unfinished && (open || guards))
++                total_unfinished_scopes_.fetch_add(uint64_t(open) + guards,
++                                                   std::memory_order_relaxed);
++            ++b.incomplete_steps;
++            total_incomplete_steps_.fetch_add(1, std::memory_order_relaxed);
++            if (gpu_enabled_) ++b.gpu_unavailable;
++            invalidate_step();
++            return !unfinished;
++        };
++        if (open_frames_.load(std::memory_order_acquire) != 0 || suppress_depth_ > 0)
++            return reject(true);
++        if (step_overflow_.load(std::memory_order_relaxed)) return reject(false);
++        end_ns_ = now();
++        if (gpu_enabled_ && gpu_step_ok_.load(std::memory_order_relaxed)) {
++            const uint32_t slot = event_cursor_.fetch_add(1, std::memory_order_relaxed);
++            if (slot < kMaxGpuEvents) {
++                if (ev_.record && ev_.record(ev_.ctx, events_[slot], root_stream_))
++                    end_event_ = slot;
++                else {
++                    total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            } else {
++                total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                step_overflow_.store(true, std::memory_order_relaxed);
++                gpu_step_ok_.store(false, std::memory_order_relaxed);
++            }
++        }
++        if (step_overflow_.load(std::memory_order_relaxed)) return reject(false);
++        active_ = false;
++        const uint32_t nframes =
++            std::min<uint32_t>(frame_count_.load(std::memory_order_relaxed), kMaxFrames);
++
++        std::array<uint64_t, kStageCount> host_stage{};
++        uint64_t host_clamps = 0;
++        auto host_neg = [&]() { ++host_clamps; };
++        const uint64_t wall = end_ns_ >= start_ns_ ? end_ns_ - start_ns_ : (host_neg(), uint64_t(0));
++        uint64_t host_excl = 0;
++        uint64_t host_union = 0;
++        {
++            std::array<Span<uint64_t>, kMaxFrames> spans;
++            uint32_t span_count = 0;
++            for (uint32_t ri = nframes; ri > 0; --ri) {
++                Frame &f = frames_[ri - 1];
++                const uint64_t inc =
++                    f.end_ns >= f.start_ns ? f.end_ns - f.start_ns : (host_neg(), uint64_t(0));
++                const uint64_t excl =
++                    inc >= f.host_child ? inc - f.host_child : (host_neg(), uint64_t(0));
++                host_stage[f.stage] = sat_add_u64(host_stage[f.stage], excl);
++                host_excl = sat_add_u64(host_excl, excl);
++                if (f.parent != kNoFrame)
++                    frames_[f.parent].host_child = sat_add_u64(frames_[f.parent].host_child, inc);
++                else if (inc)
++                    spans[span_count++] = {f.start_ns, f.end_ns};
++            }
++            host_union = union_coverage(spans, span_count);
++        }
++        const uint64_t host_overlap =
++            host_excl > host_union ? host_excl - host_union : uint64_t(0);
++        const uint64_t hgap = wall >= host_union ? wall - host_union : (host_neg(), uint64_t(0));
++        const uint64_t pending_captures = pending_graph_captures_.load(std::memory_order_relaxed);
++        const uint64_t pending_replays = pending_graph_replays_.load(std::memory_order_relaxed);
++        const uint64_t pending_unobservable =
++            pending_fusion_unobservable_.load(std::memory_order_relaxed);
++        const uint64_t pending_suppressed = pending_suppressed_.load(std::memory_order_relaxed);
++        const uint64_t pending_route =
++            pending_route_api_dispatch_.load(std::memory_order_relaxed);
++        const uint64_t pending_shared =
++            pending_shared_api_dispatch_.load(std::memory_order_relaxed);
++
++        bool gpu_unavailable = false;
++        bool gpu_ok = false;
++        double root_ms = 0.0;
++        double gpu_excl = 0.0;
++        double gpu_union = 0.0;
++        std::array<double, kStageCount> gpu_stage{};
++        uint64_t gpu_clamps = 0;
++        auto gpu_clamp = [&]() { ++gpu_clamps; };
++        if (gpu_enabled_) {
++            if (!gpu_step_ok_.load(std::memory_order_relaxed) || start_event_ == kNoFrame ||
++                end_event_ == kNoFrame) {
++                gpu_unavailable = true;
++            } else if (!ev_.sync || !ev_.sync(ev_.ctx, events_[end_event_])) {
++                total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                ++b.incomplete_steps;
++                total_incomplete_steps_.fetch_add(1, std::memory_order_relaxed);
++                ++b.gpu_unavailable;
++                invalidate_step();
++                return false;
++            } else {
++                bool ok = true;
++                float root_f = 0.f;
++                if (!ev_.elapsed_ms ||
++                    !ev_.elapsed_ms(ev_.ctx, events_[start_event_], events_[end_event_],
++                                    &root_f) ||
++                    !std::isfinite(root_f))
++                    ok = false;
++                if (ok) {
++                    if (root_f < 0.f) {
++                        gpu_clamp();
++                        root_ms = 0.0;
++                    } else {
++                        root_ms = double(root_f);
++                    }
++                    std::array<Span<double>, kMaxFrames> spans;
++                    uint32_t span_count = 0;
++                    for (uint32_t ri = nframes; ri > 0; --ri) {
++                        Frame &f = frames_[ri - 1];
++                        double incl = 0.0;
++                        if (f.evt_start != kNoFrame && f.evt_end != kNoFrame) {
++                            float v = 0.f;
++                            if (!ev_.elapsed_ms(ev_.ctx, events_[f.evt_start],
++                                                events_[f.evt_end], &v) ||
++                                !std::isfinite(v)) {
++                                ok = false;
++                                break;
++                            }
++                            if (v < 0.f) {
++                                gpu_clamp();
++                                incl = 0.0;
++                            } else {
++                                incl = double(v);
++                            }
++                            if (f.parent == kNoFrame && incl > 0.0) {
++                                float off_f = 0.f;
++                                if (!ev_.elapsed_ms(ev_.ctx, events_[start_event_],
++                                                    events_[f.evt_start], &off_f) ||
++                                    !std::isfinite(off_f)) {
++                                    ok = false;
++                                    break;
++                                }
++                                const double off =
++                                    off_f < 0.f ? (gpu_clamp(), 0.0) : double(off_f);
++                                spans[span_count++] = {off, off + incl};
++                            }
++                        }
++                        double excl = 0.0;
++                        if (incl >= f.gpu_child) {
++                            excl = incl - f.gpu_child;
++                        } else {
++                            gpu_clamp();
++                        }
++                        gpu_stage[f.stage] += excl;
++                        gpu_excl += excl;
++                        if (f.parent != kNoFrame)
++                            frames_[f.parent].gpu_child += incl;
++                    }
++                    if (ok) {
++                        gpu_union = union_coverage(spans, span_count);
++                        if (!std::isfinite(gpu_union)) ok = false;
++                    }
++                }
++                if (!ok) {
++                    total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    gpu_unavailable = true;
++                } else {
++                    gpu_ok = true;
++                    if (root_ms < gpu_union) gpu_clamp();
++                }
++            }
++        }
++        BucketStats out{};
++        out.host_steps = 1;
++        out.host_wall_ns = wall;
++        out.host_overlap_ns = host_overlap;
++        out.host_gap_ns = hgap;
++        out.host_stage_ns = host_stage;
++        if (host_clamps)
++            total_host_neg_clamps_.fetch_add(host_clamps, std::memory_order_relaxed);
++        out.graph_captures = pending_captures;
++        out.graph_replays = pending_replays;
++        out.fusion_unobservable = pending_unobservable;
++        out.suppressed_frames = pending_suppressed;
++        out.moe_route_api_dispatch = pending_route;
++        out.moe_shared_api_dispatch = pending_shared;
++        if (gpu_enabled_) {
++            if (gpu_unavailable) {
++                out.gpu_unavailable = 1;
++            } else if (gpu_ok) {
++                out.gpu_steps = 1;
++                out.gpu_wall_ms = root_ms;
++                out.gpu_stage_ms = gpu_stage;
++                if (gpu_excl > gpu_union) out.gpu_overlap_ms = gpu_excl - gpu_union;
++                if (root_ms >= gpu_union) out.gpu_gap_ms = root_ms - gpu_union;
++                if (gpu_clamps)
++                    total_gpu_neg_clamps_.fetch_add(gpu_clamps, std::memory_order_relaxed);
++                out.gpu_graph_captures = pending_captures;
++                out.gpu_graph_replays = pending_replays;
++                out.gpu_fusion_unobservable = pending_unobservable;
++                out.gpu_suppressed_frames = pending_suppressed;
++                out.gpu_moe_route_api_dispatch = pending_route;
++                out.gpu_moe_shared_api_dispatch = pending_shared;
++            }
++        }
++        const size_t key = bucket_key(phase, m, slots);
++        invalidate_step();
++        if (defer) {
++            pending_delta_ = out;
++            pending_key_ = key;
++            pending_gen_ = generation_.load(std::memory_order_relaxed);
++            pending_valid_ = true;
++        } else {
++            add_bucket_stats(buckets_[key], out);
++        }
++        return true;
++    }
++
++public:
++    ~StepProfiler() noexcept { shutdown(); }
++    StepProfiler() = default;
++    StepProfiler(const StepProfiler &) = delete;
++    StepProfiler &operator=(const StepProfiler &) = delete;
++
++    bool init(EventOps ops, ClockFn now, void *clock_ctx = nullptr) noexcept {
++        if (enabled_) return false;
++        if (!now || !ops.create || !ops.destroy || !ops.record || !ops.sync ||
++            !ops.elapsed_ms)
++            return false;
++        reset_state();
++        ev_ = ops;
++        clock_ = now;
++        clock_ctx_ = clock_ctx;
++        uint32_t made = 0;
++        for (uint32_t i = 0; i < kMaxGpuEvents; ++i) {
++            void *event = nullptr;
++            if (!ev_.create(ev_.ctx, &event) || !event) {
++                for (uint32_t j = 0; j < made; ++j)
++                    if (events_[j]) ev_.destroy(ev_.ctx, events_[j]);
++                events_.fill(nullptr);
++                ev_ = {};
++                clock_ = nullptr;
++                clock_ctx_ = nullptr;
++                events_created_ = 0;
++                return false;
++            }
++            events_[i] = event;
++            ++made;
++        }
++        events_created_ = made;
++        gpu_enabled_ = true;
++        enabled_ = true;
++        return true;
++    }
++
++    bool init_host_only(ClockFn now, void *clock_ctx = nullptr) noexcept {
++        if (enabled_) return false;
++        if (!now) return false;
++        reset_state();
++        clock_ = now;
++        clock_ctx_ = clock_ctx;
++        gpu_enabled_ = false;
++        enabled_ = true;
++        return true;
++    }
++
++    void shutdown() noexcept {
++        if (events_created_ && ev_.destroy) {
++            for (uint32_t i = 0; i < events_created_; ++i)
++                if (events_[i]) ev_.destroy(ev_.ctx, events_[i]);
++        }
++        events_.fill(nullptr);
++        events_created_ = 0;
++        invalidate_step();
++        discard_pending();
++        generation_.fetch_add(1, std::memory_order_relaxed);
++        enabled_ = false;
++        gpu_enabled_ = false;
++        ev_ = {};
++        clock_ = nullptr;
++        clock_ctx_ = nullptr;
++    }
++
++    bool initialized() const noexcept { return enabled_; }
++    bool enabled() const noexcept { return enabled_; }
++    bool gpu_enabled() const noexcept { return enabled_ && gpu_enabled_; }
++    bool is_active_on_this_thread() const noexcept;
++
++    bool begin_on_thread(void *stream) noexcept {
++        if (!accessible_on_thread()) return false;
++        return begin_step(stream);
++    }
++    bool accessible_on_thread() const noexcept;
++
++    bool publish_pending() noexcept {
++        if (!pending_valid_) return false;
++        if (pending_gen_ != generation_.load(std::memory_order_relaxed)) {
++            discard_pending();
++            return false;
++        }
++        add_bucket_stats(buckets_[pending_key_], pending_delta_);
++        discard_pending();
++        return true;
++    }
++    void discard_pending() noexcept {
++        pending_valid_ = false;
++        pending_gen_ = 0;
++        pending_key_ = 0;
++        pending_delta_ = BucketStats{};
++    }
++    bool has_pending_publication() const noexcept { return pending_valid_; }
++
++    void note_graph_capture() noexcept {
++        if (active_) pending_graph_captures_.fetch_add(1, std::memory_order_relaxed);
++    }
++    void note_graph_replay() noexcept {
++        if (active_) pending_graph_replays_.fetch_add(1, std::memory_order_relaxed);
++    }
++    void note_graph_replay(const GraphProperties &props) noexcept {
++        if (!active_) return;
++        pending_graph_replays_.fetch_add(1, std::memory_order_relaxed);
++        if (!props.observable) {
++            pending_fusion_unobservable_.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        if (props.route_api_dispatch)
++            pending_route_api_dispatch_.fetch_add(props.route_api_dispatch,
++                                                  std::memory_order_relaxed);
++        if (props.shared_api_dispatch)
++            pending_shared_api_dispatch_.fetch_add(props.shared_api_dispatch,
++                                                   std::memory_order_relaxed);
++    }
++    void note_moe_route_api_dispatch() noexcept {
++        if (!active_) return;
++        if (suppress_depth_ > 0)
++            ++capture_route_api_dispatch_;
++        else
++            pending_route_api_dispatch_.fetch_add(1, std::memory_order_relaxed);
++    }
++    void note_moe_shared_api_dispatch() noexcept {
++        if (!active_) return;
++        if (suppress_depth_ > 0)
++            ++capture_shared_api_dispatch_;
++        else
++            pending_shared_api_dispatch_.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    uint64_t gpu_errors() const noexcept {
++        return total_gpu_errors_.load(std::memory_order_relaxed);
++    }
++    uint64_t gpu_neg_clamps() const noexcept {
++        return total_gpu_neg_clamps_.load(std::memory_order_relaxed);
++    }
++    uint64_t host_neg_clamps() const noexcept {
++        return total_host_neg_clamps_.load(std::memory_order_relaxed);
++    }
++    uint64_t gpu_pool_overflows() const noexcept {
++        return total_gpu_pool_overflows_.load(std::memory_order_relaxed);
++    }
++    uint64_t stack_overflows() const noexcept {
++        return total_stack_overflows_.load(std::memory_order_relaxed);
++    }
++    uint64_t frame_overflows() const noexcept {
++        return total_frame_overflows_.load(std::memory_order_relaxed);
++    }
++    uint64_t incomplete_steps() const noexcept {
++        return total_incomplete_steps_.load(std::memory_order_relaxed);
++    }
++    uint64_t stale_scopes() const noexcept {
++        return total_stale_scopes_.load(std::memory_order_relaxed);
++    }
++    uint64_t unfinished_scopes() const noexcept {
++        return total_unfinished_scopes_.load(std::memory_order_relaxed);
++    }
++
++    const BucketStats &bucket(Phase phase, uint32_t m, uint32_t slots = 1) const noexcept {
++        return buckets_[bucket_key(phase, m, slots)];
++    }
++    const BucketStats &bucket_by_index(size_t key) const noexcept { return buckets_[key]; }
++
++    template <class Sink>
++    size_t emit_summary_to(Sink &&sink, uint64_t step, bool reset) {
++        size_t emitted = 0;
++        char line[1024];
++        for (size_t pi = 0; pi < size_t(Phase::Count); ++pi) {
++            const Phase phase = static_cast<Phase>(pi);
++            for (size_t mi = 0; mi < kMBucketCount; ++mi) {
++                for (size_t si = 0; si < kSBucketCount; ++si) {
++                    BucketStats &b =
++                        buckets_[(pi * kMBucketCount + mi) * kSBucketCount + si];
++                    if (!b.host_steps && !b.gpu_steps && !b.gpu_unavailable &&
++                        !b.incomplete_steps)
++                        continue;
++                    const uint64_t errs = gpu_errors();
++                    const uint64_t ovf = gpu_pool_overflows() + stack_overflows() +
++                                         frame_overflows();
++                    const uint64_t clamps = gpu_neg_clamps() + host_neg_clamps();
++                    char extra[128];
++                    format_bucket_extra(extra, sizeof(extra), b);
++                    if (b.host_steps) {
++                        if (format_bucket_line(line, sizeof(line), step, phase, kMBuckets[mi],
++                                               kSBuckets[si], false, b, errs, ovf, clamps)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    }
++                    if (b.gpu_steps) {
++                        if (format_bucket_line(line, sizeof(line), step, phase, kMBuckets[mi],
++                                               kSBuckets[si], true, b, errs, ovf, clamps)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    } else if (b.gpu_unavailable) {
++                        const int n = std::snprintf(
++                            line, sizeof(line),
++                            "[halomesh-profile] step=%llu phase=%s m_bucket=%u s_bucket=%u "
++                            "n=%llu clock=gpu unavailable=1 gpu_unavail=%llu errs=%llu ovf=%llu "
++                            "clamps=%llu%s\n",
++                            static_cast<unsigned long long>(step), phase_name(phase),
++                            kMBuckets[mi], kSBuckets[si],
++                            static_cast<unsigned long long>(b.host_steps),
++                            static_cast<unsigned long long>(b.gpu_unavailable),
++                            static_cast<unsigned long long>(errs),
++                            static_cast<unsigned long long>(ovf),
++                            static_cast<unsigned long long>(clamps), extra);
++                        if (n > 0 && size_t(n) < sizeof(line)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    }
++                    if (!b.host_steps && !b.gpu_steps && !b.gpu_unavailable &&
++                        b.incomplete_steps) {
++                        const int n = std::snprintf(
++                            line, sizeof(line),
++                            "[halomesh-profile] step=%llu phase=%s m_bucket=%u s_bucket=%u "
++                            "clock=host unavailable=1 incomplete_steps=%llu "
++                            "fusion_unobservable=%llu errs=%llu ovf=%llu clamps=%llu\n",
++                            static_cast<unsigned long long>(step), phase_name(phase),
++                            kMBuckets[mi], kSBuckets[si],
++                            static_cast<unsigned long long>(b.incomplete_steps),
++                            static_cast<unsigned long long>(b.fusion_unobservable),
++                            static_cast<unsigned long long>(errs),
++                            static_cast<unsigned long long>(ovf),
++                            static_cast<unsigned long long>(clamps));
++                        if (n > 0 && size_t(n) < sizeof(line)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    }
++                    if (reset) b = BucketStats{};
++                }
++            }
++        }
++        return emitted;
++    }
++};
++
++inline bool format_bucket_line(char *buf, size_t cap, uint64_t step, Phase phase,
++                               uint32_t m_bucket, uint32_t s_bucket, bool gpu,
++                               const BucketStats &b, uint64_t errs, uint64_t ovf,
++                               uint64_t clamps) noexcept {
++    if (!buf || !cap) return false;
++    buf[0] = '\0';
++    char tmp[1024];
++    char extra[128];
++    format_bucket_extra(extra, sizeof(extra), b, gpu);
++    const uint64_t nsteps = gpu ? b.gpu_steps : b.host_steps;
++    const double denom = nsteps ? double(nsteps) : 1.0;
++    const double nscale = gpu ? 1.0 / denom : 1e-6 / denom;
++    const uint64_t captures = gpu ? b.gpu_graph_captures : b.graph_captures;
++    const uint64_t replays = gpu ? b.gpu_graph_replays : b.graph_replays;
++    const uint64_t route_dispatch =
++        gpu ? b.gpu_moe_route_api_dispatch : b.moe_route_api_dispatch;
++    const uint64_t shared_dispatch =
++        gpu ? b.gpu_moe_shared_api_dispatch : b.moe_shared_api_dispatch;
++    const uint64_t suppressed = gpu ? b.gpu_suppressed_frames : b.suppressed_frames;
++    int n = std::snprintf(
++        tmp, sizeof(tmp),
++        "[halomesh-profile] step=%llu phase=%s m_bucket=%u s_bucket=%u n=%llu clock=%s "
++        "step_wall_ms=%.3f "
++        "draft_ms=%.3f engram_ms=%.3f index_ms=%.3f attn_mla_ms=%.3f moe_route_ms=%.3f "
++        "moe_routed_ms=%.3f moe_shared_ms=%.3f norm_ms=%.3f collectives_ms=%.3f "
++        "device_wait_ms=%.3f lm_head_ms=%.3f sampling_ms=%.3f rollback_ms=%.3f "
++        "target_graph_ms=%.3f unaccounted_gap_ms=%.3f overlap_ms=%.3f "
++        "gpu_unavail=%llu captures=%llu replays=%llu "
++        "route_api_dispatch=%llu shared_api_dispatch=%llu "
++        "shared_ms_in_moe_routed=1 suppressed=%llu errs=%llu ovf=%llu clamps=%llu%s\n",
++        static_cast<unsigned long long>(step), phase_name(phase), m_bucket, s_bucket,
++        static_cast<unsigned long long>(nsteps),
++        gpu ? "gpu" : "host",
++        gpu ? b.gpu_wall_ms / denom : double(b.host_wall_ns) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Draft)] : double(b.host_stage_ns[size_t(Stage::Draft)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Engram)] : double(b.host_stage_ns[size_t(Stage::Engram)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Index)] : double(b.host_stage_ns[size_t(Stage::Index)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::AttnMla)] : double(b.host_stage_ns[size_t(Stage::AttnMla)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::MoeRoute)] : double(b.host_stage_ns[size_t(Stage::MoeRoute)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::MoeRouted)] : double(b.host_stage_ns[size_t(Stage::MoeRouted)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::MoeShared)] : double(b.host_stage_ns[size_t(Stage::MoeShared)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Norm)] : double(b.host_stage_ns[size_t(Stage::Norm)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Collectives)] : double(b.host_stage_ns[size_t(Stage::Collectives)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::DeviceWait)] : double(b.host_stage_ns[size_t(Stage::DeviceWait)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::LmHead)] : double(b.host_stage_ns[size_t(Stage::LmHead)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Sampling)] : double(b.host_stage_ns[size_t(Stage::Sampling)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Rollback)] : double(b.host_stage_ns[size_t(Stage::Rollback)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::TargetGraph)] : double(b.host_stage_ns[size_t(Stage::TargetGraph)])) * nscale,
++        (gpu ? b.gpu_gap_ms : double(b.host_gap_ns)) * nscale,
++        (gpu ? b.gpu_overlap_ms : double(b.host_overlap_ns)) * nscale,
++        static_cast<unsigned long long>(b.gpu_unavailable),
++        static_cast<unsigned long long>(captures),
++        static_cast<unsigned long long>(replays),
++        static_cast<unsigned long long>(route_dispatch),
++        static_cast<unsigned long long>(shared_dispatch),
++        static_cast<unsigned long long>(suppressed),
++        static_cast<unsigned long long>(errs), static_cast<unsigned long long>(ovf),
++        static_cast<unsigned long long>(clamps), extra);
++    if (n <= 0 || size_t(n) >= sizeof(tmp) || size_t(n) >= cap) return false;
++    std::memcpy(buf, tmp, size_t(n) + 1);
++    return true;
++}
++
++inline bool StepProfiler::accessible_on_thread() const noexcept {
++    const uint64_t gen = generation_.load(std::memory_order_relaxed);
++    return (t_step_owner == this && t_step_gen == gen) ||
++           (t_lane_owner == this && t_lane_gen == gen);
++}
++
++inline bool StepProfiler::is_active_on_this_thread() const noexcept {
++    return active_ && accessible_on_thread();
++}
++
++class StepScope {
++    StepProfiler *p_ = nullptr;
++    StepProfiler *prev_owner_ = nullptr;
++    StepProfiler *prev_top_prof_ = nullptr;
++    uint64_t prev_owner_gen_ = 0;
++    uint64_t prev_top_gen_ = 0;
++    uint64_t gen_ = 0;
++    uint32_t prev_top_idx_ = kNoFrame;
++    Phase phase_ = Phase::Decode;
++    uint32_t m_ = 0;
++    uint32_t slots_ = 0;
++    bool started_ = false;
++    bool finished_ = false;
++
++public:
++    StepScope(StepProfiler *p, Phase phase, uint32_t m, void *stream, uint32_t slots = 1) noexcept
++        : p_(p), phase_(phase), m_(m), slots_(slots) {
++        if (!p_ || !p_->enabled_ || p_->active_) {
++            p_ = nullptr;
++            return;
++        }
++        if (p_->begin_step(stream)) {
++            gen_ = p_->generation_.load(std::memory_order_relaxed);
++            prev_owner_ = t_step_owner;
++            prev_owner_gen_ = t_step_gen;
++            prev_top_prof_ = t_top_prof;
++            prev_top_idx_ = t_top_idx;
++            prev_top_gen_ = t_top_gen;
++            t_step_owner = p_;
++            t_step_gen = gen_;
++            t_top_prof = nullptr;
++            t_top_idx = kNoFrame;
++            t_top_gen = 0;
++            started_ = true;
++        } else {
++            p_ = nullptr;
++        }
++    }
++    ~StepScope() {
++        if (!p_ || !started_ || finished_) return;
++        const bool owned = t_step_owner == p_ && t_step_gen == gen_;
++        if (!p_->active_ || p_->generation_.load(std::memory_order_relaxed) != gen_) {
++            p_->total_stale_scopes_.fetch_add(1, std::memory_order_relaxed);
++            if (owned) {
++                t_step_owner = prev_owner_;
++                t_step_gen = prev_owner_gen_;
++                t_top_prof = prev_top_prof_;
++                t_top_idx = prev_top_idx_;
++                t_top_gen = prev_top_gen_;
++            }
++            return;
++        }
++        p_->abort_step(gen_);
++        if (owned) {
++            t_step_owner = prev_owner_;
++            t_step_gen = prev_owner_gen_;
++            t_top_prof = prev_top_prof_;
++            t_top_idx = prev_top_idx_;
++            t_top_gen = prev_top_gen_;
++        }
++    }
++    StepScope(const StepScope &) = delete;
++    StepScope &operator=(const StepScope &) = delete;
++
++    void set_bucket(Phase phase, uint32_t m, uint32_t slots = 1) noexcept {
++        if (p_ && started_ && !finished_ && p_->active_ &&
++            p_->generation_.load(std::memory_order_relaxed) == gen_) {
++            phase_ = phase;
++            m_ = m;
++            slots_ = slots;
++        }
++    }
++    bool finish_impl(bool defer) noexcept {
++        if (!p_ || !started_ || finished_) return true;
++        finished_ = true;
++        const bool owned = t_step_owner == p_ && t_step_gen == gen_;
++        if (!p_->active_ || p_->generation_.load(std::memory_order_relaxed) != gen_) {
++            p_->total_stale_scopes_.fetch_add(1, std::memory_order_relaxed);
++            if (owned) {
++                t_step_owner = prev_owner_;
++                t_step_gen = prev_owner_gen_;
++                t_top_prof = prev_top_prof_;
++                t_top_idx = prev_top_idx_;
++                t_top_gen = prev_top_gen_;
++            }
++            return false;
++        }
++        const bool ok = p_->finish_step(phase_, m_, slots_, gen_, defer);
++        if (owned) {
++            t_step_owner = prev_owner_;
++            t_step_gen = prev_owner_gen_;
++            t_top_prof = prev_top_prof_;
++            t_top_idx = prev_top_idx_;
++            t_top_gen = prev_top_gen_;
++        }
++        return ok;
++    }
++    bool finish() noexcept { return finish_impl(false); }
++    bool seal() noexcept { return finish_impl(true); }
++};
++
++// Runtime commit path: finalize the sample and map end-event synchronization
++// failure to the caller supplied error status. `seal` leaves publication
++// pending until the runtime confirms both image cleanup and snapshot publish.
++template <class Status>
++inline Status commit_step(StepScope &scope, Phase phase, uint32_t m, uint32_t slots,
++                          Status ok, Status fail) noexcept {
++    scope.set_bucket(phase, m, slots);
++    return scope.finish() ? ok : fail;
++}
++
++template <class Status>
++inline Status seal_step(StepScope &scope, Phase phase, uint32_t m, uint32_t slots,
++                        Status ok, Status fail) noexcept {
++    scope.set_bucket(phase, m, slots);
++    return scope.seal() ? ok : fail;
++}
++
++// Runtime boundary: publish a sealed sample only after every step-success
++// operation on this rank has succeeded, otherwise discard it.
++inline void finish_publication(StepProfiler *p, bool ok) noexcept {
++    if (!p) return;
++    if (ok)
++        static_cast<void>(p->publish_pending());
++    else
++        p->discard_pending();
++}
++
++class StageScope {
++    StepProfiler *p_ = nullptr;
++    StepProfiler *prev_top_prof_ = nullptr;
++    uint64_t prev_top_gen_ = 0;
++    uint64_t gen_ = 0;
++    uint32_t prev_top_idx_ = kNoFrame;
++    void *stream_ = nullptr;
++    uint32_t idx_ = kNoFrame;
++    bool pushed_ = false;
++
++public:
++    StageScope(StepProfiler *p, Stage stage, void *stream = nullptr) noexcept
++        : p_(p), stream_(stream) {
++        if (!p_ || !p_->enabled_ || !p_->active_ || !p_->accessible_on_thread()) {
++            p_ = nullptr;
++            return;
++        }
++        const uint64_t gen = p_->generation_.load(std::memory_order_relaxed);
++        const uint32_t parent =
++            (t_top_prof == p_ && t_top_gen == gen && t_top_idx != kNoFrame) ? t_top_idx
++                                                                           : kNoFrame;
++        const uint8_t depth =
++            parent != kNoFrame ? uint8_t(p_->frames_[parent].depth + 1u) : uint8_t(0);
++        if (depth >= kMaxStackDepth) {
++            p_->total_stack_overflows_.fetch_add(1, std::memory_order_relaxed);
++            p_->step_overflow_.store(true, std::memory_order_relaxed);
++            return;
++        }
++        const uint32_t idx = p_->frame_count_.fetch_add(1, std::memory_order_relaxed);
++        if (idx >= kMaxFrames) {
++            p_->total_frame_overflows_.fetch_add(1, std::memory_order_relaxed);
++            p_->step_overflow_.store(true, std::memory_order_relaxed);
++            return;
++        }
++        idx_ = idx;
++        Frame &f = p_->frames_[idx_];
++        f = Frame{};
++        f.stage = uint8_t(stage);
++        f.parent = parent;
++        f.depth = depth;
++        f.start_ns = p_->now();
++        if (p_->gpu_step_ok_.load(std::memory_order_relaxed)) {
++            if (p_->suppress_depth_ > 0) {
++                f.flags = 1u;
++                p_->pending_suppressed_.fetch_add(1, std::memory_order_relaxed);
++            } else {
++                const uint32_t slot = p_->event_cursor_.fetch_add(1, std::memory_order_relaxed);
++                if (slot < kMaxGpuEvents) {
++                    if (p_->ev_.record(p_->ev_.ctx, p_->events_[slot], stream_)) {
++                        f.evt_start = slot;
++                    } else {
++                        p_->total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                        p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++                    }
++                } else {
++                    p_->total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                    p_->step_overflow_.store(true, std::memory_order_relaxed);
++                    p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            }
++        }
++        gen_ = gen;
++        prev_top_prof_ = t_top_prof;
++        prev_top_idx_ = t_top_idx;
++        prev_top_gen_ = t_top_gen;
++        t_top_prof = p_;
++        t_top_idx = idx_;
++        t_top_gen = gen_;
++        p_->open_frames_.fetch_add(1, std::memory_order_relaxed);
++        pushed_ = true;
++    }
++    ~StageScope() {
++        if (!pushed_) return;
++        pushed_ = false;
++        const uint64_t gen = p_->generation_.load(std::memory_order_relaxed);
++        if (!p_->active_ || gen != gen_) {
++            p_->total_stale_scopes_.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        if (t_top_prof == p_ && t_top_idx == idx_ && t_top_gen == gen_) {
++            t_top_prof = prev_top_prof_;
++            t_top_idx = prev_top_idx_;
++            t_top_gen = prev_top_gen_;
++        }
++        Frame &f = p_->frames_[idx_];
++        f.end_ns = p_->now();
++        if (p_->gpu_step_ok_.load(std::memory_order_relaxed) && f.evt_start != kNoFrame) {
++            const uint32_t slot = p_->event_cursor_.fetch_add(1, std::memory_order_relaxed);
++            if (slot < kMaxGpuEvents) {
++                if (p_->ev_.record(p_->ev_.ctx, p_->events_[slot], stream_)) {
++                    f.evt_end = slot;
++                } else {
++                    p_->total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            } else {
++                p_->total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                p_->step_overflow_.store(true, std::memory_order_relaxed);
++                p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++            }
++        }
++        p_->open_frames_.fetch_sub(1, std::memory_order_relaxed);
++    }
++    StageScope(const StageScope &) = delete;
++    StageScope &operator=(const StageScope &) = delete;
++};
++
++class CaptureSuppressGuard {
++    StepProfiler *p_ = nullptr;
++    uint64_t route_base_ = 0;
++    uint64_t shared_base_ = 0;
++    uint64_t gen_ = 0;
++    bool active_ = false;
++
++    bool live() const noexcept {
++        return active_ && p_ && p_->active_ &&
++               p_->generation_.load(std::memory_order_relaxed) == gen_;
++    }
++
++public:
++    explicit CaptureSuppressGuard(StepProfiler *p) noexcept : p_(p) {
++        if (p_ && p_->active_) {
++            gen_ = p_->generation_.load(std::memory_order_relaxed);
++            active_ = true;
++            route_base_ = p_->capture_route_api_dispatch_;
++            shared_base_ = p_->capture_shared_api_dispatch_;
++            ++p_->suppress_depth_;
++        }
++    }
++    ~CaptureSuppressGuard() {
++        if (!p_ || !active_) return;
++        active_ = false;
++        if (!p_->active_ || p_->generation_.load(std::memory_order_relaxed) != gen_) {
++            p_->total_stale_scopes_.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        if (p_->suppress_depth_ > 0) --p_->suppress_depth_;
++    }
++    bool observable() const noexcept { return live(); }
++    uint64_t route_api_dispatch() const noexcept {
++        return live() ? p_->capture_route_api_dispatch_ - route_base_ : 0;
++    }
++    uint64_t shared_api_dispatch() const noexcept {
++        return live() ? p_->capture_shared_api_dispatch_ - shared_base_ : 0;
++    }
++    CaptureSuppressGuard(const CaptureSuppressGuard &) = delete;
++    CaptureSuppressGuard &operator=(const CaptureSuppressGuard &) = delete;
++};
++
++class LaneScope {
++    StepProfiler *p_ = nullptr;
++    StepProfiler *prev_ = nullptr;
++    StepProfiler *prev_top_prof_ = nullptr;
++    uint64_t prev_top_gen_ = 0;
++    uint64_t prev_gen_ = 0;
++    uint64_t gen_ = 0;
++    uint32_t prev_top_idx_ = kNoFrame;
++
++public:
++    explicit LaneScope(StepProfiler *p) noexcept : p_(p) {
++        if (!p_ || !p_->enabled()) {
++            p_ = nullptr;
++            return;
++        }
++        gen_ = p_->generation_.load(std::memory_order_relaxed);
++        prev_ = t_lane_owner;
++        prev_gen_ = t_lane_gen;
++        prev_top_prof_ = t_top_prof;
++        prev_top_idx_ = t_top_idx;
++        prev_top_gen_ = t_top_gen;
++        t_lane_owner = p_;
++        t_lane_gen = gen_;
++    }
++    ~LaneScope() {
++        if (!p_) return;
++        if (p_->generation_.load(std::memory_order_relaxed) != gen_) {
++            if (t_lane_owner == p_ && t_lane_gen == gen_) {
++                t_lane_owner = prev_;
++                t_lane_gen = prev_gen_;
++            }
++            return;
++        }
++        if (t_lane_owner == p_ && t_lane_gen == gen_) {
++            t_lane_owner = prev_;
++            t_lane_gen = prev_gen_;
++        }
++        t_top_prof = prev_top_prof_;
++        t_top_idx = prev_top_idx_;
++        t_top_gen = prev_top_gen_;
++    }
++    LaneScope(const LaneScope &) = delete;
++    LaneScope &operator=(const LaneScope &) = delete;
++};
++
++} // namespace hmrt::step_profile
+diff -ruN a/kernels/runtime/tests/test_step_profile.cpp b/kernels/runtime/tests/test_step_profile.cpp
+--- a/kernels/runtime/tests/test_step_profile.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/kernels/runtime/tests/test_step_profile.cpp	2026-12-30 08:04:18.667628540 +0000
+@@ -0,0 +1,1954 @@
++#include "step_profile.hpp"
++
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <mutex>
++#include <new>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++static std::atomic<uint64_t> g_alloc_count{0};
++static thread_local bool g_track_allocs = false;
++
++void *operator new(std::size_t n) {
++    if (g_track_allocs) g_alloc_count.fetch_add(1, std::memory_order_relaxed);
++    void *p = std::malloc(n ? n : 1);
++    if (!p) throw std::bad_alloc();
++    return p;
++}
++void *operator new[](std::size_t n) {
++    if (g_track_allocs) g_alloc_count.fetch_add(1, std::memory_order_relaxed);
++    void *p = std::malloc(n ? n : 1);
++    if (!p) throw std::bad_alloc();
++    return p;
++}
++void operator delete(void *p) noexcept { std::free(p); }
++void operator delete[](void *p) noexcept { std::free(p); }
++void operator delete(void *p, std::size_t) noexcept { std::free(p); }
++void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
++
++namespace {
++
++using namespace hmrt::step_profile;
++
++int g_tests_run = 0;
++int g_tests_failed = 0;
++
++#define CHECK(cond)                                                                                \
++    do {                                                                                           \
++        if (!(cond)) {                                                                             \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                   \
++            ++g_tests_failed;                                                                      \
++            return;                                                                                \
++        }                                                                                          \
++    } while (0)
++
++#define CHECK_NEAR(a, b, tol)                                                                      \
++    do {                                                                                           \
++        const double _va = double(a);                                                              \
++        const double _vb = double(b);                                                              \
++        if (!std::isfinite(_va) || !std::isfinite(_vb) || std::fabs(_va - _vb) > (tol)) {          \
++            std::fprintf(stderr, "FAIL %s:%d: %.9f vs %.9f (tol %.9f)\n", __FILE__, __LINE__, _va, \
++                         _vb, double(tol));                                                        \
++            ++g_tests_failed;                                                                      \
++            return;                                                                                \
++        }                                                                                          \
++    } while (0)
++
++struct FakeClock {
++    std::vector<uint64_t> ticks{};
++    size_t idx = 0;
++    uint64_t last = 0;
++    uint64_t calls = 0;
++
++    static uint64_t now(void *ctx) noexcept {
++        auto *self = static_cast<FakeClock *>(ctx);
++        ++self->calls;
++        if (self->idx < self->ticks.size()) self->last = self->ticks[self->idx++];
++        return self->last;
++    }
++};
++
++struct ScriptedAtomicClock {
++    std::array<uint64_t, 8> ticks{};
++    size_t count = 0;
++    std::atomic<size_t> idx{0};
++    std::atomic<uint64_t> calls{0};
++
++    static uint64_t now(void *ctx) noexcept {
++        auto *self = static_cast<ScriptedAtomicClock *>(ctx);
++        self->calls.fetch_add(1, std::memory_order_relaxed);
++        const size_t i = self->idx.fetch_add(1, std::memory_order_relaxed);
++        return i < self->count ? self->ticks[i] : self->ticks[self->count - 1];
++    }
++};
++
++struct Gate {
++    std::mutex mu;
++    std::condition_variable cv;
++    bool set = false;
++
++    void signal() {
++        std::lock_guard<std::mutex> lk(mu);
++        set = true;
++        cv.notify_all();
++    }
++    void wait() {
++        std::unique_lock<std::mutex> lk(mu);
++        cv.wait(lk, [&] { return set; });
++    }
++};
++
++struct FakeEventState {
++    struct Ev {
++        uint32_t id = 0;
++        double ts_ms = 0.0;
++        void *last_stream = nullptr;
++        bool recorded = false;
++    };
++    uint32_t next_id = 1;
++    uint32_t create_calls = 0;
++    uint32_t destroy_calls = 0;
++    uint32_t record_calls = 0;
++    uint32_t sync_calls = 0;
++    uint32_t elapsed_calls = 0;
++    int32_t fail_create_at = -1;
++    int32_t fail_record_at = -1;
++    bool fail_sync = false;
++    bool fail_elapsed = false;
++    bool force_nan = false;
++    bool force_inf = false;
++    double force_neg_delta = 0.0;
++    double wall_bias_ms = 0.0;
++    uint32_t wall_end_id = 0;
++    double cur_gpu_ms = 0.0;
++    std::vector<double> gpu_deltas{};
++    size_t gpu_delta_idx = 0;
++    std::array<void *, 64> streams{};
++    size_t stream_count = 0;
++
++    static bool create(void *ctx, void **out) noexcept {
++        auto *s = static_cast<FakeEventState *>(ctx);
++        const uint32_t idx = s->create_calls++;
++        if (s->fail_create_at >= 0 && int32_t(idx) == s->fail_create_at) return false;
++        auto *ev = new Ev{};
++        ev->id = s->next_id++;
++        *out = ev;
++        return true;
++    }
++
++    static void destroy(void *ctx, void *p) noexcept {
++        auto *s = static_cast<FakeEventState *>(ctx);
++        ++s->destroy_calls;
++        delete static_cast<Ev *>(p);
++    }
++
++    std::mutex mu{};
++
++    static bool record(void *ctx, void *p, void *stream) noexcept {
++        auto *s = static_cast<FakeEventState *>(ctx);
++        std::lock_guard lock(s->mu);
++        const uint32_t idx = s->record_calls++;
++        if (s->fail_record_at >= 0 && int32_t(idx) == s->fail_record_at) return false;
++        auto *ev = static_cast<Ev *>(p);
++        if (s->gpu_delta_idx < s->gpu_deltas.size())
++            s->cur_gpu_ms += s->gpu_deltas[s->gpu_delta_idx++];
++        ev->ts_ms = s->cur_gpu_ms;
++        ev->last_stream = stream;
++        ev->recorded = true;
++        s->wall_end_id = ev->id;
++        if (s->stream_count < s->streams.size()) s->streams[s->stream_count++] = stream;
++        return true;
++    }
++
++    static bool sync(void *ctx, void *p) noexcept {
++        auto *s = static_cast<FakeEventState *>(ctx);
++        ++s->sync_calls;
++        auto *ev = static_cast<Ev *>(p);
++        if (!ev || !ev->recorded) return false;
++        return !s->fail_sync;
++    }
++
++    static bool elapsed_ms(void *ctx, void *a, void *b, float *out_ms) noexcept {
++        auto *s = static_cast<FakeEventState *>(ctx);
++        ++s->elapsed_calls;
++        if (s->fail_elapsed) return false;
++        auto *ea = static_cast<Ev *>(a);
++        auto *eb = static_cast<Ev *>(b);
++        if (!ea || !eb || !ea->recorded || !eb->recorded) return false;
++        if (s->force_nan) {
++            *out_ms = std::numeric_limits<float>::quiet_NaN();
++            return true;
++        }
++        if (s->force_inf) {
++            *out_ms = std::numeric_limits<float>::infinity();
++            return true;
++        }
++        double d = eb->ts_ms - ea->ts_ms;
++        if (s->force_neg_delta != 0.0) d = s->force_neg_delta;
++        if (s->wall_bias_ms != 0.0 && eb->id == s->wall_end_id && ea->ts_ms == 0.0)
++            d += s->wall_bias_ms;
++        *out_ms = static_cast<float>(d);
++        return true;
++    }
++
++    EventOps ops() noexcept {
++        return EventOps{this, &create, &destroy, &record, &sync, &elapsed_ms};
++    }
++};
++
++void run_test(const char *name, void (*fn)()) {
++    const int before = g_tests_failed;
++    ++g_tests_run;
++    fn();
++    if (g_tests_failed == before) std::fprintf(stdout, "PASS %s\n", name);
++}
++
++void test_env_parser_strict() {
++    bool val = true;
++    CHECK(parse_env_flag(nullptr, val) && val == false);
++    val = true;
++    CHECK(parse_env_flag("0", val) && val == false);
++    val = false;
++    CHECK(parse_env_flag("1", val) && val == true);
++    const char *bad[] = {"", "2", "01", "00", "10", "true", "false", "yes", "no",
++                         " 1", "1 ", "1\n", "-0", "-1", "+1"};
++    for (const char *s : bad) {
++        val = true;
++        CHECK(!parse_env_flag(s, val));
++        CHECK(val == false);
++    }
++}
++
++void test_disabled_zero_overhead() {
++    FakeClock clk;
++    FakeEventState evs;
++    g_alloc_count.store(0, std::memory_order_relaxed);
++    g_track_allocs = true;
++    StepProfiler *disabled = nullptr;
++    {
++        LaneScope lane(disabled);
++        StepScope step(disabled, Phase::Decode, 8, reinterpret_cast<void *>(0x1234), 2);
++        {
++            StageScope s0(disabled, Stage::Norm);
++            StageScope s1(disabled, Stage::AttnMla);
++            StageScope s2(disabled, Stage::Index);
++            StageScope s3(disabled, Stage::Collectives);
++            StageScope s4(disabled, Stage::MoeRoute);
++            StageScope s5(disabled, Stage::MoeRouted);
++            StageScope s6(disabled, Stage::LmHead);
++            StageScope s7(disabled, Stage::Sampling);
++            StageScope s8(disabled, Stage::Rollback);
++            StageScope s9(disabled, Stage::Draft);
++        }
++        CHECK(step.finish());
++    }
++    g_track_allocs = false;
++    CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0u);
++    CHECK(clk.calls == 0u);
++    CHECK(evs.create_calls == 0u);
++    CHECK(evs.record_calls == 0u);
++    CHECK(evs.sync_calls == 0u);
++    CHECK(evs.elapsed_calls == 0u);
++
++    StepProfiler idle;
++    CHECK(!idle.initialized());
++    CHECK(!idle.is_active_on_this_thread());
++    std::string out;
++    idle.emit_summary_to([&](const char *line) { out.append(line); }, 128, true);
++    CHECK(out.empty());
++}
++
++void test_bucket_mapping_and_phase() {
++    CHECK(classify_phase(false) == Phase::Decode);
++    CHECK(classify_phase(true) == Phase::Prefill);
++    CHECK(classify_step_phase(false, false) == Phase::Decode);
++    CHECK(classify_step_phase(true, false) == Phase::Decode);
++    CHECK(classify_step_phase(false, true) == Phase::Prefill);
++    CHECK(classify_step_phase(true, true) == Phase::Mixed);
++    CHECK(std::strcmp(phase_name(Phase::Decode), "decode") == 0);
++    CHECK(std::strcmp(phase_name(Phase::Prefill), "prefill") == 0);
++    CHECK(std::strcmp(phase_name(Phase::Mixed), "mixed") == 0);
++
++    struct MCase {
++        uint32_t m;
++        uint32_t want;
++    };
++    const MCase mcases[] = {
++        {0, 0},       {1, 1},        {2, 4},       {4, 4},       {5, 8},       {8, 8},
++        {9, 9},       {10, 16},      {16, 16},     {17, 24},     {24, 24},     {25, 32},
++        {32, 32},     {33, 40},      {40, 40},     {41, 64},     {64, 64},     {65, 128},
++        {128, 128},   {129, 256},    {256, 256},   {257, 512},   {512, 512},   {513, 1024},
++        {1024, 1024}, {1025, 2048},  {2048, 2048}, {2049, 4096}, {4096, 4096}, {4097, 8192},
++        {8192, 8192}, {8193, 16384}, {409647, 16384},
++        {std::numeric_limits<uint32_t>::max(), 16384},
++    };
++    for (const auto &c : mcases) {
++        const size_t bi = bucket_index(c.m);
++        CHECK(bi < kMBucketCount);
++        CHECK(kMBuckets[bi] == c.want);
++    }
++    struct SCase {
++        uint32_t s;
++        uint32_t want;
++    };
++    const SCase scases[] = {{0, 0},   {1, 1},   {2, 2},   {3, 3},   {4, 4},   {5, 5},
++                            {6, 6},   {7, 7},   {8, 8},   {9, 16},  {16, 16}, {17, 32},
++                            {32, 32}, {33, 64}, {64, 64}, {65, 128},{128, 128},
++                            {129, 256}, {256, 256}, {257, 256}, {1000, 256}};
++    for (const auto &c : scases) {
++        const size_t bi = slot_bucket_index(c.s);
++        CHECK(bi < kSBucketCount);
++        CHECK(kSBuckets[bi] == c.want);
++    }
++    CHECK(bucket_key(Phase::Decode, 9, 1) != bucket_key(Phase::Decode, 9, 2));
++    CHECK(bucket_key(Phase::Decode, 9, 1) != bucket_key(Phase::Mixed, 9, 1));
++    CHECK(bucket_key(Phase::Decode, 8, 1) == bucket_key(Phase::Decode, 7, 1));
++    CHECK_NEAR(kBucketCount, 3u * 18u * 14u, 0.0);
++}
++
++void test_nested_stack_exclusive_host_and_gpu() {
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {
++        0,          100'000,   300'000,   800'000,   1'200'000, 1'500'000, 2'400'000, 2'600'000,
++        2'700'000,  2'700'000, 3'000'000, 3'500'000, 3'700'000, 3'700'000, 4'100'000, 4'100'000,
++        6'100'000,  6'100'000, 6'500'000, 6'800'000, 7'000'000, 7'000'000, 8'100'000, 8'600'000,
++        9'000'000,  9'500'000,
++    };
++    evs.gpu_deltas = {
++        0.0,  0.2, 0.25, 0.4, 0.3, 0.35, 0.8, 0.15, 0.05, 0.0,  0.25, 0.45, 0.15,
++        0.0,  0.35, 0.0, 1.8, 0.0, 0.3,  0.25, 0.15, 0.0, 1.0,  0.4,  0.35, 0.3,
++    };
++
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    CHECK(evs.create_calls == kMaxGpuEvents);
++    CHECK(prof.initialized() && prof.gpu_enabled());
++
++    g_alloc_count.store(0, std::memory_order_relaxed);
++    g_track_allocs = true;
++    {
++        StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0xabc), 3);
++        {
++            StageScope hc(&prof, Stage::Norm, reinterpret_cast<void *>(0xabc));
++            {
++                StageScope attn(&prof, Stage::AttnMla, reinterpret_cast<void *>(0xabc));
++                {
++                    StageScope idx(&prof, Stage::Index, reinterpret_cast<void *>(0xabc));
++                }
++                StageScope ar(&prof, Stage::Collectives, reinterpret_cast<void *>(0xabc));
++            }
++        }
++        {
++            StageScope eng(&prof, Stage::Engram, reinterpret_cast<void *>(0xabc));
++            { StageScope ar(&prof, Stage::Collectives, reinterpret_cast<void *>(0xabc)); }
++        }
++        {
++            StageScope mr(&prof, Stage::MoeRoute, reinterpret_cast<void *>(0xabc));
++        }
++        {
++            StageScope me(&prof, Stage::MoeRouted, reinterpret_cast<void *>(0xabc));
++        }
++        {
++            StageScope lm(&prof, Stage::LmHead, reinterpret_cast<void *>(0xabc));
++            { StageScope rb(&prof, Stage::Rollback, reinterpret_cast<void *>(0xabc)); }
++        }
++        {
++            StageScope dr(&prof, Stage::Draft, reinterpret_cast<void *>(0xabc));
++            { StageScope ar(&prof, Stage::Collectives, reinterpret_cast<void *>(0xabc)); }
++        }
++        CHECK(step.finish());
++    }
++    g_track_allocs = false;
++    CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0u);
++    CHECK(evs.sync_calls == 1u);
++
++    const BucketStats &b = prof.bucket(Phase::Decode, 8, 3);
++    CHECK(b.host_steps == 1u);
++    CHECK(b.gpu_steps == 1u);
++    CHECK(b.host_wall_ns == 9'500'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Draft)] == 1'500'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Engram)] == 500'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] == 1'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Index)] == 400'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::MoeRoute)] == 400'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::MoeRouted)] == 2'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::MoeShared)] == 0ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Norm)] == 300'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Collectives)] == 1'900'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::LmHead)] == 600'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Sampling)] == 0ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Rollback)] == 300'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::TargetGraph)] == 0ULL);
++    CHECK(b.host_gap_ns == 600'000ULL);
++
++    CHECK_NEAR(b.gpu_wall_ms, 8.25, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Draft)], 1.35, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Engram)], 0.40, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::AttnMla)], 0.90, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Index)], 0.30, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::MoeRoute)], 0.35, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::MoeRouted)], 1.80, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::MoeShared)], 0.0, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Norm)], 0.30, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Collectives)], 1.65, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::LmHead)], 0.45, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Sampling)], 0.0, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Rollback)], 0.25, 1e-5);
++    CHECK_NEAR(b.gpu_gap_ms, 0.50, 1e-5);
++
++    // Distinct S bucket did not merge into (decode, 8, 3).
++    const BucketStats &other = prof.bucket(Phase::Decode, 8, 8);
++    CHECK(other.host_steps == 0u && other.gpu_steps == 0u);
++
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++    CHECK(!prof.initialized());
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_mixed_phase_sampling_target_graph_and_set_bucket() {
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000, 4'000'000, 5'000'000, 8'000'000, 9'000'000};
++    evs.gpu_deltas = {0.0, 0.25, 1.0, 2.0, 1.5, 0.5};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 1, reinterpret_cast<void *>(0x1), 1);
++        {
++            StageScope sampling(&prof, Stage::Sampling, reinterpret_cast<void *>(0x1));
++            prof.note_graph_capture();
++            {
++                CaptureSuppressGuard cap(&prof);
++                StageScope inner(&prof, Stage::Norm, reinterpret_cast<void *>(0x1));
++            }
++        }
++        prof.note_graph_replay();
++        prof.note_moe_route_api_dispatch();
++        prof.note_moe_shared_api_dispatch();
++        {
++            StageScope tg(&prof, Stage::TargetGraph, reinterpret_cast<void *>(0x1));
++        }
++        // Final shape is a mixed M=40 S=2 step, not the provisional decode M=1 S=1.
++        step.set_bucket(Phase::Mixed, 40, 2);
++        CHECK(step.finish());
++    }
++    CHECK(prof.bucket(Phase::Decode, 1, 1).host_steps == 0u);
++    const BucketStats &b = prof.bucket(Phase::Mixed, 40, 2);
++    CHECK(b.host_steps == 1u);
++    CHECK(b.gpu_steps == 1u);
++    CHECK(b.host_wall_ns == 9'000'000ULL);
++    // host: Sampling 1..4 =3 minus Norm 2..3=1 =>2; Norm=1; TargetGraph 5..8=3;
++    // gap = 0..1 + 4..5 + 8..9 = 3ms.
++    CHECK(b.host_stage_ns[size_t(Stage::Sampling)] == 2'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Norm)] == 1'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::TargetGraph)] == 3'000'000ULL);
++    CHECK(b.host_gap_ns == 3'000'000ULL);
++    // GPU records: start 0; Sampling enter .25; Sampling exit +1.0 =>1.25;
++    // TG enter +2.0=>3.25; TG exit +1.5=>4.75; end +.5=>5.25.
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Sampling)], 1.0, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::TargetGraph)], 1.5, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Norm)], 0.0, 1e-5);
++    CHECK_NEAR(b.gpu_wall_ms, 5.25, 1e-5);
++    CHECK_NEAR(b.gpu_gap_ms, 2.75, 1e-5);
++    CHECK(b.graph_captures == 1u);
++    CHECK(b.graph_replays == 1u);
++    CHECK(b.suppressed_frames == 1u);
++    CHECK(b.moe_route_api_dispatch == 1u);
++    CHECK(b.moe_shared_api_dispatch == 1u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_exact_formatting_and_interval_emission() {
++    CHECK(!should_emit(0));
++    CHECK(!should_emit(1));
++    CHECK(!should_emit(127));
++    CHECK(should_emit(128));
++    CHECK(!should_emit(129));
++    CHECK(should_emit(256));
++
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1'000'000, 3'500'000, 4'000'000};
++    evs.gpu_deltas = {0.0, 0.5, 2.0, 0.25};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 9, reinterpret_cast<void *>(0x9), 1);
++        {
++            StageScope moe(&prof, Stage::MoeRouted, reinterpret_cast<void *>(0x9));
++        }
++        CHECK(step.finish());
++    }
++    std::string lines;
++    prof.emit_summary_to([&](const char *line) { lines.append(line); }, 128, true);
++
++    const std::string expected =
++        "[halomesh-profile] step=128 phase=decode m_bucket=9 s_bucket=1 n=1 clock=host "
++        "step_wall_ms=4.000 draft_ms=0.000 engram_ms=0.000 index_ms=0.000 attn_mla_ms=0.000 "
++        "moe_route_ms=0.000 moe_routed_ms=2.500 moe_shared_ms=0.000 norm_ms=0.000 "
++        "collectives_ms=0.000 device_wait_ms=0.000 lm_head_ms=0.000 sampling_ms=0.000 "
++        "rollback_ms=0.000 target_graph_ms=0.000 unaccounted_gap_ms=1.500 overlap_ms=0.000 "
++        "gpu_unavail=0 captures=0 replays=0 route_api_dispatch=0 shared_api_dispatch=0 shared_ms_in_moe_routed=1 suppressed=0 "
++        "errs=0 ovf=0 clamps=0\n"
++        "[halomesh-profile] step=128 phase=decode m_bucket=9 s_bucket=1 n=1 clock=gpu "
++        "step_wall_ms=2.750 draft_ms=0.000 engram_ms=0.000 index_ms=0.000 attn_mla_ms=0.000 "
++        "moe_route_ms=0.000 moe_routed_ms=2.000 moe_shared_ms=0.000 norm_ms=0.000 "
++        "collectives_ms=0.000 device_wait_ms=0.000 lm_head_ms=0.000 sampling_ms=0.000 "
++        "rollback_ms=0.000 target_graph_ms=0.000 unaccounted_gap_ms=0.750 overlap_ms=0.000 "
++        "gpu_unavail=0 captures=0 replays=0 route_api_dispatch=0 shared_api_dispatch=0 shared_ms_in_moe_routed=1 suppressed=0 "
++        "errs=0 ovf=0 clamps=0\n";
++    CHECK(lines == expected);
++
++    lines.clear();
++    prof.emit_summary_to([&](const char *line) { lines.append(line); }, 128, true);
++    CHECK(lines.empty());
++
++    char tiny[16]{};
++    BucketStats dummy{};
++    CHECK(!format_bucket_line(tiny, sizeof(tiny), 1, Phase::Decode, 8, 1, false, dummy, 0, 0, 0));
++    CHECK(!format_bucket_line(nullptr, 100, 1, Phase::Decode, 8, 1, false, dummy, 0, 0, 0));
++
++    // Per-step fields are averages over n steps in the bucket.
++    {
++        FakeClock clk2;
++        clk2.ticks = {0, 1'000'000, 2'000'000, 3'000'000, 4'000'000, 5'000'000, 6'000'000,
++                      7'000'000};
++        StepProfiler p2;
++        CHECK(p2.init_host_only(&FakeClock::now, &clk2));
++        for (int i = 0; i < 2; ++i) {
++            StepScope step(&p2, Phase::Prefill, 512, nullptr, 1);
++            { StageScope a(&p2, Stage::Index, nullptr); }
++            CHECK(step.finish());
++        }
++        std::string out;
++        p2.emit_summary_to([&](const char *line) { out.append(line); }, 256, true);
++        CHECK(out.find("n=2 clock=host step_wall_ms=3.000") != std::string::npos);
++        CHECK(out.find("index_ms=1.000") != std::string::npos);
++        CHECK(out.find("unaccounted_gap_ms=2.000") != std::string::npos);
++        p2.shutdown();
++    }
++
++    // GPU-unavailable line is explicit when host samples exist but no GPU sample was usable.
++    {
++        FakeClock clk2;
++        FakeEventState evs2;
++        clk2.ticks = {0, 1000, 2000};
++        evs2.fail_elapsed = true;
++        StepProfiler p2;
++        CHECK(p2.init(evs2.ops(), &FakeClock::now, &clk2));
++        {
++            StepScope step(&p2, Phase::Prefill, 512, reinterpret_cast<void *>(0x2), 4);
++            { StageScope s(&p2, Stage::AttnMla, reinterpret_cast<void *>(0x2)); }
++            CHECK(step.finish());
++        }
++        std::string out2;
++        p2.emit_summary_to([&](const char *line) { out2.append(line); }, 512, true);
++        CHECK(out2.find("clock=host") != std::string::npos);
++        CHECK(out2.find("clock=gpu unavailable=1") != std::string::npos);
++        CHECK(out2.find("m_bucket=512 s_bucket=4") != std::string::npos);
++        p2.shutdown();
++    }
++
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_overflow_clamping_and_error_safety() {
++    CHECK(sat_add_u64(std::numeric_limits<uint64_t>::max() - 5, 100) ==
++          std::numeric_limits<uint64_t>::max());
++    CHECK(sat_add_u64(7, 8) == 15);
++    {
++        FakeClock clk;
++        clk.ticks = {5'000'000, 4'000'000, 3'000'000, 2'000'000};
++        StepProfiler prof;
++        CHECK(prof.init_host_only(&FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 1, nullptr, 1);
++            { StageScope a(&prof, Stage::AttnMla); }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++        CHECK(b.host_steps == 1u);
++        CHECK(b.gpu_steps == 0u);
++        CHECK(b.host_wall_ns == 0ULL);
++        CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] == 0ULL);
++        CHECK(b.host_gap_ns == 0ULL);
++        CHECK(prof.gpu_pool_overflows() == 0u && prof.gpu_errors() == 0u);
++        prof.shutdown();
++    }
++    {
++        EventOps bad{};
++        bad.create = &FakeEventState::create;
++        StepProfiler prof;
++        CHECK(!prof.init(bad, &FakeClock::now));
++        CHECK(!prof.initialized());
++        FakeEventState evs;
++        CHECK(!prof.init(evs.ops(), nullptr));
++        CHECK(!prof.initialized());
++        CHECK(evs.create_calls == 0u);
++    }
++    {
++        FakeEventState evs;
++        evs.fail_create_at = 7;
++        StepProfiler prof;
++        CHECK(!prof.init(evs.ops(), &FakeClock::now));
++        CHECK(!prof.initialized());
++        CHECK(evs.create_calls == 8u);
++        CHECK(evs.destroy_calls == 7u);
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000, 3000};
++        evs.force_neg_delta = -0.25;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 1, nullptr, 1);
++            { StageScope a(&prof, Stage::AttnMla); }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++        CHECK(b.gpu_steps == 1u);
++        CHECK_NEAR(b.gpu_wall_ms, 0.0, 1e-9);
++        CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::AttnMla)], 0.0, 1e-9);
++        CHECK_NEAR(b.gpu_gap_ms, 0.0, 1e-9);
++        CHECK(prof.gpu_neg_clamps() >= 2u);
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++    for (bool use_inf : {false, true}) {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000, 3000};
++        evs.force_nan = !use_inf;
++        evs.force_inf = use_inf;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 1, nullptr, 1);
++            { StageScope a(&prof, Stage::AttnMla); }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++        CHECK(b.host_steps == 1u);
++        CHECK(b.gpu_steps == 0u);
++        CHECK(b.gpu_unavailable == 1u);
++        CHECK(std::isfinite(b.gpu_wall_ms) && b.gpu_wall_ms == 0.0);
++        CHECK(prof.gpu_errors() >= 1u);
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000, 3000};
++        evs.fail_elapsed = true;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 1, nullptr, 1);
++            { StageScope a(&prof, Stage::AttnMla); }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++        CHECK(b.host_steps == 1u && b.gpu_steps == 0u && b.gpu_unavailable == 1u);
++        CHECK(prof.gpu_errors() == 1u);
++        prof.shutdown();
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000, 3000};
++        evs.fail_sync = true;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 8, nullptr, 8);
++            { StageScope a(&prof, Stage::AttnMla); }
++            CHECK(!step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 8, 8);
++        CHECK(b.host_steps == 0u);
++        CHECK(b.gpu_steps == 0u);
++        CHECK(b.gpu_unavailable == 1u);
++        CHECK(b.incomplete_steps == 1u);
++        CHECK(prof.incomplete_steps() == 1u);
++        CHECK(prof.gpu_errors() == 1u);
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0};
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Prefill, 4096, nullptr, 1);
++            for (uint32_t i = 0; i < kMaxGpuEvents + 10u; ++i)
++                StageScope a(&prof, Stage::MoeRouted);
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Prefill, 4096, 1);
++        CHECK(b.host_steps == 0u);
++        CHECK(b.gpu_steps == 0u);
++        CHECK(b.gpu_unavailable == 1u);
++        CHECK(b.incomplete_steps == 1u);
++        CHECK(prof.incomplete_steps() == 1u);
++        CHECK(prof.gpu_pool_overflows() >= 1u);
++        CHECK(evs.sync_calls == 0u);
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0};
++        evs.fail_record_at = 1;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 4, nullptr, 1);
++            { StageScope a(&prof, Stage::Norm); }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 4, 1);
++        CHECK(b.host_steps == 1u && b.gpu_steps == 0u && b.gpu_unavailable == 1u);
++        CHECK(prof.gpu_errors() == 1u);
++        CHECK(evs.sync_calls == 0u);
++        prof.shutdown();
++    }
++    {
++        FakeClock clk;
++        clk.ticks = {0};
++        StepProfiler prof;
++        CHECK(prof.init_host_only(&FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 24, nullptr, 1);
++            {
++                std::array<std::optional<StageScope>, kMaxStackDepth + 4u> scopes;
++                for (auto &s : scopes) s.emplace(&prof, Stage::Norm, nullptr);
++                CHECK(prof.stack_overflows() == 4u);
++            }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 24, 1);
++        CHECK(b.host_steps == 0u);
++        CHECK(b.incomplete_steps == 1u);
++        CHECK(prof.incomplete_steps() == 1u);
++        prof.shutdown();
++    }
++    {
++        FakeClock clk;
++        clk.ticks = {0};
++        StepProfiler prof;
++        CHECK(prof.init_host_only(&FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 2, nullptr, 1);
++            for (uint32_t i = 0; i < kMaxFrames + 3u; ++i)
++                StageScope a(&prof, Stage::Norm);
++            CHECK(prof.frame_overflows() == 3u);
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 2, 1);
++        CHECK(b.host_steps == 0u);
++        CHECK(b.incomplete_steps == 1u);
++        CHECK(prof.incomplete_steps() == 1u);
++        prof.shutdown();
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000, 3000};
++        evs.gpu_deltas = {0.0, 0.0, 2.0, 0.0};
++        evs.wall_bias_ms = -0.05;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 32, nullptr, 1);
++            { StageScope a(&prof, Stage::MoeRouted); }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Decode, 32, 1);
++        CHECK(b.gpu_steps == 1u);
++        CHECK_NEAR(b.gpu_gap_ms, 0.0, 1e-9);
++        CHECK(prof.gpu_neg_clamps() >= 1u);
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++    {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000};
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Decode, 40, nullptr, 1);
++            StageScope a(&prof, Stage::Draft);
++        }
++        CHECK(!prof.is_active_on_this_thread());
++        CHECK(evs.sync_calls == 0u);
++        CHECK(prof.bucket(Phase::Decode, 40, 1).host_steps == 0u);
++
++        clk.ticks = {0, 1000, 3000, 4000};
++        clk.idx = 0;
++        {
++            StepScope step(&prof, Phase::Decode, 40, nullptr, 1);
++            { StageScope a(&prof, Stage::Draft); }
++            CHECK(step.finish());
++        }
++        CHECK(prof.bucket(Phase::Decode, 40, 1).host_steps == 1u);
++        CHECK(evs.sync_calls == 1u);
++        prof.shutdown();
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++}
++
++void test_capture_suppress_guard() {
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1000, 3000, 4000};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 1, nullptr, 1);
++        const uint32_t rec_before = evs.record_calls;
++        {
++            CaptureSuppressGuard cap(&prof);
++            StageScope a(&prof, Stage::AttnMla);
++        }
++        CHECK(evs.record_calls == rec_before);
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++    CHECK(b.host_steps == 1u);
++    CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] == 2000ULL);
++    CHECK(b.suppressed_frames == 1u);
++    CHECK(b.gpu_steps == 1u);
++    // Root events still recorded; suppressed child contributes 0 GPU ms.
++    CHECK_NEAR(b.gpu_wall_ms, 0.0, 1e-9);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::AttnMla)], 0.0, 1e-9);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_worker_thread_isolation_and_lane_attach() {
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000, 4'000'000, 5'000'000};
++    evs.gpu_deltas = {0.0, 0.5, 1.0, 0.25, 0.5, 0.25};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0xA), 2);
++        CHECK(prof.is_active_on_this_thread());
++        const uint64_t clk_before = clk.calls;
++        const uint32_t rec_before = evs.record_calls;
++        bool worker_active = true;
++        std::thread worker([&] {
++            worker_active = prof.is_active_on_this_thread();
++            StageScope s(&prof, Stage::Collectives, reinterpret_cast<void *>(0xB));
++        });
++        worker.join();
++        CHECK(!worker_active);
++        CHECK(clk.calls == clk_before);
++        CHECK(evs.record_calls == rec_before);
++
++        // LaneScope is the explicit dual-stream attach: B lane stage lands in the same step.
++        {
++            StageScope a_norm(&prof, Stage::Norm, reinterpret_cast<void *>(0xA));
++            std::thread lane([&] {
++                CHECK(!prof.is_active_on_this_thread());
++                LaneScope attach(&prof);
++                CHECK(prof.is_active_on_this_thread());
++                StageScope b_collect(&prof, Stage::Collectives, reinterpret_cast<void *>(0xB));
++            });
++            lane.join();
++        }
++        CHECK(prof.is_active_on_this_thread());
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 8, 2);
++    CHECK(b.host_steps == 1u);
++    CHECK(b.gpu_steps == 1u);
++    CHECK(b.host_stage_ns[size_t(Stage::Norm)] == 3'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Collectives)] == 1'000'000ULL);
++    CHECK(b.host_overlap_ns == 1'000'000ULL);
++    CHECK(b.host_gap_ns == 2'000'000ULL);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Norm)], 1.75, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Collectives)], 0.25, 1e-5);
++    CHECK_NEAR(b.gpu_wall_ms, 2.5, 1e-5);
++    CHECK_NEAR(b.gpu_overlap_ms, 0.25, 1e-5);
++    CHECK_NEAR(b.gpu_gap_ms, 0.75, 1e-5);
++    // Event records: start(A), Norm(A), Collectives enter(B), Collectives exit(B),
++    // Norm exit(A), end(A).
++    CHECK(evs.stream_count == 6u);
++    CHECK(evs.streams[2] == reinterpret_cast<void *>(0xB));
++    CHECK(evs.streams[3] == reinterpret_cast<void *>(0xB));
++    CHECK(evs.streams[4] == reinterpret_cast<void *>(0xA));
++    CHECK(evs.streams[5] == reinterpret_cast<void *>(0xA));
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_concurrent_lane_frames() {
++    struct AtomicClock {
++        std::atomic<uint64_t> t{0};
++        static uint64_t now(void *ctx) noexcept {
++            auto *self = static_cast<AtomicClock *>(ctx);
++            return self->t.fetch_add(1000, std::memory_order_relaxed);
++        }
++    };
++    AtomicClock clk;
++    FakeEventState evs;
++    evs.gpu_deltas.assign(1024, 0.001);
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &AtomicClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 16, reinterpret_cast<void *>(0x10), 4);
++        auto work = [&](void *stream) {
++            LaneScope attach(&prof);
++            for (int i = 0; i < 50; ++i) {
++                StageScope a(&prof, Stage::Norm, stream);
++                StageScope b(&prof, Stage::Collectives, stream);
++            }
++        };
++        std::thread a([&] { work(reinterpret_cast<void *>(0xA)); });
++        std::thread b([&] { work(reinterpret_cast<void *>(0xB)); });
++        a.join();
++        b.join();
++        CHECK(step.finish());
++    }
++    const BucketStats &bs = prof.bucket(Phase::Decode, 16, 4);
++    CHECK(bs.host_steps == 1u);
++    CHECK(bs.gpu_steps == 1u);
++    CHECK(bs.gpu_unavailable == 0u);
++    CHECK(prof.gpu_errors() == 0u);
++    CHECK(prof.gpu_pool_overflows() == 0u);
++    CHECK(bs.host_stage_ns[size_t(Stage::Norm)] > 0ull);
++    CHECK(bs.host_stage_ns[size_t(Stage::Collectives)] > 0ull);
++    CHECK(bs.gpu_stage_ms[size_t(Stage::Norm)] > 0.0);
++    CHECK(bs.gpu_stage_ms[size_t(Stage::Collectives)] > 0.0);
++    // Interval conservation: cumulative work = union + overlap and
++    // wall = union + gap, so work + gap == wall + overlap exactly.
++    const uint64_t work = bs.host_stage_ns[size_t(Stage::Norm)] +
++                          bs.host_stage_ns[size_t(Stage::Collectives)];
++    CHECK(work + bs.host_gap_ns == bs.host_wall_ns + bs.host_overlap_ns);
++    CHECK(bs.host_gap_ns <= bs.host_wall_ns);
++    CHECK(bs.host_overlap_ns <= work);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_multi_bucket_and_409647_prefill() {
++    FakeClock clk;
++    clk.last = 0;
++    StepProfiler prof;
++    CHECK(prof.init_host_only(&FakeClock::now, &clk));
++    for (uint32_t m : {1u, 8u, 9u, 24u, 32u, 40u}) {
++        StepScope step(&prof, Phase::Decode, m, nullptr, m == 9u ? 2u : 1u);
++        { StageScope s(&prof, Stage::MoeRouted); }
++        CHECK(step.finish());
++    }
++    uint32_t remaining = 409647u;
++    while (remaining > 0u) {
++        const uint32_t chunk = remaining > 8192u ? 8192u : remaining;
++        StepScope step(&prof, Phase::Prefill, chunk, nullptr, 1);
++        { StageScope s(&prof, Stage::AttnMla); }
++        CHECK(step.finish());
++        remaining -= chunk;
++    }
++    for (uint32_t m : {1u, 8u, 9u, 24u, 32u, 40u}) {
++        const uint32_t s = m == 9u ? 2u : 1u;
++        CHECK(prof.bucket(Phase::Decode, m, s).host_steps == 1u);
++    }
++    CHECK(prof.bucket(Phase::Decode, 9, 1).host_steps == 0u);
++    CHECK(prof.bucket(Phase::Prefill, 8192, 1).host_steps == 50u);
++    CHECK(prof.bucket(Phase::Prefill, 64, 1).host_steps == 1u);
++    CHECK(prof.bucket(Phase::Prefill, 8, 1).host_steps == 0u);
++    prof.shutdown();
++}
++
++void test_union_overlap_reports_missing_time() {
++    ScriptedAtomicClock clk;
++    clk.ticks = {0, 1'000'000, 3'000'000, 5'000'000, 7'000'000, 10'000'000};
++    clk.count = 6;
++    FakeEventState evs;
++    evs.gpu_deltas = {0.0, 1.0, 2.0, 2.0, 2.0, 3.0};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &ScriptedAtomicClock::now, &clk));
++    Gate a_started, b_started, a_done;
++    {
++        StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0xA), 2);
++        std::thread ta([&] {
++            LaneScope attach(&prof);
++            {
++                StageScope a(&prof, Stage::AttnMla, reinterpret_cast<void *>(0xA));
++                a_started.signal();
++                b_started.wait();
++            }
++            a_done.signal();
++        });
++        std::thread tb([&] {
++            LaneScope attach(&prof);
++            a_started.wait();
++            {
++                StageScope b(&prof, Stage::AttnMla, reinterpret_cast<void *>(0xB));
++                b_started.signal();
++                a_done.wait();
++            }
++        });
++        ta.join();
++        tb.join();
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 8, 2);
++    CHECK(b.host_steps == 1u && b.gpu_steps == 1u);
++    CHECK(b.host_wall_ns == 10'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] == 8'000'000ULL);
++    CHECK(b.host_gap_ns == 4'000'000ULL);
++    CHECK(b.host_overlap_ns == 2'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] + b.host_gap_ns ==
++          b.host_wall_ns + b.host_overlap_ns);
++    CHECK_NEAR(b.gpu_wall_ms, 10.0, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::AttnMla)], 8.0, 1e-5);
++    CHECK_NEAR(b.gpu_gap_ms, 4.0, 1e-5);
++    CHECK_NEAR(b.gpu_overlap_ms, 2.0, 1e-5);
++    CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++    std::string line;
++    prof.emit_summary_to([&](const char *l) { line.append(l); }, 128, true);
++    CHECK(line.find("unaccounted_gap_ms=4.000 overlap_ms=2.000") != std::string::npos);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_dual_prefill_stage_multiplicity_fits_pool() {
++    struct IncreasingClock {
++        std::atomic<uint64_t> t{0};
++        static uint64_t now(void *ctx) noexcept {
++            return static_cast<IncreasingClock *>(ctx)->t.fetch_add(1000,
++                                                                    std::memory_order_relaxed);
++        }
++    };
++    IncreasingClock clk;
++    FakeEventState evs;
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &IncreasingClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Prefill, 8192, reinterpret_cast<void *>(0xA), 1);
++        auto lane = [&](void *stream) {
++            LaneScope attach(&prof);
++            for (int layer = 0; layer < 40; ++layer) {
++                const bool idx_src = layer == 2 || layer == 8 || layer == 14 || layer == 20 ||
++                                     layer == 24 || layer == 28 || layer == 32 || layer == 36;
++                const bool kv_src = layer == 2 || layer == 8 || layer == 14 || layer == 20;
++                const bool engram = layer == 1 || layer == 14;
++                if (engram) {
++                    StageScope eng(&prof, Stage::Engram, stream);
++                    for (int chunk = 0; chunk < 16; ++chunk)
++                        StageScope coll(&prof, Stage::Collectives, stream);
++                }
++                {
++                    StageScope stage(&prof, Stage::AttnMla, stream);
++                    {
++                        StageScope norm(&prof, Stage::Norm, stream);
++                        { StageScope ag(&prof, Stage::Collectives, stream); }
++                        {
++                            StageScope attn(&prof, Stage::AttnMla, stream);
++                            if (idx_src) { StageScope iq(&prof, Stage::Index, stream); }
++                            { StageScope col0(&prof, Stage::Collectives, stream); }
++                            if (kv_src) {
++                                if (layer == 20) {
++                                    StageScope comp(&prof, Stage::Collectives, stream);
++                                } else {
++                                    StageScope comp0(&prof, Stage::Collectives, stream);
++                                    StageScope comp1(&prof, Stage::Collectives, stream);
++                                }
++                            }
++                            if (idx_src) {
++                                StageScope queries(&prof, Stage::Index, stream);
++                                if (kv_src) { StageScope key(&prof, Stage::Index, stream); }
++                                if (layer == 20) {
++                                    for (int chunk = 0; chunk < 5; ++chunk)
++                                        StageScope dist(&prof, Stage::Collectives, stream);
++                                } else if (kv_src) {
++                                    StageScope dist(&prof, Stage::Collectives, stream);
++                                }
++                            }
++                            { StageScope col1(&prof, Stage::Collectives, stream); }
++                        }
++                    }
++                    { StageScope post(&prof, Stage::Norm, stream); }
++                }
++                {
++                    StageScope stage(&prof, Stage::MoeRouted, stream);
++                    {
++                        StageScope norm(&prof, Stage::Norm, stream);
++                        { StageScope ag(&prof, Stage::Collectives, stream); }
++                    }
++                    {
++                        StageScope route_prof(&prof, Stage::MoeRoute, stream);
++                        { StageScope ag(&prof, Stage::Collectives, stream); }
++                        { StageScope col0(&prof, Stage::Collectives, stream); }
++                        { StageScope route_call(&prof, Stage::MoeRoute, stream); }
++                        { StageScope routed(&prof, Stage::MoeRouted, stream); }
++                        { StageScope col1(&prof, Stage::Collectives, stream); }
++                    }
++                    { StageScope post(&prof, Stage::Norm, stream); }
++                }
++            }
++        };
++        std::thread a([&] { lane(reinterpret_cast<void *>(0xA)); });
++        std::thread b([&] { lane(reinterpret_cast<void *>(0xB)); });
++        a.join();
++        b.join();
++        CHECK(step.finish());
++    }
++    const BucketStats &bs = prof.bucket(Phase::Prefill, 8192, 1);
++    CHECK(bs.host_steps == 1u && bs.gpu_steps == 1u);
++    CHECK(bs.gpu_unavailable == 0u);
++    CHECK(prof.gpu_pool_overflows() == 0u);
++    CHECK(prof.frame_overflows() == 0u);
++    CHECK(prof.stack_overflows() == 0u);
++    CHECK(prof.gpu_errors() == 0u);
++    CHECK(evs.sync_calls == 1u);
++    CHECK(bs.host_stage_ns[size_t(Stage::AttnMla)] > 0u);
++    CHECK(bs.host_stage_ns[size_t(Stage::MoeRouted)] > 0u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_capture_suppresses_execution_counters() {
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1000, 2000, 3000};
++    evs.gpu_deltas = {0.0, 1.0};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 1, nullptr, 1);
++        {
++            CaptureSuppressGuard cap(&prof);
++            prof.note_graph_capture();
++            prof.note_moe_route_api_dispatch();
++            prof.note_moe_route_api_dispatch();
++            prof.note_moe_shared_api_dispatch();
++            StageScope inner(&prof, Stage::Norm, nullptr);
++        }
++        prof.note_graph_replay();
++        prof.note_moe_route_api_dispatch();
++        prof.note_moe_shared_api_dispatch();
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++    CHECK(b.graph_captures == 1u && b.graph_replays == 1u);
++    CHECK(b.moe_route_api_dispatch == 1u && b.moe_shared_api_dispatch == 1u);
++    CHECK(b.suppressed_frames == 1u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_device_wait_separate_from_collectives() {
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000, 4'000'000, 5'000'000};
++    evs.gpu_deltas = {0.0, 0.5, 0.5, 1.0, 0.5, 1.5};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0x8), 1);
++        {
++            StageScope coll(&prof, Stage::Collectives, reinterpret_cast<void *>(0x8));
++        }
++        {
++            StageScope wait(&prof, Stage::DeviceWait, reinterpret_cast<void *>(0x8));
++        }
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 8, 1);
++    CHECK(b.host_steps == 1u && b.gpu_steps == 1u);
++    CHECK(b.host_stage_ns[size_t(Stage::Collectives)] == 1'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::DeviceWait)] == 1'000'000ULL);
++    CHECK(b.host_gap_ns == 3'000'000ULL);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Collectives)], 0.5, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::DeviceWait)], 0.5, 1e-5);
++    CHECK_NEAR(b.gpu_wall_ms, 4.0, 1e-5);
++    CHECK_NEAR(b.gpu_gap_ms, 3.0, 1e-5);
++    std::string out;
++    prof.emit_summary_to([&](const char *l) { out.append(l); }, 128, true);
++    CHECK(out.find("collectives_ms=1.000 device_wait_ms=1.000") != std::string::npos);
++    CHECK(out.find("overlap_ms=0.000") != std::string::npos);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_runtime_commit_propagates_sync_failure() {
++    enum class CommitStatus { Ok, Hip };
++    for (bool fail : {true, false}) {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1000, 2000, 3000};
++        evs.fail_sync = fail;
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Prefill, 512, nullptr, 4);
++            { StageScope a(&prof, Stage::AttnMla); }
++            const CommitStatus st = commit_step(step, Phase::Prefill, 512, 4,
++                                                CommitStatus::Ok, CommitStatus::Hip);
++            CHECK(st == (fail ? CommitStatus::Hip : CommitStatus::Ok));
++        }
++        const BucketStats &b = prof.bucket(Phase::Prefill, 512, 4);
++        CHECK(b.host_steps == (fail ? 0u : 1u));
++        CHECK(b.host_wall_ns == (fail ? 0u : 3000ULL));
++        CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] == (fail ? 0u : 1000ULL));
++        CHECK(b.host_gap_ns == (fail ? 0u : 2000ULL));
++        CHECK(evs.sync_calls == 1u);
++        CHECK(b.gpu_steps == (fail ? 0u : 1u));
++        CHECK(b.gpu_unavailable == (fail ? 1u : 0u));
++        CHECK(b.incomplete_steps == (fail ? 1u : 0u));
++        CHECK(prof.incomplete_steps() == (fail ? 1u : 0u));
++        CHECK(prof.gpu_errors() == (fail ? 1u : 0u));
++        CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    }
++}
++
++void test_failed_sync_rejects_host_and_clears_pending() {
++    enum class CommitStatus { Ok, Hip };
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1000, 2000, 3000};
++    evs.fail_sync = true;
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Prefill, 512, nullptr, 4);
++        { StageScope a(&prof, Stage::AttnMla); }
++        prof.note_graph_capture();
++        prof.note_moe_route_api_dispatch();
++        prof.note_moe_shared_api_dispatch();
++        GraphProperties props{};
++        props.route_api_dispatch = 1u;
++        props.shared_api_dispatch = 1u;
++        props.observable = true;
++        prof.note_graph_replay(props);
++        const CommitStatus st = commit_step(step, Phase::Prefill, 512, 4,
++                                            CommitStatus::Ok, CommitStatus::Hip);
++        CHECK(st == CommitStatus::Hip);
++    }
++    const BucketStats &b = prof.bucket(Phase::Prefill, 512, 4);
++    CHECK(b.host_steps == 0u && b.gpu_steps == 0u);
++    CHECK(b.gpu_unavailable == 1u && b.incomplete_steps == 1u);
++    CHECK(b.host_wall_ns == 0u && b.host_stage_ns[size_t(Stage::AttnMla)] == 0u);
++    CHECK(b.graph_captures == 0u && b.graph_replays == 0u);
++    CHECK(b.moe_route_api_dispatch == 0u && b.moe_shared_api_dispatch == 0u);
++    CHECK(b.suppressed_frames == 0u && b.fusion_unobservable == 0u);
++    CHECK(prof.incomplete_steps() == 1u);
++    CHECK(prof.gpu_errors() == 1u);
++    CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++    CHECK(evs.sync_calls == 1u);
++    std::string failed_out;
++    prof.emit_summary_to([&](const char *line) { failed_out.append(line); }, 128, false);
++    CHECK(failed_out.find("step_wall_ms") == std::string::npos);
++    CHECK(failed_out.find("clock=host") == std::string::npos);
++    CHECK(failed_out.find("incomplete_steps=1") != std::string::npos);
++
++    evs.fail_sync = false;
++    clk.ticks = {0, 1000, 3000, 4000};
++    clk.idx = 0;
++    clk.last = 0;
++    {
++        StepScope step(&prof, Phase::Prefill, 512, nullptr, 4);
++        { StageScope a(&prof, Stage::Index); }
++        CHECK(step.finish());
++    }
++    CHECK(b.host_steps == 1u && b.gpu_steps == 1u && b.incomplete_steps == 1u);
++    CHECK(b.host_wall_ns == 4000u);
++    CHECK(b.host_stage_ns[size_t(Stage::Index)] == 2000u);
++    CHECK(b.host_gap_ns == 2000u);
++    CHECK(b.graph_captures == 0u && b.graph_replays == 0u);
++    CHECK(b.moe_route_api_dispatch == 0u && b.moe_shared_api_dispatch == 0u);
++    CHECK(prof.incomplete_steps() == 1u);
++    CHECK(prof.gpu_errors() == 1u);
++    CHECK(evs.sync_calls == 2u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_unfinished_stage_commit_is_controlled_failure() {
++    // An open stage aborts commit and its later destructor is inert across a new step.
++    enum class CommitStatus { Ok, Hip };
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0, 1000, 2000, 3000, 4000, 5000, 6000, 7000};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    std::optional<StageScope> stale;
++    {
++        StepScope bad(&prof, Phase::Prefill, 512, reinterpret_cast<void *>(0x5), 4);
++        stale.emplace(&prof, Stage::AttnMla, reinterpret_cast<void *>(0x5));
++        CHECK(prof.is_active_on_this_thread());
++        CHECK(commit_step(bad, Phase::Prefill, 512, 4, CommitStatus::Ok, CommitStatus::Hip) ==
++              CommitStatus::Hip);
++        CHECK(!prof.is_active_on_this_thread());
++        const BucketStats &badb = prof.bucket(Phase::Prefill, 512, 4);
++        CHECK(badb.host_steps == 0u && badb.gpu_steps == 0u);
++        CHECK(badb.gpu_unavailable == 1u && badb.incomplete_steps == 1u);
++        CHECK(prof.incomplete_steps() == 1u);
++        CHECK(prof.unfinished_scopes() == 1u && prof.stale_scopes() == 0u);
++        CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++        CHECK(prof.gpu_errors() == 0u);
++        CHECK(evs.sync_calls == 0u && evs.record_calls == 2u);
++
++        {
++            StepScope good(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0x6), 2);
++            { StageScope g(&prof, Stage::Index, reinterpret_cast<void *>(0x6)); }
++            const uint32_t rec_before_stale = evs.record_calls;
++            stale.reset();
++            CHECK(evs.record_calls == rec_before_stale);
++            CHECK(prof.stale_scopes() == 1u);
++            { StageScope g2(&prof, Stage::MoeRouted, reinterpret_cast<void *>(0x6)); }
++            CHECK(good.finish());
++        }
++        const BucketStats &goodb = prof.bucket(Phase::Decode, 8, 2);
++        CHECK(goodb.host_steps == 1u && goodb.gpu_steps == 1u);
++        CHECK(goodb.incomplete_steps == 0u && goodb.gpu_unavailable == 0u);
++        CHECK(goodb.host_wall_ns == 5000u);
++        CHECK(goodb.host_stage_ns[size_t(Stage::Index)] == 1000u);
++        CHECK(goodb.host_stage_ns[size_t(Stage::MoeRouted)] == 1000u);
++        CHECK(goodb.host_gap_ns == 3000u);
++        CHECK(prof.incomplete_steps() == 1u && prof.unfinished_scopes() == 1u);
++        CHECK(prof.stale_scopes() == 1u);
++        CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++        CHECK(evs.sync_calls == 1u && evs.record_calls == 8u);
++    }
++    {
++        FakeClock clk2;
++        clk2.ticks = {0, 1000, 2000, 3000};
++        StepProfiler p2;
++        CHECK(p2.init_host_only(&FakeClock::now, &clk2));
++        std::optional<StepScope> step;
++        std::optional<StageScope> abandoned;
++        step.emplace(&p2, Phase::Decode, 4, nullptr, 1);
++        abandoned.emplace(&p2, Stage::Norm, nullptr);
++        step.reset();
++        CHECK(p2.unfinished_scopes() == 1u && p2.stale_scopes() == 0u);
++        CHECK(clk2.calls == 2u);
++        abandoned.reset();
++        CHECK(p2.unfinished_scopes() == 1u && p2.stale_scopes() == 1u);
++        CHECK(clk2.calls == 2u);
++        CHECK(p2.bucket(Phase::Decode, 4, 1).host_steps == 0u);
++        p2.shutdown();
++    }
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_single_and_multi_run_index_attribution_equivalent() {
++    struct Result {
++        uint64_t attn_ns;
++        uint64_t index_ns;
++        uint64_t gap_ns;
++        double gpu_attn_ms;
++        double gpu_index_ms;
++        double gpu_gap_ms;
++    };
++    // Both runtime paths wrap key projection+norm+key RoPE and index queries in
++    // Stage::Index: single-run inside do_attention_layer and batched inside
++    // compress_batch. The identical scripted spans must attribute identically.
++    auto run = [](bool /*multi_run*/, Result &r) {
++        FakeClock clk;
++        FakeEventState evs;
++        clk.ticks = {0, 1'000'000, 2'000'000, 4'000'000, 5'000'000, 7'000'000, 10'000'000,
++                     12'000'000};
++        evs.gpu_deltas = {0.0, 1.0, 1.0, 2.0, 1.0, 2.0, 3.0, 2.0};
++        StepProfiler prof;
++        CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++        {
++            StepScope step(&prof, Phase::Prefill, 512, reinterpret_cast<void *>(0x5), 1);
++            {
++                StageScope attn(&prof, Stage::AttnMla, reinterpret_cast<void *>(0x5));
++                { StageScope key(&prof, Stage::Index, reinterpret_cast<void *>(0x5)); }
++                { StageScope queries(&prof, Stage::Index, reinterpret_cast<void *>(0x5)); }
++            }
++            CHECK(step.finish());
++        }
++        const BucketStats &b = prof.bucket(Phase::Prefill, 512, 1);
++        r = {b.host_stage_ns[size_t(Stage::AttnMla)],
++             b.host_stage_ns[size_t(Stage::Index)], b.host_gap_ns,
++             b.gpu_stage_ms[size_t(Stage::AttnMla)],
++             b.gpu_stage_ms[size_t(Stage::Index)], b.gpu_gap_ms};
++        prof.shutdown();
++        CHECK(evs.destroy_calls == evs.create_calls);
++    };
++    Result single{}, multi{};
++    run(false, single);
++    run(true, multi);
++    CHECK(single.attn_ns == 5'000'000ULL);
++    CHECK(single.index_ns == 4'000'000ULL);
++    CHECK(single.gap_ns == 3'000'000ULL);
++    CHECK_NEAR(single.gpu_attn_ms, 5.0, 1e-5);
++    CHECK_NEAR(single.gpu_index_ms, 4.0, 1e-5);
++    CHECK_NEAR(single.gpu_gap_ms, 3.0, 1e-5);
++    CHECK(multi.attn_ns == single.attn_ns);
++    CHECK(multi.index_ns == single.index_ns);
++    CHECK(multi.gap_ns == single.gap_ns);
++    CHECK_NEAR(multi.gpu_attn_ms, single.gpu_attn_ms, 1e-9);
++    CHECK_NEAR(multi.gpu_index_ms, single.gpu_index_ms, 1e-9);
++    CHECK_NEAR(multi.gpu_gap_ms, single.gpu_gap_ms, 1e-9);
++}
++
++void test_supported_ordered_prefill_overflow_rejects_sample() {
++    // Eight 128-row ordered prefill slots need at least 4,480 stage scopes.
++    FakeClock clk;
++    clk.ticks = {0};
++    StepProfiler prof;
++    CHECK(prof.init_host_only(&FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Prefill, 8192, nullptr, 8);
++        for (uint32_t i = 0; i < 4480u; ++i) {
++            StageScope s(&prof, Stage::MoeRouted);
++        }
++        CHECK(step.finish());
++    }
++    const BucketStats &rejected = prof.bucket(Phase::Prefill, 8192, 8);
++    CHECK(rejected.host_steps == 0u && rejected.gpu_steps == 0u);
++    CHECK(rejected.gpu_unavailable == 0u && rejected.incomplete_steps == 1u);
++    CHECK(prof.incomplete_steps() == 1u);
++    CHECK(prof.frame_overflows() == 4480u - kMaxFrames);
++    CHECK(prof.stack_overflows() == 0u && prof.gpu_pool_overflows() == 0u);
++    CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++    std::string rejected_out;
++    prof.emit_summary_to([&](const char *line) { rejected_out.append(line); }, 128, false);
++    CHECK(rejected_out.find("incomplete_steps=1") != std::string::npos);
++    CHECK(rejected_out.find("step_wall_ms") == std::string::npos);
++
++    clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000};
++    clk.idx = 0;
++    clk.last = 0;
++    {
++        StepScope step(&prof, Phase::Prefill, 8192, nullptr, 8);
++        { StageScope s(&prof, Stage::MoeRouted); }
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Prefill, 8192, 8);
++    CHECK(b.host_steps == 1u && b.incomplete_steps == 1u);
++    CHECK(b.host_wall_ns == 3'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::MoeRouted)] == 1'000'000ULL);
++    CHECK(b.host_gap_ns == 2'000'000ULL);
++    CHECK(prof.incomplete_steps() == 1u);
++    prof.shutdown();
++}
++
++void test_supported_dual_lane_overflow_rejects_sample() {
++    // Supported non-grouped dual-lane shape: 2 x 2,400 routed scopes alone.
++    struct IncreasingClock {
++        std::atomic<uint64_t> t{0};
++        static uint64_t now(void *ctx) noexcept {
++            return static_cast<IncreasingClock *>(ctx)->t.fetch_add(1000,
++                                                                    std::memory_order_relaxed);
++        }
++    };
++    IncreasingClock clk;
++    FakeEventState evs;
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &IncreasingClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Prefill, 8192, reinterpret_cast<void *>(0xA), 2);
++        auto lane = [&](void *stream) {
++            LaneScope attach(&prof);
++            for (uint32_t i = 0; i < 2400u; ++i) {
++                StageScope s(&prof, Stage::MoeRouted, stream);
++            }
++        };
++        std::thread a([&] { lane(reinterpret_cast<void *>(0xA)); });
++        std::thread b([&] { lane(reinterpret_cast<void *>(0xB)); });
++        a.join();
++        b.join();
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Prefill, 8192, 2);
++    CHECK(b.host_steps == 0u && b.gpu_steps == 0u);
++    CHECK(b.gpu_unavailable == 1u && b.incomplete_steps == 1u);
++    CHECK(prof.incomplete_steps() == 1u);
++    CHECK(prof.frame_overflows() == 4800u - kMaxFrames);
++    CHECK(prof.stack_overflows() == 0u);
++    CHECK(prof.gpu_pool_overflows() >= 1u);
++    CHECK(prof.gpu_errors() == 0u);
++    CHECK(evs.sync_calls == 0u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_event_pool_overflow_without_frame_overflow_rejects_sample() {
++    // Exactly kMaxFrames frames stay within the frame cap but exhaust the end-event pool.
++    FakeClock clk;
++    FakeEventState evs;
++    clk.ticks = {0};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    {
++        StepScope step(&prof, Phase::Prefill, 4096, reinterpret_cast<void *>(0x1), 1);
++        for (uint32_t i = 0; i < kMaxFrames; ++i) {
++            StageScope s(&prof, Stage::Norm, reinterpret_cast<void *>(0x1));
++        }
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Prefill, 4096, 1);
++    CHECK(b.host_steps == 0u && b.gpu_steps == 0u);
++    CHECK(b.gpu_unavailable == 1u && b.incomplete_steps == 1u);
++    CHECK(prof.incomplete_steps() == 1u);
++    CHECK(prof.frame_overflows() == 0u);
++    CHECK(prof.gpu_pool_overflows() >= 1u);
++    CHECK(evs.sync_calls == 0u);
++    CHECK(prof.gpu_errors() == 0u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_nested_overlapping_lanes_accounting() {
++    ScriptedAtomicClock clk;
++    clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000, 4'000'000, 6'000'000, 8'000'000, 10'000'000};
++    clk.count = 8;
++    FakeEventState evs;
++    evs.gpu_deltas = {0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &ScriptedAtomicClock::now, &clk));
++    Gate a_root_started, b_root_started, a_root_done;
++    {
++        StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0xA), 2);
++        std::thread ta([&] {
++            LaneScope attach(&prof);
++            {
++                StageScope root(&prof, Stage::AttnMla, reinterpret_cast<void *>(0xA));
++                {
++                    StageScope nested(&prof, Stage::Index, reinterpret_cast<void *>(0xA));
++                    a_root_started.signal();
++                    b_root_started.wait();
++                }
++            }
++            a_root_done.signal();
++        });
++        std::thread tb([&] {
++            LaneScope attach(&prof);
++            a_root_started.wait();
++            {
++                StageScope root(&prof, Stage::AttnMla, reinterpret_cast<void *>(0xB));
++                b_root_started.signal();
++                a_root_done.wait();
++            }
++        });
++        ta.join();
++        tb.join();
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 8, 2);
++    CHECK(b.host_steps == 1u && b.gpu_steps == 1u);
++    CHECK(b.incomplete_steps == 0u && b.gpu_unavailable == 0u);
++    CHECK(b.host_wall_ns == 10'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] == 8'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::Index)] == 2'000'000ULL);
++    CHECK(b.host_gap_ns == 3'000'000ULL);
++    CHECK(b.host_overlap_ns == 3'000'000ULL);
++    CHECK(b.host_stage_ns[size_t(Stage::AttnMla)] +
++              b.host_stage_ns[size_t(Stage::Index)] + b.host_gap_ns ==
++          b.host_wall_ns + b.host_overlap_ns);
++    CHECK_NEAR(b.gpu_wall_ms, 10.0, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::AttnMla)], 8.0, 1e-5);
++    CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::Index)], 2.0, 1e-5);
++    CHECK_NEAR(b.gpu_gap_ms, 3.0, 1e-5);
++    CHECK_NEAR(b.gpu_overlap_ms, 3.0, 1e-5);
++    CHECK(prof.host_neg_clamps() == 0u && prof.gpu_neg_clamps() == 0u);
++    CHECK(evs.sync_calls == 1u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_capture_records_graph_properties_and_unobservable_replay() {
++    FakeClock clk;
++    FakeEventState evs;
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    uint64_t captured_route = 0, captured_shared = 0;
++    {
++        StepScope step(&prof, Phase::Decode, 1, reinterpret_cast<void *>(0x1), 1);
++        {
++            CaptureSuppressGuard cap(&prof);
++            CHECK(cap.observable());
++            prof.note_graph_capture();
++            prof.note_moe_route_api_dispatch();
++            prof.note_moe_route_api_dispatch();
++            prof.note_moe_shared_api_dispatch();
++            { StageScope inner(&prof, Stage::Norm, reinterpret_cast<void *>(0x1)); }
++            captured_route = cap.route_api_dispatch();
++            captured_shared = cap.shared_api_dispatch();
++        }
++        CHECK(captured_route == 2u && captured_shared == 1u);
++        GraphProperties props{};
++        props.route_api_dispatch = captured_route;
++        props.shared_api_dispatch = captured_shared;
++        props.observable = true;
++        prof.note_graph_replay(props);
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 1, 1);
++    CHECK(b.host_steps == 1u && b.gpu_steps == 1u);
++    CHECK(b.graph_captures == 1u && b.graph_replays == 1u);
++    CHECK(b.moe_route_api_dispatch == 2u && b.moe_shared_api_dispatch == 1u);
++    CHECK(b.suppressed_frames == 1u && b.fusion_unobservable == 0u);
++
++    {
++        StepScope step(&prof, Phase::Decode, 2, reinterpret_cast<void *>(0x2), 1);
++        { StageScope inner(&prof, Stage::Norm, reinterpret_cast<void *>(0x2)); }
++        prof.note_graph_replay(GraphProperties{});
++        CHECK(step.finish());
++    }
++    const BucketStats &b2 = prof.bucket(Phase::Decode, 2, 1);
++    CHECK(b2.host_steps == 1u && b2.gpu_steps == 1u);
++    CHECK(b2.graph_replays == 1u);
++    CHECK(b2.moe_route_api_dispatch == 0u && b2.moe_shared_api_dispatch == 0u);
++    CHECK(b2.fusion_unobservable == 1u);
++
++    {
++        StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0x3), 1);
++        { StageScope inner(&prof, Stage::Norm, reinterpret_cast<void *>(0x3)); }
++        GraphProperties props{};
++        props.shared_api_dispatch = 1u;
++        props.observable = true;
++        prof.note_graph_replay(props);
++        CHECK(step.finish());
++    }
++    const BucketStats &b3 = prof.bucket(Phase::Decode, 8, 1);
++    CHECK(b3.graph_replays == 1u);
++    CHECK(b3.moe_route_api_dispatch == 0u && b3.moe_shared_api_dispatch == 1u);
++    CHECK(b3.fusion_unobservable == 0u);
++
++    std::string out;
++    prof.emit_summary_to([&](const char *line) { out.append(line); }, 128, true);
++    CHECK(out.find("fusion_unobservable=1") != std::string::npos);
++
++    StepProfiler idle;
++    CaptureSuppressGuard inactive(&idle);
++    CHECK(!inactive.observable());
++    CHECK(inactive.route_api_dispatch() == 0u && inactive.shared_api_dispatch() == 0u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_runtime_boundary_publication_after_cleanup_and_snapshot() {
++    // Both successful exits in engine.cpp: run_step (host) and run_worker.
++    for (int rank = 0; rank < 2; ++rank) {
++        auto run = [&](bool forward_ok, bool image_ok, bool snapshot_ok) {
++            FakeClock clk;
++            FakeEventState evs;
++            clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000};
++            evs.gpu_deltas = {0.0, 0.5, 1.0, 0.5};
++            StepProfiler prof;
++            CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++            bool ok = false;
++            {
++                StepScope step(&prof, Phase::Prefill, 512, reinterpret_cast<void *>(0x7), 2);
++                {
++                    StageScope s(&prof, Stage::MoeRouted, reinterpret_cast<void *>(0x7));
++                }
++                prof.note_graph_capture();
++                prof.note_moe_route_api_dispatch();
++                prof.note_moe_shared_api_dispatch();
++                if (forward_ok) {
++                    ok = seal_step(step, Phase::Prefill, 512, 2, true, false);
++                }
++                CHECK(prof.has_pending_publication() == ok);
++            }
++            if (ok) ok = image_ok;
++            if (ok) ok = snapshot_ok;
++            finish_publication(&prof, ok);
++            const BucketStats &b = prof.bucket(Phase::Prefill, 512, 2);
++            if (forward_ok && image_ok && snapshot_ok) {
++                CHECK(b.host_steps == 1u && b.gpu_steps == 1u);
++                CHECK(b.incomplete_steps == 0u && b.gpu_unavailable == 0u);
++                CHECK(b.host_wall_ns == 3'000'000ULL);
++                CHECK(b.host_stage_ns[size_t(Stage::MoeRouted)] == 1'000'000ULL);
++                CHECK(b.host_gap_ns == 2'000'000ULL);
++                CHECK_NEAR(b.gpu_wall_ms, 2.0, 1e-5);
++                CHECK_NEAR(b.gpu_stage_ms[size_t(Stage::MoeRouted)], 1.0, 1e-5);
++                CHECK_NEAR(b.gpu_gap_ms, 1.0, 1e-5);
++                CHECK(b.graph_captures == 1u && b.graph_replays == 0u);
++                CHECK(b.moe_route_api_dispatch == 1u && b.moe_shared_api_dispatch == 1u);
++                CHECK(b.gpu_graph_captures == 1u);
++                CHECK(b.gpu_moe_route_api_dispatch == 1u);
++                CHECK(b.gpu_moe_shared_api_dispatch == 1u);
++                CHECK(evs.sync_calls == 1u);
++            } else if (forward_ok) {
++                CHECK(b.host_steps == 0u && b.gpu_steps == 0u);
++                CHECK(b.incomplete_steps == 0u && b.gpu_unavailable == 0u);
++                CHECK(b.graph_captures == 0u && b.graph_replays == 0u);
++                CHECK(b.moe_route_api_dispatch == 0u && b.moe_shared_api_dispatch == 0u);
++                CHECK(b.gpu_graph_captures == 0u && b.gpu_moe_route_api_dispatch == 0u);
++                CHECK(evs.sync_calls == 1u); // finalized, but cleanup/snapshot failed
++            } else {
++                CHECK(b.host_steps == 0u && b.gpu_steps == 0u);
++                CHECK(b.incomplete_steps == 0u && b.gpu_unavailable == 0u);
++                CHECK(evs.sync_calls == 0u);
++            }
++            CHECK(!prof.has_pending_publication());
++            prof.shutdown();
++            CHECK(evs.destroy_calls == evs.create_calls);
++        };
++        run(false, true, true);
++        run(true, false, true);
++        run(true, true, false);
++        run(true, true, true);
++        {
++            // End-event sync failure rejects both clocks and never stages a sample.
++            FakeClock clk;
++            FakeEventState evs;
++            clk.ticks = {0, 1'000'000, 2'000'000, 3'000'000};
++            evs.fail_sync = true;
++            StepProfiler prof;
++            CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++            bool sealed = true;
++            {
++                StepScope step(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0x8), 1);
++                sealed = seal_step(step, Phase::Decode, 8, 1, true, false);
++            }
++            CHECK(!sealed && !prof.has_pending_publication());
++            finish_publication(&prof, sealed);
++            const BucketStats &b = prof.bucket(Phase::Decode, 8, 1);
++            CHECK(b.host_steps == 0u && b.gpu_steps == 0u);
++            CHECK(b.gpu_unavailable == 1u && b.incomplete_steps == 1u);
++            CHECK(prof.incomplete_steps() == 1u && prof.gpu_errors() == 1u);
++            CHECK(evs.sync_calls == 1u);
++            prof.shutdown();
++            CHECK(evs.destroy_calls == evs.create_calls);
++        }
++    }
++}
++
++void test_stale_capture_guard_rejected_and_generation_isolated() {
++    FakeClock clk;
++    FakeEventState evs;
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    std::optional<CaptureSuppressGuard> old_guard;
++    {
++        StepScope bad(&prof, Phase::Decode, 1, reinterpret_cast<void *>(0x1), 1);
++        old_guard.emplace(&prof);
++        prof.note_graph_capture();
++        prof.note_moe_shared_api_dispatch();
++        CHECK(old_guard->observable());
++        CHECK(!bad.finish()); // unfinished capture guard rejects the sample
++        const BucketStats &bb = prof.bucket(Phase::Decode, 1, 1);
++        CHECK(bb.host_steps == 0u && bb.gpu_steps == 0u);
++        CHECK(bb.incomplete_steps == 1u && bb.gpu_unavailable == 1u);
++        CHECK(prof.unfinished_scopes() == 1u && prof.stale_scopes() == 0u);
++        CHECK(!prof.is_active_on_this_thread());
++    }
++    bool step_ok = false;
++    auto capture_replay = [&](uint32_t m) {
++        StepScope good(&prof, Phase::Decode, m, reinterpret_cast<void *>(0x2), 1);
++        const uint32_t rec_before = evs.record_calls;
++        uint64_t captured_route = 0, captured_shared = 0;
++        {
++            CaptureSuppressGuard cap(&prof);
++            if (old_guard) {
++                old_guard.reset(); // stale guard must not clear the new capture depth
++                CHECK(prof.stale_scopes() == 1u);
++            }
++            StageScope suppressed(&prof, Stage::Norm, reinterpret_cast<void *>(0x2));
++            prof.note_graph_capture();
++            prof.note_moe_shared_api_dispatch();
++            captured_route = cap.route_api_dispatch();
++            captured_shared = cap.shared_api_dispatch();
++            CHECK(evs.record_calls == rec_before);
++        }
++        CHECK(captured_route == 0u && captured_shared == 1u);
++        CHECK(evs.record_calls == rec_before); // suppressed stage recorded no events
++        GraphProperties props{};
++        props.shared_api_dispatch = captured_shared;
++        props.observable = true;
++        prof.note_graph_replay(props);
++        step_ok = good.finish();
++    };
++    capture_replay(2);
++    CHECK(step_ok);
++    capture_replay(2);
++    CHECK(step_ok);
++    const BucketStats &b = prof.bucket(Phase::Decode, 2, 1);
++    CHECK(b.host_steps == 2u && b.gpu_steps == 2u);
++    CHECK(b.suppressed_frames == 2u);
++    CHECK(b.graph_captures == 2u && b.graph_replays == 2u);
++    CHECK(b.moe_shared_api_dispatch == 2u);
++    CHECK(b.moe_route_api_dispatch == 0u);
++    CHECK(b.gpu_moe_shared_api_dispatch == 2u);
++    CHECK(prof.unfinished_scopes() == 1u && prof.stale_scopes() == 1u);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++void test_stale_step_scope_generation_isolated_across_shutdown() {
++    FakeClock clk;
++    FakeEventState evs;
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    std::optional<StepScope> old;
++    old.emplace(&prof, Phase::Prefill, 512, reinterpret_cast<void *>(0x5), 4);
++    { StageScope s(&prof, Stage::AttnMla, reinterpret_cast<void *>(0x5)); }
++    prof.shutdown();
++    FakeClock clk2;
++    FakeEventState evs2;
++    evs2.gpu_deltas.assign(8, 0.001);
++    CHECK(prof.init(evs2.ops(), &FakeClock::now, &clk2));
++    {
++        StepScope fresh(&prof, Phase::Decode, 8, reinterpret_cast<void *>(0x6), 2);
++        { StageScope s(&prof, Stage::Index, reinterpret_cast<void *>(0x6)); }
++        const uint32_t sync_before = evs2.sync_calls;
++        old->set_bucket(Phase::Prefill, 512, 4);
++        CHECK(!old->finish()); // stale scope cannot finish the new generation
++        CHECK(evs2.sync_calls == sync_before);
++        CHECK(prof.stale_scopes() == 1u);
++        CHECK(prof.is_active_on_this_thread());
++        CHECK(fresh.finish());
++    }
++    const BucketStats &dec = prof.bucket(Phase::Decode, 8, 2);
++    const BucketStats &pre = prof.bucket(Phase::Prefill, 512, 4);
++    CHECK(dec.host_steps == 1u && dec.gpu_steps == 1u);
++    CHECK(pre.host_steps == 0u && pre.gpu_steps == 0u && pre.incomplete_steps == 0u);
++    old.reset();
++    CHECK(prof.stale_scopes() == 1u);
++    prof.shutdown();
++    CHECK(evs2.destroy_calls == evs2.create_calls);
++
++    CHECK(prof.init(evs2.ops(), &FakeClock::now, &clk2));
++    std::optional<StepScope> old2;
++    old2.emplace(&prof, Phase::Prefill, 256, nullptr, 4);
++    prof.shutdown();
++    CHECK(prof.init_host_only(&FakeClock::now, &clk2));
++    {
++        StepScope fresh2(&prof, Phase::Decode, 4, nullptr, 1);
++        { StageScope s(&prof, Stage::Norm, nullptr); }
++        old2.reset(); // stale destructor must not abort the live step
++        CHECK(prof.is_active_on_this_thread());
++        CHECK(fresh2.finish());
++    }
++    CHECK(prof.bucket(Phase::Decode, 4, 1).host_steps == 1u);
++    CHECK(prof.bucket(Phase::Prefill, 256, 4).host_steps == 0u);
++    CHECK(prof.stale_scopes() == 1u);
++    prof.shutdown();
++    CHECK(evs2.destroy_calls == evs2.create_calls);
++}
++
++void test_gpu_summary_counters_follow_gpu_denominator() {
++    FakeClock clk;
++    FakeEventState evs;
++    evs.gpu_deltas = {0.0, 1.0, 0.0, 1.0};
++    StepProfiler prof;
++    CHECK(prof.init(evs.ops(), &FakeClock::now, &clk));
++    GraphProperties props{};
++    props.route_api_dispatch = 1u;
++    props.shared_api_dispatch = 1u;
++    props.observable = true;
++    {
++        StepScope step(&prof, Phase::Decode, 4, reinterpret_cast<void *>(0x4), 2);
++        prof.note_graph_replay(props);
++        CHECK(step.finish());
++    }
++    evs.fail_elapsed = true;
++    {
++        StepScope step(&prof, Phase::Decode, 4, reinterpret_cast<void *>(0x4), 2);
++        prof.note_graph_replay(props);
++        CHECK(step.finish());
++    }
++    const BucketStats &b = prof.bucket(Phase::Decode, 4, 2);
++    CHECK(b.host_steps == 2u && b.gpu_steps == 1u && b.gpu_unavailable == 1u);
++    CHECK(b.graph_replays == 2u && b.graph_captures == 0u);
++    CHECK(b.moe_route_api_dispatch == 2u && b.moe_shared_api_dispatch == 2u);
++    CHECK(b.gpu_graph_replays == 1u && b.gpu_graph_captures == 0u);
++    CHECK(b.gpu_moe_route_api_dispatch == 1u);
++    CHECK(b.gpu_moe_shared_api_dispatch == 1u);
++    std::string out;
++    prof.emit_summary_to([&](const char *line) { out.append(line); }, 128, true);
++    CHECK(out.find("n=2 clock=host") != std::string::npos);
++    const size_t hpos = out.find("clock=host");
++    const size_t gpos = out.find("clock=gpu");
++    CHECK(hpos != std::string::npos && gpos != std::string::npos && gpos > hpos);
++    const std::string host_line = out.substr(hpos, gpos - hpos);
++    const std::string gpu_line = out.substr(gpos);
++    CHECK(host_line.find("replays=2 route_api_dispatch=2 shared_api_dispatch=2") !=
++          std::string::npos);
++    CHECK(out.find("n=1 clock=gpu") != std::string::npos);
++    CHECK(gpu_line.find("replays=1 route_api_dispatch=1 shared_api_dispatch=1") !=
++          std::string::npos);
++    CHECK(gpu_line.find("replays=2") == std::string::npos);
++    prof.shutdown();
++    CHECK(evs.destroy_calls == evs.create_calls);
++}
++
++} // namespace
++
++int main() {
++    run_test("env_parser_strict", test_env_parser_strict);
++    run_test("disabled_zero_overhead", test_disabled_zero_overhead);
++    run_test("bucket_mapping_and_phase", test_bucket_mapping_and_phase);
++    run_test("nested_stack_exclusive_host_and_gpu", test_nested_stack_exclusive_host_and_gpu);
++    run_test("mixed_phase_sampling_target_graph_and_set_bucket",
++             test_mixed_phase_sampling_target_graph_and_set_bucket);
++    run_test("exact_formatting_and_interval_emission", test_exact_formatting_and_interval_emission);
++    run_test("overflow_clamping_and_error_safety", test_overflow_clamping_and_error_safety);
++    run_test("capture_suppress_guard", test_capture_suppress_guard);
++    run_test("worker_thread_isolation_and_lane_attach", test_worker_thread_isolation_and_lane_attach);
++    run_test("concurrent_lane_frames", test_concurrent_lane_frames);
++    run_test("multi_bucket_and_409647_prefill", test_multi_bucket_and_409647_prefill);
++    run_test("union_overlap_reports_missing_time", test_union_overlap_reports_missing_time);
++    run_test("dual_prefill_stage_multiplicity_fits_pool",
++             test_dual_prefill_stage_multiplicity_fits_pool);
++    run_test("capture_suppresses_execution_counters",
++             test_capture_suppresses_execution_counters);
++    run_test("device_wait_separate_from_collectives",
++             test_device_wait_separate_from_collectives);
++    run_test("runtime_commit_propagates_sync_failure",
++             test_runtime_commit_propagates_sync_failure);
++    run_test("failed_sync_rejects_host_and_clears_pending",
++             test_failed_sync_rejects_host_and_clears_pending);
++    run_test("unfinished_stage_commit_is_controlled_failure",
++             test_unfinished_stage_commit_is_controlled_failure);
++    run_test("single_and_multi_run_index_attribution_equivalent",
++             test_single_and_multi_run_index_attribution_equivalent);
++    run_test("supported_ordered_prefill_overflow_rejects_sample",
++             test_supported_ordered_prefill_overflow_rejects_sample);
++    run_test("supported_dual_lane_overflow_rejects_sample",
++             test_supported_dual_lane_overflow_rejects_sample);
++    run_test("event_pool_overflow_without_frame_overflow_rejects_sample",
++             test_event_pool_overflow_without_frame_overflow_rejects_sample);
++    run_test("nested_overlapping_lanes_accounting",
++             test_nested_overlapping_lanes_accounting);
++    run_test("capture_records_graph_properties_and_unobservable_replay",
++             test_capture_records_graph_properties_and_unobservable_replay);
++    run_test("runtime_boundary_publication_after_cleanup_and_snapshot",
++             test_runtime_boundary_publication_after_cleanup_and_snapshot);
++    run_test("stale_capture_guard_rejected_and_generation_isolated",
++             test_stale_capture_guard_rejected_and_generation_isolated);
++    run_test("stale_step_scope_generation_isolated_across_shutdown",
++             test_stale_step_scope_generation_isolated_across_shutdown);
++    run_test("gpu_summary_counters_follow_gpu_denominator",
++             test_gpu_summary_counters_follow_gpu_denominator);
++    std::fprintf(stdout, "SUMMARY: %d run, %d failed\n", g_tests_run, g_tests_failed);
++    return g_tests_failed == 0 ? 0 : 1;
++}

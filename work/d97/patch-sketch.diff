@@ -1,0 +1,236 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -493,6 +493,15 @@
+ constexpr size_t kPrefixDraftOffset = kSpecSnapWinBytes+kSpecSnapCompBytes;
+ constexpr size_t kPrefixMtpBytes = size_t(kMtpStages)*kWindow*kKVDim*2;
+ constexpr size_t kDflyWindowBytes = size_t(3)*kWindow*kKVDim*sizeof(uint16_t);
+ constexpr size_t kPrefixDflyWindow = kPrefixDraftOffset + kHidden*2 + 3*kIndexTopK*4;
+ constexpr size_t kPrefixDflyBytes = kPrefixDflyWindow - kPrefixDraftOffset + kDflyWindowBytes;
++inline size_t prefix_mtp_offset(bool ext) {
++    return ext ? (kPrefixDflyWindow + kDflyWindowBytes) : kPrefixDraftOffset;
++}
++constexpr size_t prefix_bytes(bool ext, bool mtp) {
++    const size_t base = ext ? (kPrefixDflyWindow + kDflyWindowBytes) : kPrefixDraftOffset;
++    return base + (mtp ? kPrefixMtpBytes : 0);
++}
+ constexpr size_t prefix_bytes(bool dfly) {
+-    return kPrefixDraftOffset + (dfly ? kPrefixDflyBytes : kPrefixMtpBytes);
++    return prefix_bytes(dfly, !dfly);
+ }
+@@ -1048,6 +1057,9 @@
+     TensorRef embed, head, norm, markov_embed, markov_head, mtp_main_proj, mtp_main_proj_scale,
+         mtp_main_norm, mtp_norm, confidence_proj;
++    bool mtp_loaded() const {
++        return layers.size() >= size_t(kLayers + kMtpLayers) && mtp_main_proj.ptr;
++    }
+@@ -1450,6 +1462,7 @@
+     uint16_t *main_hidden = nullptr; /* [kMaxRows*15360] bf16 */
++    uint16_t *mtp_hidden = nullptr;  /* [kMaxRows*kMtpLayers*kHidden] when MTP+ext */
+     uint16_t *img_embed = nullptr; /* broadcast aligner output [1024*5120] */
+@@ -1527,6 +1540,7 @@
+     uint32_t dspine2_k = kDspine2Block;
+     float dspine2_min_cum_prob = 0.30f;
+     bool dspine2_batch_save = false;
++    bool mtp_beside_external = false; /* opt-in one-source selector; never mixed Q */
+     uint32_t spec_max_active = 3, spec_multi_k = 2;
+--- a/runtime/src/loader.cpp
++++ b/runtime/src/loader.cpp
+@@ -1740,8 +1740,11 @@
+     w.head_rows = w.head.rows;
+     w.head_off = w.head.row_off;
+-    w.layers.resize(w.has_ext_draft() ? kLayers : kLayers + kMtpLayers);
++    const std::string mpfx = w.has_ext_draft() ? "target_mtp." : "";
++    const bool mtp_present =
++        w.tensors.find(mpfx + "mtp.0.main_proj.weight") != w.tensors.end();
++    w.layers.resize(size_t(kLayers) + (mtp_present ? kMtpLayers : 0));
+     for (int l = 0; l < int(w.layers.size()); ++l) {
+         auto &L = w.layers[l];
+         bool text = l < kLayers;
+-        std::string p = text ? ("layers." + std::to_string(l) + ".") : ("mtp." + std::to_string(l - kLayers) + ".");
++        std::string p = text ? ("layers." + std::to_string(l) + ".")
++                             : (mpfx + "mtp." + std::to_string(l - kLayers) + ".");
+@@ -1902,17 +1905,17 @@
+-    if (auto *r = opt("mtp.0.main_proj.weight")) {
++    if (auto *r = opt(mpfx + "mtp.0.main_proj.weight")) {
+         w.mtp_main_proj = *r;
+-        TensorRef *s = get("mtp.0.main_proj.scale");
++        TensorRef *s = get(mpfx + "mtp.0.main_proj.scale");
+         if (!s) return HM_ENGINE_E_LOAD;
+         w.mtp_main_proj_scale = *s;
+-        w.mtp_main_norm = *get("mtp.0.main_norm.weight");
++        w.mtp_main_norm = *get(mpfx + "mtp.0.main_norm.weight");
+     }
+-    if (auto *r = opt("mtp.2.markov_head.embed.weight")) {
++    if (auto *r = opt(mpfx + "mtp.2.markov_head.embed.weight")) {
+         w.markov_embed = *r;
+-        w.markov_head = *get("mtp.2.markov_head.head.weight");
+-        w.confidence_proj = *get("mtp.2.confidence_head.proj.weight");
+-        w.mtp_norm = *get("mtp.2.norm.weight");
++        w.markov_head = *get(mpfx + "mtp.2.markov_head.head.weight");
++        w.confidence_proj = *get(mpfx + "mtp.2.confidence_head.proj.weight");
++        w.mtp_norm = *get(mpfx + "mtp.2.norm.weight");
+         if (!ok) return HM_ENGINE_E_LOAD;
+     }
+@@ -2056,8 +2059,6 @@
+-        std::erase_if(idx.tensors, [](const auto &t) { return t.section == HM_HMIDX_SECTION_MTP; });
+-        idx.section_sizes[HM_HMIDX_SECTION_MTP] = 0;
+         idx.section_sizes[draft_sec] = draft.section_sizes[draft_sec];
+@@ -2239,7 +2240,10 @@
+         if (!extra[t.section >= 3].bind(t,src,dev[t.section]+t.dest_off,raw,tr,allow_u2_for(t)))
+             return load_fail(e,out,HM_ENGINE_LOAD,4,t.section,i);
+-        if (!w.tensors.emplace(t.name, tr).second)
++        /* Target MTP shares the mtp.* names with DSpine2; namespace only the
++         * target section when an external drafter is loaded. */
++        const std::string key = index && t.section == HM_HMIDX_SECTION_MTP
++                                    ? std::string("target_mtp.") + t.name : t.name;
++        if (!w.tensors.emplace(key, tr).second)
+             return load_fail(e, out, HM_ENGINE_E_LOAD, 4, t.section, i);
+--- a/runtime/src/workspace.cpp
++++ b/runtime/src/workspace.cpp
+@@ -20,2 +20,3 @@
+     const bool ext = dfly || dspine2;
++    const bool mtp = e.w.layers.size() >= size_t(kLayers + kMtpLayers);
+@@ -62,2 +63,4 @@
+     region(&Engine::main_hidden,
+            dfly ? 0 : rows * (dspine2 ? kDspine2AuxLayers : kMtpLayers) * kHidden * 2);
++    /* MTP hidden taps must not alias DSpine2's 4-layer main_hidden stride. */
++    region(&Engine::mtp_hidden, (ext && mtp) ? rows * kMtpLayers * kHidden * 2 : 0);
+@@ -118,1 +121,1 @@
+-    region(&Engine::mtp_ring,ext ? 0 : size_t(kMaxSeqSlots)*kMtpStages*kWindow*kKVDim*2);
++    region(&Engine::mtp_ring,(ext && !mtp) ? 0 : size_t(kMaxSeqSlots)*kMtpStages*kWindow*kKVDim*2);
+@@ -146,1 +149,1 @@
+-    region(&Engine::prefix_storage,kPrefixSlots*prefix_bytes(ext));
++    region(&Engine::prefix_storage,kPrefixSlots*prefix_bytes(ext,mtp));
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -1890,8 +1890,13 @@
+             if (!ffn) {
+                 if (w.dspine2 && (layer == 21 || layer >= 37)) {
+                     unsigned aux_slot = layer == 21 ? 0u : unsigned(layer - 36);
+                     ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kDspine2AuxLayers * kHidden,
+                                  aux_slot * kHidden, kDspine2AuxLayers * kHidden);
+-                } else if (!w.has_ext_draft() && layer >= 37) {
+-                    ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kMtpLayers * kHidden,
++                }
++                if (w.mtp_loaded() && layer >= 37) {
++                    uint16_t *taps = e.mtp_hidden ? e.mtp_hidden : e.main_hidden;
++                    ops::hc_mean(cur, n, taps + size_t(base) * kMtpLayers * kHidden,
+                                  unsigned(layer - 37) * kHidden, kMtpLayers * kHidden);
+                 }
+             }
+@@ -2990,2 +2995,2 @@
+-    if (!plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill) && rows > 0) {
++    if (!plan.spec_verify && e.w.mtp_loaded() && (spec_any || cache_prefill) && rows > 0) {
+@@ -3004,2 +3009,2 @@
+-    if (plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill)) {
++    if (plan.spec_verify && e.w.mtp_loaded() && (spec_any || cache_prefill)) {
+@@ -3288,2 +3293,2 @@
+-            } else if (!multi && !e.w.has_ext_draft() && spec_any) {
++            }
++            if (!multi && e.w.mtp_loaded() && spec_any) {
+                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
+@@ -3317,2 +3322,2 @@
+-        if (multi && !e.w.has_ext_draft() && spec_any) {
++        if (multi && e.w.mtp_loaded() && spec_any) {
+             st = mtp_seed(e,rows,row_seqslot,0,true);
+--- a/runtime/src/spec.cpp
++++ b/runtime/src/spec.cpp
+@@ -250,4 +250,4 @@
+ hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
+                             uint32_t first, bool committed_only) {
+-    if (e.w.layers.size() < kLayers + kMtpLayers || !e.w.mtp_main_proj.ptr) return HM_ENGINE_OK;
++    if (!e.w.mtp_loaded()) return HM_ENGINE_OK;
+     if (rows == 0) return HM_ENGINE_OK;
+@@ -260,2 +260,3 @@
+-        ops::slice_cols_bf16(e.main_hidden + size_t(r0) * (kMtpLayers * kHidden), cnt,
++        const uint16_t *taps = e.mtp_hidden ? e.mtp_hidden : e.main_hidden;
++        ops::slice_cols_bf16(taps + size_t(r0) * (kMtpLayers * kHidden), cnt,
+                              kMtpLayers * kHidden, mp.col_off, mp.cols, e.ffn_out_x);
+@@ -311,1 +312,2 @@
+-                        auto *dst = e.prefix_data(id)+kPrefixDraftOffset+size_t(s)*bytes;
++                        auto *dst = e.prefix_data(id) +
++                                    prefix_mtp_offset(e.w.has_ext_draft()) + size_t(s)*bytes;
+@@ -355,1 +357,1 @@
+-    if (e.w.layers.size() < kLayers+kMtpLayers || !e.w.mtp_main_proj.ptr) return HM_ENGINE_E_INVALID;
++    if (!e.w.mtp_loaded()) return HM_ENGINE_E_INVALID;
+@@ -1178,2 +1180,4 @@
+-        unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k),
+-                               e.w.dfly ? kDflyRows-1 : (e.w.dspine2 ? e.dspine2_k : e.dspark_k)});
++        unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k),
++                               (e.mtp_beside_external && e.w.mtp_loaded()) ? e.dspark_k :
++                               (e.w.dfly ? kDflyRows-1 : (e.w.dspine2 ? e.dspine2_k : e.dspark_k))});
+@@ -1214,1 +1218,1 @@
+-    if (e.w.dspine2) {
++    if (e.w.dspine2 && !(e.mtp_beside_external && e.w.mtp_loaded())) {
+@@ -1328,1 +1332,1 @@
+-            const bool count_ok = e.w.dspine2
++            const bool count_ok = (e.w.dspine2 && !(e.mtp_beside_external && e.w.mtp_loaded()))
+@@ -1433,1 +1437,1 @@
+-    if (e.w.dspine2) {
++    if (e.w.dspine2 && !(e.mtp_beside_external && e.w.mtp_loaded())) {
+@@ -1476,1 +1480,1 @@
+-    if (e.w.dspine2) {
++    if (e.w.dspine2 && !(e.mtp_beside_external && e.w.mtp_loaded())) {
+@@ -1485,1 +1489,1 @@
+-    if (!e.w.dfly) {
++    if (!e.w.dfly || (e.mtp_beside_external && e.w.mtp_loaded())) {
+@@ -1518,1 +1522,1 @@
+-    return HM_ENGINE_OK;
++    return HM_ENGINE_OK; /* one source per sequence; sampled Q never mixed */
+--- a/runtime/src/prefix.cpp
++++ b/runtime/src/prefix.cpp
+@@ -341,1 +341,1 @@
+-    const size_t prefix_stride = prefix_bytes(e.weights().has_ext_draft());
++    const size_t prefix_stride = prefix_bytes(e.weights().has_ext_draft(), e.weights().mtp_loaded());
+@@ -510,2 +510,4 @@
+             if (e.main_hidden && !dfly)
+                 zero_dev(e.main_hidden, (dspine2 ? kDspine2AuxLayers : kMtpLayers) *
+                          rows * kHidden * 2);
++            if (e.mtp_hidden)
++                zero_dev(e.mtp_hidden, size_t(kMtpLayers) * rows * kHidden * 2);
+@@ -791,9 +793,11 @@
+     if (e.w.has_ext_draft()) {
+         if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||
+             !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||
+             !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))
+             return HM_ENGINE_E_HIP;
+         s.dfly_prev_pos = s.processed-1;
+         s.dfly_prev_valid = true;
+-    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {
++    }
++    if (e.w.mtp_loaded() &&
++        !copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes,
++              prefix_mtp_offset(e.w.has_ext_draft()), kPrefixMtpBytes)) {
+         return HM_ENGINE_E_HIP;
+     }
+--- a/runtime/src/snapshot.cpp
++++ b/runtime/src/snapshot.cpp
+@@ -140,1 +140,2 @@
+-    base.flags = (e.w.dfly ? 1u : e.w.dspine2 ? 8u : 4u) | (e.yoco_skip ? 2u : 0u);
++    base.flags = (e.w.dfly ? 1u : e.w.dspine2 ? 8u : 4u) |
++                 ((e.w.has_ext_draft() && e.w.mtp_loaded()) ? 16u : 0u) |
++                 (e.yoco_skip ? 2u : 0u);
+@@ -149,1 +150,1 @@
+-    base.prefix_state_bytes = prefix_bytes(e.w.has_ext_draft());
++    base.prefix_state_bytes = prefix_bytes(e.w.has_ext_draft(), e.w.mtp_loaded());
+@@ -380,1 +381,1 @@
+-              prefix_stride(prefix_bytes(engine.weights().has_ext_draft())),
++              prefix_stride(prefix_bytes(engine.weights().has_ext_draft(), engine.weights().mtp_loaded())),
+--- a/runtime/src/engine.cpp
++++ b/runtime/src/engine.cpp
+@@ -1170,1 +1170,2 @@
+-    uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
++    uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1, mtp_beside = 0;
+@@ -1183,1 +1184,2 @@
+-        !number("HALOMESH_BATCH_SPEC_ADAPTIVE", adaptive, 0, 1) ||
++        !number("HALOMESH_BATCH_SPEC_ADAPTIVE", adaptive, 0, 1) ||
++        !number("HALOMESH_MTP_BESIDE", mtp_beside, 0, 1) ||
+@@ -1208,1 +1210,2 @@
+     e.pingpong = ping;
++    e.mtp_beside_external = mtp_beside != 0;
+@@ -1223,1 +1226,2 @@
+     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
++           (uint32_t(e.mtp_beside_external) << 4) |
+@@ -1240,1 +1244,2 @@
+                          e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
++                         uint32_t(e.mtp_beside_external),

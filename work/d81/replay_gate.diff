@@ -1,0 +1,197 @@
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/d63/replay_gate.py	2026-12-30 08:10:03.672464287 +0000
++++ /tmp/hm-delivery-study.CoKUaGGX/review/cycle/f06/replay_gate.py	2026-12-30 08:36:32.122529679 +0000
+@@ -524,7 +524,50 @@
+     return {**controls, "seed": seed, "max_tokens": max_tokens}
+ 
+ 
+-def _effective_support(logprobs, sampling, probabilities=None):
++def _scaled_exact(value):
++    # Nonzero doubles are m*2^(e-53) with m an integer in [2**52, 2**53).
++    mantissa, exponent = math.frexp(value)
++    return int(mantissa * _MANTISSA_SCALE), exponent - 53
++
++
++def _min_p_limit(min_p, max_probability):
++    # Exact (mantissa, exponent) of min_p * max_probability on the binary64
++    # values themselves: no rounded log sum and no rounded product.
++    scale, scale_exponent = _scaled_exact(min_p)
++    peak, peak_exponent = _scaled_exact(max_probability)
++    return scale * peak, scale_exponent + peak_exponent
++
++
++def _at_least(probability, limit, limit_exponent):
++    # Exact decision of probability >= limit * 2 ** limit_exponent.
++    mantissa, exponent = _scaled_exact(probability)
++    if exponent >= limit_exponent:
++        return (mantissa << (exponent - limit_exponent)) >= limit
++    return mantissa >= (limit << (limit_exponent - exponent))
++
++
++def _min_p_filter(probabilities, support, min_p):
++    # Keep p >= min_p * max(p), decided exactly. The rounded product t bounds
++    # the exact limit strictly inside (nextafter(t, -inf), nextafter(t, +inf)),
++    # so only a probability equal to t can be ambiguous and only that case
++    # needs the exact integer comparison.
++    peak = max(probabilities)
++    limit = min_p * peak
++    mantissa, exponent = _min_p_limit(min_p, peak)
++    return {
++        index
++        for index in support
++        if probabilities[index] > limit
++        or (
++            probabilities[index] == limit
++            and _at_least(probabilities[index], mantissa, exponent)
++        )
++    }
++
++
++def _effective_support(logprobs, sampling, probabilities):
++    # logprobs are the recorded values and are used only for ordering;
++    # probabilities are the finite normalized mass used for every threshold.
+     if sampling["temperature"] == 0.0:
+         best = max(logprobs)
+         return {min(i for i, value in enumerate(logprobs) if value == best)}
+@@ -538,8 +581,6 @@
+     if top_k > 0:
+         support &= set(order[:top_k])
+     if top_p < 1.0:
+-        if probabilities is None:
+-            probabilities = [math.exp(value) for value in logprobs]
+         # Nonzero doubles are m*2^(e-53); scaling by 2^(53-min_exp) makes
+         # prefix and full mass exact integers for comparison without epsilon.
+         min_exp = None
+@@ -571,12 +612,11 @@
+                 break
+         support &= selected
+     if min_p > 0.0:
+-        threshold = max(logprobs) + math.log(min_p)
+-        support = {index for index in support if logprobs[index] >= threshold}
++        support = _min_p_filter(probabilities, support, min_p)
+     return support
+ 
+ 
+-def _validate_selection(logprobs, emitted, sampling):
++def _validate_selection(logprobs, emitted, sampling, shift):
+     if sampling["temperature"] == 0.0:
+         if logprobs[emitted] != max(logprobs):
+             _fail("greedy_selection_mismatch")
+@@ -587,7 +627,8 @@
+         and sampling["min_p"] == 0.0
+     ):
+         return
+-    if emitted not in _effective_support(logprobs, sampling):
++    probabilities = [math.exp(lp - shift) for lp in logprobs]
++    if emitted not in _effective_support(logprobs, sampling, probabilities):
+         _fail("sampled_selection_outside_support")
+ 
+ 
+@@ -615,6 +656,7 @@
+         _fail("incomplete_logprobs")
+     base_offset = len(prompt_tokens)
+     values = array("d")
++    shifts = array("d")
+     for completion_index, item in enumerate(positions_raw):
+         position = _keys(item, ("prefix_offset", "logprobs"))
+         offset = _int(
+@@ -641,14 +683,20 @@
+         if abs(probability_sum - 1.0) > LOGPROB_SUM_TOLERANCE:
+             _fail("invalid_logprob_distribution")
+         shift = math.log(probability_sum)
+-        normalized = [lp - shift for lp in logprob_values]
+-        _validate_selection(normalized, completion_ids[completion_index], sampling)
+-        values.extend(normalized)
++        # Recorded values are stored exactly and the shift is applied only
++        # where probabilities are formed: subtracting it in place can round two
++        # distinct recorded logprobs onto one double and destroy strict rank.
++        _validate_selection(
++            logprob_values, completion_ids[completion_index], sampling, shift
++        )
++        values.extend(logprob_values)
++        shifts.append(shift)
+     return {
+         "vocab_size": lp_vocab,
+         "count": len(completion_ids),
+         "prompt_len": base_offset,
+         "values": values,
++        "shifts": shifts,
+     }
+ 
+ 
+@@ -1126,35 +1174,38 @@
+     vocab,
+     left_sampling,
+     right_sampling,
++    left_shift,
++    right_shift,
+ ):
+-    left_probs = [math.exp(left_values[left_base + offset]) for offset in range(vocab)]
++    left_probs = [
++        math.exp(left_values[left_base + offset] - left_shift) for offset in range(vocab)
++    ]
+     right_probs = [
+-        math.exp(right_values[right_base + offset]) for offset in range(vocab)
++        math.exp(right_values[right_base + offset] - right_shift)
++        for offset in range(vocab)
+     ]
+-    full_max = 0.0
+-    full_tv = 0.0
+-    for left_p, right_p in zip(left_probs, right_probs):
+-        difference = abs(left_p - right_p)
+-        if difference > full_max:
+-            full_max = difference
+-        full_tv += difference
+-    full_tv *= 0.5
++    # fsum is the exact sum rounded once, so both metrics depend on the
++    # multiset of terms and not on vocabulary order.
++    differences = [
++        abs(left_p - right_p) for left_p, right_p in zip(left_probs, right_probs)
++    ]
++    full_max = max(differences)
++    full_tv = 0.5 * math.fsum(differences)
+     left_lps = left_values[left_base : left_base + vocab]
+     right_lps = right_values[right_base : right_base + vocab]
+     left_support = _effective_support(left_lps, left_sampling, left_probs)
+     right_support = _effective_support(right_lps, right_sampling, right_probs)
+     left_mass = math.fsum(left_probs[i] for i in left_support)
+     right_mass = math.fsum(right_probs[i] for i in right_support)
+-    effective_max = 0.0
+-    effective_tv = 0.0
+-    for index in range(vocab):
+-        left_p = left_probs[index] / left_mass if index in left_support else 0.0
+-        right_p = right_probs[index] / right_mass if index in right_support else 0.0
+-        difference = abs(left_p - right_p)
+-        if difference > effective_max:
+-            effective_max = difference
+-        effective_tv += difference
+-    effective_tv *= 0.5
++    effective_differences = [
++        abs(
++            (left_probs[index] / left_mass if index in left_support else 0.0)
++            - (right_probs[index] / right_mass if index in right_support else 0.0)
++        )
++        for index in range(vocab)
++    ]
++    effective_max = max(effective_differences)
++    effective_tv = 0.5 * math.fsum(effective_differences)
+     return (
+         full_max,
+         full_tv,
+@@ -1966,6 +2017,8 @@
+                         vocab,
+                         left["sampling"],
+                         right["sampling"],
++                        left_lp["shifts"][index],
++                        right_lp["shifts"][index],
+                     )
+                     aligned_positions += 1
+                     if max_probability_difference is None or local_max > max_probability_difference:
+@@ -2062,6 +2115,8 @@
+                                 vocab,
+                                 left["sampling"],
+                                 right["sampling"],
++                                left_lp["shifts"][index],
++                                right_lp["shifts"][index],
+                             )
+                             repeat_positions_compared += 1
+                             if (
