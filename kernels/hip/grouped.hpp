@@ -100,6 +100,48 @@ HM_GROUPED unsigned tile_limit(unsigned m, unsigned experts) {
     return active + (6 * m - active) / expert_rows(m, experts);
 }
 
+// Four-bucket tile counts retained for diagnostic ABI compatibility.
+HM_GROUPED unsigned grouped_bucket_tiles(unsigned len, unsigned bucket) {
+    if (!len) return 0;
+    unsigned rem = len % 128;
+    if (bucket == 0) return len / 128 + (rem >= 65 ? 1u : 0u);
+    if (bucket == 1) return rem >= 33 && rem <= 64 ? 1u : 0u;
+    if (bucket == 2) return rem >= 17 && rem <= 32 ? 1u : 0u;
+    return rem >= 1 && rem <= 16 ? 1u : 0u;
+}
+
+HM_GROUPED unsigned grouped_bucket_limit(unsigned m, unsigned experts, unsigned bucket) {
+    unsigned jobs = 6 * m;
+    if (bucket == 0) return m < 65 ? 0u : jobs / 65;
+    if (bucket == 1) {
+        if (m < 33) return 0u;
+        unsigned cap = jobs / 33;
+        return cap < experts ? cap : experts;
+    }
+    if (bucket == 2) {
+        if (m < 17) return 0u;
+        unsigned cap = jobs / 17;
+        return cap < experts ? cap : experts;
+    }
+    return jobs < experts ? jobs : experts;
+}
+
+// Single-list LPT 64-row tiling (tier 0: full 64s, tier 1: 33..63, tier 2: 17..32, tier 3: 1..16).
+// Always uses <= tile_limit(m, experts) <= tile_capacity(m, experts) tiles.
+HM_GROUPED unsigned grouped_lpt_tiles(unsigned len, unsigned tier) {
+    if (!len) return 0;
+    unsigned rem = len % 64;
+    if (tier == 0) return len / 64;
+    if (tier == 1) return rem >= 33 ? 1u : 0u;
+    if (tier == 2) return rem >= 17 && rem <= 32 ? 1u : 0u;
+    return rem >= 1 && rem <= 16 ? 1u : 0u;
+}
+
+HM_GROUPED unsigned grouped_lpt_limit(unsigned m, unsigned experts) {
+    unsigned active = 6 * m < experts ? 6 * m : experts;
+    return active + (6 * m - active) / 64;
+}
+
 inline unsigned tile_capacity(unsigned m, unsigned experts) {
     // A workspace sized for the maximum batch must also fit smaller ones.
     if (6 * m <= 16 * experts) return tile_limit(m, experts);

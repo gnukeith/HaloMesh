@@ -217,9 +217,15 @@ typedef struct {
     hm_moe_grouped base;
     const hm_expert_u2 *routed;
 } hm_moe_grouped_u2;
+enum { HM_MOE_GROUPED_LEGACY = 0, HM_MOE_GROUPED_BUCKETED = 1 };
 hm_status_t hm_moe_persistent_fast_u2(hm_context, hm_moe_u2, uint32_t cooperative_blocks);
 hm_status_t hm_moe_decode_dedup_u2(hm_context, hm_moe_dedup_u2);
 hm_status_t hm_moe_grouped_prefill_u2(hm_context, hm_moe_grouped_u2);
+// Opt-in 0-ULP grouped prefill schedules. Schedule 0 selects the legacy
+// padded schedule; schedule 1 selects the exact in-register FP4->BF16 LPT
+// schedule with identical scratch size, accumulation order, and fail-closed checks.
+hm_status_t hm_moe_grouped_prefill_scheduled(hm_context, hm_moe_grouped, uint32_t schedule);
+hm_status_t hm_moe_grouped_prefill_u2_scheduled(hm_context, hm_moe_grouped_u2, uint32_t schedule);
 
 // x and y [rows,width], weight[width]. eps must be positive and finite.
 hm_status_t hm_rmsnorm_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *weight, hm_bf16 *y,

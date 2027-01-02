@@ -242,6 +242,142 @@ static void grouped_queue() {
         }
     }
     if (hm::grouped_blocks(2048, 32, 12, 120) != 120) fail("unbounded grouped launch");
+
+    // Exhaustive LPT 64-row tiling & diagnostic 4-bucket limit verification.
+    for (unsigned m : {1u, 15u, 32u, 48u, 64u, 65u, 128u, 512u, 2048u, 4096u}) {
+        for (unsigned experts : {6u, 7u, 13u, 25u, 384u}) {
+            if (hm::grouped_lpt_limit(m, experts) > hm::tile_capacity(m, experts))
+                fail("LPT tile limit exceeds grouped scratch capacity");
+            vector<unsigned> ids(6 * m);
+            for (unsigned r = 0; r < m; ++r)
+                for (unsigned s = 0; s < 6; ++s)
+                    ids[6 * r + s] = s < 3 ? s : (3u + ((r * 3u + (s - 3u)) % (experts - 3u)));
+            v9::Routes csr(ids, experts);
+            unsigned lpt_total = 0, bkt_total[4]{};
+            vector<hm::ExpertTile> tiers[4];
+            for (unsigned e = 0; e < experts; ++e) {
+                unsigned begin = csr.offsets[e], end = csr.offsets[e + 1], len = end - begin;
+                unsigned pos = begin;
+                while (pos + 64 <= end) {
+                    tiers[0].push_back({e, pos, 64});
+                    pos += 64;
+                }
+                unsigned rem = end - pos;
+                if (rem >= 33)
+                    tiers[1].push_back({e, pos, rem});
+                else if (rem >= 17)
+                    tiers[2].push_back({e, pos, rem});
+                else if (rem)
+                    tiers[3].push_back({e, pos, rem});
+                for (unsigned b = 0; b < 4; ++b) {
+                    lpt_total += hm::grouped_lpt_tiles(len, b);
+                    bkt_total[b] += hm::grouped_bucket_tiles(len, b);
+                }
+            }
+            unsigned emit_total = tiers[0].size() + tiers[1].size() + tiers[2].size() + tiers[3].size();
+            if (emit_total != lpt_total || lpt_total > hm::grouped_lpt_limit(m, experts))
+                fail("LPT tile count mismatch or overflow");
+            for (unsigned b = 0; b < 4; ++b)
+                if (bkt_total[b] > hm::grouped_bucket_limit(m, experts, b))
+                    fail("diagnostic bucket limit exceeded");
+            vector<unsigned> seen(ids.size());
+            for (unsigned b = 0; b < 4; ++b)
+                for (auto t : tiers[b]) {
+                    if (!t.rows || t.rows > 64) fail("invalid LPT tile rows");
+                    for (unsigned r = 0; r < t.rows; ++r) {
+                        unsigned job = csr.jobs.at(t.begin + r);
+                        if (seen.at(job)++ || ids.at(job) != t.id) fail("LPT tile bijection failed");
+                    }
+                }
+            if (std::find(seen.begin(), seen.end(), 0u) != seen.end()) fail("LPT missed routed job");
+        }
+    }
+
+    // Prove hoisted HMU2 scale-reader boundary predicate matches hm::scale2 bit-for-bit.
+    std::mt19937 srng(1151);
+    for (unsigned blocks : {1u, 2u, 3u, 5u, 16u, 17u, 24u, 31u, 32u, 33u, 64u, 160u}) {
+        constexpr unsigned cols = 64u;
+        size_t total = size_t(cols) * blocks;
+        vector<uint32_t> codes((total + 15) / 16, 0u);
+        for (auto &w : codes) w = srng();
+        uint32_t lut = 0x7b7c7d7eu;
+        size_t num_pages = (total + 1023) / 1024;
+        vector<uint32_t> pages(num_pages);
+        vector<hm_exceptions> exceptions(num_pages * 32);
+        vector<uint8_t> values;
+        for (size_t pg = 0; pg < num_pages; ++pg) {
+            pages[pg] = static_cast<uint32_t>(pg * 32);
+            for (unsigned g = 0; g < 32; ++g) {
+                uint32_t mask = (srng() & 3u) ? 0u : (srng() & 0x05050505u);
+                exceptions[pg * 32 + g] = {mask, static_cast<uint32_t>(values.size())};
+                for (unsigned n = __builtin_popcount(mask); n--;)
+                    values.push_back(static_cast<uint8_t>(110u + (srng() % 30u)));
+            }
+        }
+        values.push_back(0u);
+        for (bool with_pages : {false, true}) {
+            hm_scales2 sc{codes.data(), lut, with_pages ? pages.data() : nullptr,
+                          with_pages ? exceptions.data() : nullptr,
+                          with_pages ? values.data() : nullptr};
+            for (unsigned col = 0; col < cols; ++col) {
+                for (unsigned half = 0; half < 2; ++half) {
+                    uint32_t cached_word = 0;
+                    hm_exceptions cached_exc{0, 0};
+                    for (unsigned z = 0; z < blocks; z += 2) {
+                        unsigned b = z + half;
+                        if (b >= blocks) continue;
+                        size_t i = size_t(col) * blocks + b;
+                        unsigned lo = static_cast<unsigned>(i);
+                        if (z == 0u || (lo & 15u) < 2u) cached_word = sc.codes[i >> 4];
+                        unsigned idx = (cached_word >> (2u * (lo & 15u))) & 3u;
+                        uint8_t got = static_cast<uint8_t>(sc.lut >> (idx * 8u));
+                        if (sc.pages) {
+                            if (z == 0u || (lo & 31u) < 2u) {
+                                unsigned page = sc.pages[i >> 10];
+                                cached_exc = sc.exceptions[size_t(page) + ((lo >> 5) & 31u)];
+                            }
+                            unsigned bit = 1u << (lo & 31u);
+                            if (cached_exc.mask & bit)
+                                got = sc.values[size_t(cached_exc.base) +
+                                                __builtin_popcount(cached_exc.mask & (bit - 1u))];
+                        }
+                        if (got != hm::scale2(sc, i)) fail("hoisted U2 scale reader mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // Negative ABI validation for scheduled grouped MoE entry points.
+    {
+        unsigned err = 0, offsets[7]{}, jobs[6]{};
+        alignas(16) hm_bf16 x[32]{};
+        hm_expert experts[7]{};
+        hm_expert_u2 routed[6]{};
+        float routes[6]{}, y[32]{};
+        vector<uint8_t> scratch(hm_moe_grouped_scratch_bytes(1, 32, 32, 6));
+        hm_moe_grouped p{x, experts, offsets, jobs, routes, scratch.data(), scratch.size(),
+                         y, 1, 32, 32, 6};
+        hm_moe_grouped_u2 pu{p, routed};
+        hm_context c{nullptr, &err};
+        auto bad = [&](hm_status_t s) {
+            if (s != HM_INVALID_ARGUMENT || err) fail("invalid scheduled grouped MoE queued");
+        };
+        for (uint32_t sched : {2u, 3u, UINT32_MAX}) {
+            bad(hm_moe_grouped_prefill_scheduled(c, p, sched));
+            bad(hm_moe_grouped_prefill_u2_scheduled(c, pu, sched));
+        }
+        for (uint32_t sched : {uint32_t(HM_MOE_GROUPED_LEGACY), uint32_t(HM_MOE_GROUPED_BUCKETED)}) {
+            auto q = p;
+            q.scratch_bytes--;
+            bad(hm_moe_grouped_prefill_scheduled(c, q, sched));
+            bad(hm_moe_grouped_prefill_u2_scheduled(c, {q, routed}, sched));
+            bad(hm_moe_grouped_prefill_u2_scheduled(c, {p, nullptr}, sched));
+            bad(hm_moe_grouped_prefill_u2_scheduled(
+                c, {p, reinterpret_cast<const hm_expert_u2 *>(reinterpret_cast<uintptr_t>(routed) + 1)},
+                sched));
+        }
+    }
 }
 
 static void persistent_tiles() {

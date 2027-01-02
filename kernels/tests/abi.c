@@ -21,6 +21,7 @@ _Static_assert(sizeof(hm_weights_u2) == 48 && sizeof(hm_expert_u2) == 144, "HMU2
 _Static_assert(offsetof(hm_moe_u2, routed) == sizeof(hm_moe), "persistent HMU2 extension");
 _Static_assert(offsetof(hm_moe_dedup_u2, routed) == sizeof(hm_moe_dedup), "dedup HMU2 extension");
 _Static_assert(offsetof(hm_moe_grouped_u2, routed) == sizeof(hm_moe_grouped), "grouped HMU2 extension");
+_Static_assert(HM_MOE_GROUPED_LEGACY == 0 && HM_MOE_GROUPED_BUCKETED == 1, "grouped schedule enum");
 
 int main(void) {
     hm_step_batch_t step = {.step_id = 1, .abi_version = HM_ENGINE_ABI_VERSION};

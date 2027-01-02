@@ -1505,7 +1505,37 @@ void grouped_project(auto p, unsigned *err) {
         }
     }
 }
+
+#include "grouped_moe_v3.hpp"
 } // namespace
+
+static hm_status_t launch_grouped_v3(hm_context c, auto p) {
+    size_t bytes = hm_moe_grouped_scratch_bytes(p.m, p.k, p.hidden, p.experts);
+    if (!bytes || p.scratch_bytes < bytes || !valid(c) || !aligned(p.x) || !aligned(p.scratch) ||
+        !aligned(p.expert, alignof(hm_expert)) || !aligned(p.offsets, 4) || !aligned(p.jobs, 4) ||
+        !aligned(p.routes, 4) || !aligned(p.y, 4))
+        return HM_INVALID_ARGUMENT;
+    grouped_schedule_v3<<<1, 512, 0, stream(c)>>>(p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    grouped_quant<<<(size_t(p.m) * p.k + 255) / 256, 256, 0, stream(c)>>>(p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    unsigned gate_cols = (p.hidden + 63) / 64;
+    unsigned down_cols = (p.k + 127) / 128;
+    unsigned gate_grid = grouped_blocks(p.m, 64, gate_cols, HM_TARGET_WGPS * 6);
+    unsigned down_grid = grouped_blocks(p.m, 64, down_cols, HM_TARGET_WGPS * 6);
+    auto base_p = static_cast<hm_moe_grouped>(p);
+    unsigned shared_y = (p.m + 63) / 64;
+    grouped_v3_routed<true><<<gate_grid, 256, 0, stream(c)>>>(p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    grouped_v3_shared<true>
+        <<<dim3(gate_cols, shared_y), 256, 0, stream(c)>>>(base_p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    grouped_v3_routed<false><<<down_grid, 256, 0, stream(c)>>>(p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    grouped_v3_shared<false>
+        <<<dim3(down_cols, shared_y), 256, 0, stream(c)>>>(base_p, c.device_error);
+    return launched();
+}
 
 static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) {
     size_t bytes = hm_moe_grouped_scratch_bytes(p.m, p.k, p.hidden, p.experts);
@@ -1575,6 +1605,21 @@ hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
 hm_status_t hm_moe_grouped_prefill_u2(hm_context c, hm_moe_grouped_u2 p) {
     if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
     return launch_grouped(c, U2<hm_moe_grouped>{p.base, p.routed}, Panel::padded, Panel::padded);
+}
+hm_status_t hm_moe_grouped_prefill_scheduled(hm_context c, hm_moe_grouped p, uint32_t schedule) {
+    if (schedule == HM_MOE_GROUPED_LEGACY)
+        return launch_grouped(c, p, Panel::padded, Panel::padded);
+    if (schedule == HM_MOE_GROUPED_BUCKETED) return launch_grouped_v3(c, p);
+    return HM_INVALID_ARGUMENT;
+}
+hm_status_t hm_moe_grouped_prefill_u2_scheduled(hm_context c, hm_moe_grouped_u2 p,
+                                                uint32_t schedule) {
+    if (schedule != HM_MOE_GROUPED_LEGACY && schedule != HM_MOE_GROUPED_BUCKETED)
+        return HM_INVALID_ARGUMENT;
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    auto u = U2<hm_moe_grouped>{p.base, p.routed};
+    return schedule == HM_MOE_GROUPED_BUCKETED ? launch_grouped_v3(c, u)
+                                               : launch_grouped(c, u, Panel::padded, Panel::padded);
 }
 
 namespace {
