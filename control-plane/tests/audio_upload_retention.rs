@@ -101,9 +101,7 @@ impl AudioBackend for GateAudioBackend {
     ) -> Result<AudioResult, AudioError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call < self.skip_first {
-            return Ok(AudioResult {
-                text: "warm".to_owned(),
-            });
+            return Ok(AudioResult::from_text("warm".to_owned()));
         }
         assert_eq!(bytes.len(), self.expected_len);
         self.started.notify_one();
@@ -112,9 +110,7 @@ impl AudioBackend for GateAudioBackend {
             guard = self.release_cv.wait(guard).expect("release wait");
         }
         self.finished.store(true, Ordering::SeqCst);
-        Ok(AudioResult {
-            text: "ok".to_owned(),
-        })
+        Ok(AudioResult::from_text("ok".to_owned()))
     }
 }
 
