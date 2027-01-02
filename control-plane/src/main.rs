@@ -17,6 +17,7 @@ use halomesh_control_plane::ffi::{
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::metrics::Metrics;
+use halomesh_control_plane::ocr::{NativeOcrConfig, NativeOcrEngine, OcrLimits, OcrService};
 use halomesh_control_plane::prefix::{MemoryBudget, PrefixCache, PrefixCoalescer};
 use halomesh_control_plane::scheduler::{
     DEFAULT_FAIRNESS_LEAD_CAP, DEFAULT_SUFFIX_MAX_K, MAX_FAIRNESS_LEAD_CAP, MAX_SUFFIX_K,
@@ -360,6 +361,81 @@ fn build_audio() -> Result<Arc<dyn AudioBackend>, Box<dyn Error>> {
     .map_err(|err| format!("failed to attach live NPU audio worker: {err}").into())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OcrEnvConfig {
+    lib_path: String,
+    recognition_model_dir: String,
+    layout_model_dir: String,
+    model_id: Option<String>,
+}
+
+const OCR_PARTIAL_CONFIG: &str = "OCR is partially configured: set HALOMESH_OCR_LIB, HALOMESH_OCR_MODEL_DIR, and HALOMESH_OCR_LAYOUT_MODEL_DIR together";
+
+fn parse_ocr_config_values(
+    lib_path: Option<String>,
+    recognition_model_dir: Option<String>,
+    layout_model_dir: Option<String>,
+    model_id: Option<String>,
+) -> Result<Option<OcrEnvConfig>, &'static str> {
+    match (lib_path, recognition_model_dir, layout_model_dir) {
+        (None, None, None) => {
+            if model_id.is_some() {
+                return Err(OCR_PARTIAL_CONFIG);
+            }
+            Ok(None)
+        }
+        (Some(lib_path), Some(recognition_model_dir), Some(layout_model_dir)) => {
+            Ok(Some(OcrEnvConfig {
+                lib_path,
+                recognition_model_dir,
+                layout_model_dir,
+                model_id,
+            }))
+        }
+        _ => Err(OCR_PARTIAL_CONFIG),
+    }
+}
+
+fn parse_ocr_config_env() -> Result<Option<OcrEnvConfig>, Box<dyn Error>> {
+    let lib_path = configured_env("HALOMESH_OCR_LIB")?;
+    let recognition_model_dir = configured_env("HALOMESH_OCR_MODEL_DIR")?;
+    let layout_model_dir = configured_env("HALOMESH_OCR_LAYOUT_MODEL_DIR")?;
+    let model_id = configured_env("HALOMESH_OCR_MODEL_ID")?;
+    parse_ocr_config_values(lib_path, recognition_model_dir, layout_model_dir, model_id)
+        .map_err(|message| message.into())
+}
+
+fn build_ocr(
+    keys: Arc<KeyStore>,
+    tokenizer_fingerprint: [u8; 32],
+    served_model: &str,
+) -> Result<Option<Arc<OcrService>>, Box<dyn Error>> {
+    let Some(config) = parse_ocr_config_env()? else {
+        return Ok(None);
+    };
+    let model_id = config.model_id.unwrap_or_else(|| served_model.to_owned());
+    let native_config = NativeOcrConfig {
+        recognition_model_dir: config.recognition_model_dir,
+        ..NativeOcrConfig::default()
+    };
+    let engine = NativeOcrEngine::open_native(
+        &config.lib_path,
+        &model_id,
+        native_config,
+        &config.layout_model_dir,
+    )
+    .map_err(|err| format!("failed to attach live native CPU OCR: {err}"))?;
+    let service = OcrService::new(
+        keys,
+        model_id,
+        tokenizer_fingerprint,
+        OcrLimits::default(),
+        Arc::new(engine),
+    )
+    .map_err(|err| format!("failed to start native CPU OCR service: {err}"))?;
+    Ok(Some(Arc::new(service)))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // Secure default: bind loopback unless the operator explicitly selects an interface.
@@ -405,6 +481,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let backend = build_backend(&tokenizer_path)?;
     let armor = build_armor()?;
     let audio = build_audio()?;
+    let ocr = build_ocr(keys.clone(), tokenizer.hash(), &served_model)?;
     let scheduler = Arc::new(Scheduler::new(
         keys.clone(),
         budget,
@@ -428,6 +505,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_tokens_limit = config.max_tokens_limit.min(max_context_tokens as u32);
     config.served_model = served_model;
     config.vision_enabled = vision_enabled;
+    config.ocr = ocr;
     let state = AppState {
         keys,
         cache,
@@ -452,4 +530,42 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(value: &str) -> Option<String> {
+        Some(value.to_owned())
+    }
+
+    #[test]
+    fn ocr_config_is_disabled_by_default_and_strict_when_partial() {
+        assert_eq!(parse_ocr_config_values(None, None, None, None), Ok(None));
+        for partial in [
+            parse_ocr_config_values(s("lib"), None, None, None),
+            parse_ocr_config_values(None, s("rec"), None, None),
+            parse_ocr_config_values(None, None, s("layout"), None),
+            parse_ocr_config_values(None, None, None, s("ocr-model")),
+        ] {
+            assert_eq!(partial, Err(OCR_PARTIAL_CONFIG));
+        }
+    }
+
+    #[test]
+    fn ocr_config_requires_all_three_paths_and_optional_model_id() {
+        let config = parse_ocr_config_values(s("lib"), s("rec"), s("layout"), None)
+            .expect("complete config")
+            .expect("enabled");
+        assert_eq!(config.lib_path, "lib");
+        assert_eq!(config.recognition_model_dir, "rec");
+        assert_eq!(config.layout_model_dir, "layout");
+        assert_eq!(config.model_id, None);
+
+        let config = parse_ocr_config_values(s("lib"), s("rec"), s("layout"), s("ocr-model"))
+            .expect("complete config")
+            .expect("enabled");
+        assert_eq!(config.model_id.as_deref(), Some("ocr-model"));
+    }
 }

@@ -44,6 +44,13 @@ pub fn large_budget() -> Arc<Mutex<MemoryBudget>> {
     ))
 }
 
+pub fn chat_config() -> AppConfig {
+    AppConfig {
+        served_model: "deepseek-v4.1".to_owned(),
+        ..AppConfig::default()
+    }
+}
+
 pub fn make_state(
     keys: Arc<KeyStore>,
     backend: Arc<dyn Backend>,
@@ -108,6 +115,6 @@ pub fn default_state(keys: Arc<KeyStore>, backend: Arc<MockBackend>) -> AppState
         backend,
         Arc::new(UnavailableArmor),
         Arc::new(UnavailableAudio),
-        AppConfig::default(),
+        chat_config(),
     )
 }
