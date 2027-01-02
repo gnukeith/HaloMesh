@@ -26,7 +26,7 @@ void ExecPool::parallel_for(
         return;
     }
     const size_t nworkers = std::min(static_cast<size_t>(threads_), count);
-    std::vector<std::thread> workers;
+    std::vector<std::jthread> workers;
     workers.reserve(nworkers - 1u);
     const size_t base = count / nworkers;
     const size_t rem = count % nworkers;
