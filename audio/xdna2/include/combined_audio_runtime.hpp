@@ -48,19 +48,6 @@ struct CombinedProgramSpec {
     std::vector<uint8_t> switches; // immutable raw LE switches for this logical op
 };
 
-struct ResidentPartitionEvidence {
-    bool verified = false;
-    uint32_t partition_count = 0;
-    uint32_t column_width = 0;
-    std::vector<uint16_t> start_columns;
-    uint32_t pdi_count = 0;
-    uint32_t cdo_group_count = 0;
-    uint32_t dpu_kernel_id = 0;
-    bool pdi_digest_matches_manifest = false;
-    bool embedded_metadata_matches = false;
-    bool connectivity_matches = false;
-};
-
 struct ResidentPackageInfo {
     std::string package_dir;
     std::string manifest_sha256;
@@ -77,20 +64,10 @@ struct ResidentPackageInfo {
     uint32_t units = 0;
     uint32_t kernel_id = 0;
     size_t shape_count = 0;
-    ResidentPartitionEvidence partition;
 };
 
 KernelAbi combined_audio_kernel_abi();
 bool validate_combined_audio_kernel_abi(const KernelAbi &abi, std::string &err);
-
-// Trustworthy structural proof from the exact authenticated xclbin bytes:
-// one AIE_PARTITION section declaring column_width==2, one embedded PDI whose
-// digest matches the signed manifest, CDO kernel id 0x904, exact HM_AUDIO
-// metadata and connectivity. This is artifact metadata, not XRT reservation
-// or physical ownership proof; physical activation stays fail-closed.
-bool verify_resident_xclbin_partition(const uint8_t *bytes, size_t size,
-                                      const std::string &expected_pdi_sha256,
-                                      ResidentPartitionEvidence &out, std::string &err);
 
 bool combined_gemm_layout(uint32_t m_padded, uint32_t k_logical, uint32_t n_padded,
                           kernel::Layout &out, std::string &err);

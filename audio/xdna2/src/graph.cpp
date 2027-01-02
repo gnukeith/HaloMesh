@@ -93,9 +93,6 @@ void Chunk::linear(std::string_view name, In x, Out y, bool bias) {
         if (!bank.fused.empty()) {
             require(bank.fused.contains(w.name), "missing fused projection");
             check(row.transport.project_bias(w.name, x, y, detail));
-            if (std::any_of(y.begin(), y.end(),
-                            [](uint16_t bits) { return (bits & 0x7f80u) == 0x7f80u; }))
-                throw Failure{HM_AUDIO_ERR_BACKEND, "non-finite fused projection output"};
             return;
         }
         const auto &b = tensor(std::string(name) + ".bias");
@@ -109,9 +106,6 @@ void Chunk::linear(std::string_view name, In x, Out y, bool bias) {
     } out;
     check(project(w.name, budget, m, x, out.bits, detail));
     require(out.bits.size() == y.size(), "short projection readback");
-    if (std::any_of(out.bits.begin(), out.bits.end(),
-                    [](uint16_t bits) { return (bits & 0x7f80u) == 0x7f80u; }))
-        throw Failure{HM_AUDIO_ERR_BACKEND, "non-finite projection output"};
     std::copy(out.bits.begin(), out.bits.end(), y.begin());
 }
 

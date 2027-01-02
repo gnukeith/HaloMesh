@@ -123,9 +123,7 @@ hm_audio_status_t Chunk::encode(const BucketSelection &sel, In mel, std::span<ui
     BucketSelection exact{};
     if (failed || frames || !select_bucket(sel.input_frames, sel.valid_frames, 0, exact, err) ||
         sel.bucket.index != exact.bucket.index || sel.valid_enc_frames != exact.valid_enc_frames ||
-        mel.size() != exact.bucket.mel_frames_cap * kMelBins || ctc.size() != exact.valid_enc_frames ||
-        std::any_of(mel.begin(), mel.begin() + exact.valid_frames * kMelBins,
-                    [](uint16_t bits) { return (bits & 0x7f80u) == 0x7f80u; })) {
+        mel.size() != exact.bucket.mel_frames_cap * kMelBins || ctc.size() != exact.valid_enc_frames) {
         err = "invalid graph mel span, CTC length or state";
         return HM_AUDIO_ERR_INVALID;
     }

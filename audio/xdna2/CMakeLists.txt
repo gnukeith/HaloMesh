@@ -4,7 +4,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/toolchain.lock.cmake")
 set(HALOMESH_XDNA2_XRT_ROOT "" CACHE PATH "Optional root containing XRT 2.25.0 dev headers and libs")
 set(HALOMESH_XDNA2_AOT_DIR "" CACHE PATH "Optional directory with verified Pure BF16 AOT xclbin/switches")
 option(HALOMESH_XDNA2_STATIC_XRT "Prefer static XRT 2.25.0 archives (libxrt_coreutil.a, libxrt_core.a, libaiebu.a)" ON)
-option(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE "Build opt-in resident-graph development candidate plugin (never production default)" OFF)
 
 # Probe host XRT 2.25.0 dev headers and libraries (never downloads or installs anything).
 find_path(HALOMESH_XDNA2_XRT_INCLUDE_DIR
@@ -158,13 +157,6 @@ target_compile_options(halomesh_audio_xdna2 PRIVATE ${XDNA2_FLAGS})
 target_link_options(halomesh_audio_xdna2 PRIVATE ${XDNA2_PLUGIN_LINK_FLAGS})
 target_link_libraries(halomesh_audio_xdna2 PRIVATE halomesh_audio_xdna2_core dl pthread)
 set_target_properties(halomesh_audio_xdna2 PROPERTIES OUTPUT_NAME "halomesh_audio_xdna2")
-if(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE)
-    target_compile_definitions(halomesh_audio_xdna2 PRIVATE HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE=1)
-    set_target_properties(halomesh_audio_xdna2 PROPERTIES OUTPUT_NAME "halomesh_audio_xdna2_resident_dev")
-    if(NOT HALOMESH_XDNA2_HAS_XRT)
-        message(STATUS "HaloMesh XDNA2 resident dev candidate enabled without XRT; plugin load will fail closed")
-    endif()
-endif()
 
 add_executable(test_xdna2 tests/test_xdna2.cpp)
 target_include_directories(test_xdna2
@@ -191,11 +183,6 @@ add_executable(test_xdna2_integration tests/test_integration.cpp tests/test_grap
 target_compile_options(test_xdna2_integration PRIVATE ${XDNA2_FLAGS})
 target_link_options(test_xdna2_integration PRIVATE ${XDNA2_LINK_FLAGS})
 target_link_libraries(test_xdna2_integration PRIVATE halomesh_audio_xdna2_core dl pthread)
-if(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE)
-    target_compile_definitions(test_xdna2_integration PRIVATE
-        HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE=1
-        HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK=1)
-endif()
 add_test(NAME xdna2_integration COMMAND test_xdna2_integration)
 
 add_executable(test_xdna2_execution_policy tests/test_execution_policy.cpp)

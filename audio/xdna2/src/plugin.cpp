@@ -1,9 +1,5 @@
 #include "session.hpp"
 #include "dpm.hpp"
-#ifdef HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE
-#include "graph_resident.hpp"
-#include <atomic>
-#endif
 
 #include <algorithm>
 #include <array>
@@ -16,12 +12,6 @@
 #include <vector>
 
 namespace hm::audio::xdna2 {
-
-#if defined(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE) && defined(HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK)
-namespace resident_dev_test {
-using HostFactory = std::unique_ptr<XrtHostApi> (*)();
-}
-#endif
 
 namespace {
 
@@ -79,140 +69,7 @@ bool parse_pacing(PacingPolicy &policy, OperationLimits &limits, std::string &er
            validate_operation_limits(limits, policy, err);
 }
 
-#ifdef HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE
-namespace {
-std::atomic<bool> g_resident_dev_active{false};
-#if defined(HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK)
-std::atomic<resident_dev_test::HostFactory> g_resident_dev_test_factory{nullptr};
-#endif
-
-#ifdef HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK
-std::unique_ptr<XrtHostApi> make_resident_dev_host() {
-    const auto factory = g_resident_dev_test_factory.load(std::memory_order_acquire);
-    return factory ? factory() : std::unique_ptr<XrtHostApi>{};
-}
-#else
-std::unique_ptr<XrtHostApi> make_resident_dev_host() {
-    // Supported SDK native XRT host adapter. Null when built without XRT 2.25;
-    // load fails closed with the pinned toolchain diagnostic.
-    return make_default_host_api();
-}
-#endif
-
-class ResidentOwnedGraph final : public NpuGraph {
-public:
-    ResidentOwnedGraph(std::unique_ptr<XrtHostApi> host, std::unique_ptr<NpuGraph> inner)
-        : host_(std::move(host)), inner_(std::move(inner)) {}
-    ~ResidentOwnedGraph() override {
-        inner_.reset(); // binder closes/unloads/shuts down through host_ first
-        host_.reset();
-        g_resident_dev_active.store(false, std::memory_order_release);
-    }
-    ResidentOwnedGraph(const ResidentOwnedGraph &) = delete;
-    ResidentOwnedGraph &operator=(const ResidentOwnedGraph &) = delete;
-    std::unique_ptr<NpuChunk> open(std::string &err) override {
-        return inner_ ? inner_->open(err) : std::unique_ptr<NpuChunk>{};
-    }
-
-private:
-    std::unique_ptr<XrtHostApi> host_;
-    std::unique_ptr<NpuGraph> inner_;
-};
-
-hm_audio_status_t resident_dev_load(const char *model_dir, void **ctx_out, char *err,
-                                    size_t err_len) {
-    try {
-        if (ctx_out) *ctx_out = nullptr;
-        if (!model_dir || !*model_dir || !ctx_out) {
-            set_err(err, err_len, "xdna2 resident dev load: model_dir and ctx_out required");
-            return HM_AUDIO_ERR_INVALID;
-        }
-        std::string e;
-        PrecisionMode precision = PrecisionMode::PureBf16MacElem64;
-        if (!parse_precision_mode(std::getenv("HALOMESH_AUDIO_PRECISION"), precision, e)) {
-            set_err(err, err_len, e);
-            return HM_AUDIO_ERR_INVALID;
-        }
-        if (precision != PrecisionMode::PureBf16MacElem64) {
-            set_err(err, err_len, "resident dev candidate requires native Pure BF16");
-            return HM_AUDIO_ERR_INVALID;
-        }
-        auto ctx = std::make_unique<PluginContext>();
-        PacingPolicy policy{};
-        XrtExecutionConfig config;
-        if (!parse_pacing(policy, config.limits, e) ||
-            !parse_env_u32("HALOMESH_AUDIO_NODE_ID", ctx->local_node_id, e)) {
-            set_err(err, err_len, e);
-            return HM_AUDIO_ERR_INVALID;
-        }
-        ctx->pacer.set_policy(policy);
-        ctx->executor.set_pacing_policy(policy);
-        if (ctx->executor.configure(config, e) != HM_AUDIO_OK) {
-            set_err(err, err_len, e);
-            return HM_AUDIO_ERR_INVALID;
-        }
-        const char *pkg_env = std::getenv("HALOMESH_AUDIO_XDNA2_RESIDENT_PACKAGE");
-        if (!pkg_env || !*pkg_env) {
-            set_err(err, err_len,
-                    "resident dev candidate requires HALOMESH_AUDIO_XDNA2_RESIDENT_PACKAGE");
-            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-        }
-        std::string package_dir(pkg_env);
-        // Validate tokenizer/model presence before constructing the native adapter
-        // or entering the exclusive resident-context gate.
-        if (!ctx->tokenizer.load(model_dir, e)) {
-            set_err(err, err_len, e);
-            return HM_AUDIO_ERR_MODEL;
-        }
-        bool expected = false;
-        if (!g_resident_dev_active.compare_exchange_strong(expected, true,
-                                                            std::memory_order_acq_rel)) {
-            set_err(err, err_len,
-                    "resident dev candidate already active in this process; exclusive ownership "
-                    "gate refuses a second context");
-            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-        }
-        struct ActiveGuard {
-            bool armed = true;
-            ~ActiveGuard() {
-                if (armed) g_resident_dev_active.store(false, std::memory_order_release);
-            }
-        } guard;
-        std::unique_ptr<XrtHostApi> host = make_resident_dev_host();
-        if (!host) {
-            set_err(err, err_len,
-                    XrtAotExecutor::missing_toolchain_diagnostic() +
-                        "; resident dev candidate requires the supported XRT 2.25 native host adapter");
-            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-        }
-        const hm_audio_status_t st =
-            graph::prepare_resident_host_graph(*ctx, *host, model_dir, package_dir, e);
-        if (st != HM_AUDIO_OK) {
-            set_err(err, err_len, e.empty() ? "resident graph preparation failed" : e);
-            return st;
-        }
-        auto inner = std::move(ctx->graph);
-        if (!inner) {
-            set_err(err, err_len, "resident graph preparation returned no graph");
-            return HM_AUDIO_ERR_BACKEND;
-        }
-        ctx->graph = std::make_unique<ResidentOwnedGraph>(std::move(host), std::move(inner));
-        guard.armed = false; // ResidentOwnedGraph releases the exclusive flag on teardown
-        *ctx_out = ctx.release();
-        clear_err(err, err_len);
-        return HM_AUDIO_OK;
-    } catch (...) {
-        set_err(err, err_len, "xdna2 resident dev load unknown exception");
-        return HM_AUDIO_ERR_BACKEND;
-    }
-}
-} // namespace
-#endif
-
 hm_audio_status_t xdna2_load(const char *model_dir, void **ctx_out, char *err, size_t err_len) {
-#if defined(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE)
-    return resident_dev_load(model_dir, ctx_out, err, err_len);
-#else
     try {
         if (ctx_out) *ctx_out = nullptr;
         if (!model_dir || !*model_dir || !ctx_out) {
@@ -313,7 +170,6 @@ hm_audio_status_t xdna2_load(const char *model_dir, void **ctx_out, char *err, s
         set_err(err, err_len, "xdna2 load unknown exception");
         return HM_AUDIO_ERR_BACKEND;
     }
-#endif
 }
 
 void xdna2_unload(void *raw_ctx) {
@@ -881,14 +737,6 @@ hm_audio_status_t xdna2_session_close(void *raw_ctx, uint64_t session_id, char *
 } // namespace
 
 } // namespace hm::audio::xdna2
-
-#if defined(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE) && defined(HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK)
-namespace hm::audio::xdna2::resident_dev_test {
-void set_host_factory(HostFactory factory) {
-    hm::audio::xdna2::g_resident_dev_test_factory.store(factory, std::memory_order_release);
-}
-} // namespace hm::audio::xdna2::resident_dev_test
-#endif
 
 extern "C" HM_AUDIO_API const hm_audio_npu_vtable_t hm_audio_xdna2_backend = {
     HM_AUDIO_ABI_VERSION,

@@ -358,17 +358,6 @@ void test_manifest_authentication_and_open_failures(const std::string &pkg) {
         CHECK(binder.resident_info().cols == 2 && binder.resident_info().units == 1 &&
               binder.resident_info().kernel_id == 0x904 &&
               binder.resident_info().shape_count == 101);
-        CHECK(binder.resident_info().partition.verified);
-        CHECK(binder.resident_info().partition.column_width == 2);
-        CHECK(binder.resident_info().partition.partition_count == 1);
-        CHECK(binder.resident_info().partition.pdi_count == 1);
-        CHECK(binder.resident_info().partition.cdo_group_count == 1);
-        CHECK(binder.resident_info().partition.dpu_kernel_id == 0x904);
-        CHECK(binder.resident_info().partition.start_columns ==
-              std::vector<uint16_t>({1, 2, 3}));
-        CHECK(binder.resident_info().partition.pdi_digest_matches_manifest);
-        CHECK(binder.resident_info().partition.embedded_metadata_matches);
-        CHECK(binder.resident_info().partition.connectivity_matches);
         CHECK(!binder.columns_proven_by_xrt());
         CHECK(binder.program_count() == 102u);
         CHECK(fake.init_calls == 1 && fake.load_calls == 1);
@@ -659,88 +648,6 @@ void test_dispatch_real_switches_concurrency_and_failures(const std::string &pkg
           std::find(fake.order.begin(), fake.order.end(), "unload"));
 }
 
-uint32_t t_le32(const uint8_t *p) {
-    return uint32_t(p[0]) | uint32_t(p[1]) << 8u | uint32_t(p[2]) << 16u | uint32_t(p[3]) << 24u;
-}
-uint64_t t_le64(const uint8_t *p) { return uint64_t(t_le32(p)) | uint64_t(t_le32(p + 4)) << 32u; }
-bool t_section(const std::vector<uint8_t> &b, uint32_t kind, uint64_t &off, uint64_t &size) {
-    if (b.size() < 496) return false;
-    const uint32_t n = t_le32(b.data() + 448);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint8_t *h = b.data() + 456 + uint64_t(i) * 40;
-        if (t_le32(h) == kind) {
-            off = t_le64(h + 24);
-            size = t_le64(h + 32);
-            return off <= b.size() && size <= b.size() - off;
-        }
-    }
-    return false;
-}
-std::vector<uint8_t> read_bin_file(const std::string &path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    CHECK(in.good());
-    const std::streamoff n = in.tellg();
-    CHECK(n > 0);
-    std::vector<uint8_t> out(static_cast<size_t>(n));
-    in.seekg(0);
-    CHECK(bool(in.read(reinterpret_cast<char *>(out.data()), n)));
-    return out;
-}
-
-void test_xclbin_partition_evidence_and_mutations(const std::string &pkg) {
-    std::string err;
-    const std::string pdi = "a27ae56e45ca52a2d54eac4661519f87132b851da6b58c662878a2c2e5931b70";
-    const auto xcl = read_bin_file(pkg + "/resident/audio.xclbin");
-    ResidentPartitionEvidence ev;
-    CHECK(verify_resident_xclbin_partition(xcl.data(), xcl.size(), pdi, ev, err));
-    CHECK(ev.verified && ev.partition_count == 1 && ev.column_width == 2 &&
-          ev.start_columns == std::vector<uint16_t>({1, 2, 3}) && ev.pdi_count == 1 &&
-          ev.cdo_group_count == 1 && ev.dpu_kernel_id == 0x904 &&
-          ev.pdi_digest_matches_manifest && ev.embedded_metadata_matches &&
-          ev.connectivity_matches);
-    uint64_t part_off = 0, part_size = 0, meta_off = 0, meta_size = 0, conn_off = 0, conn_size = 0;
-    CHECK(t_section(xcl, 32, part_off, part_size));
-    CHECK(t_section(xcl, 2, meta_off, meta_size));
-    CHECK(t_section(xcl, 7, conn_off, conn_size));
-    auto reject = [&](std::vector<uint8_t> bad) {
-        ResidentPartitionEvidence bad_ev;
-        std::string bad_err;
-        CHECK(!verify_resident_xclbin_partition(bad.data(), bad.size(), pdi, bad_ev, bad_err));
-        CHECK(!bad_ev.verified);
-    };
-    { auto bad = xcl; bad[part_off + 32] = 1; reject(bad); }
-    { auto bad = xcl; bad[part_off + 32] = 3; reject(bad); }
-    { auto bad = xcl; bad[part_off + 44] = 0xff; bad[part_off + 45] = 0xff; bad[part_off + 46] = 0xff; bad[part_off + 47] = 0xff; reject(bad); }
-    { auto bad = xcl; bad[part_off + 120] = 2; reject(bad); }
-    uint64_t pdi_off = uint64_t(t_le32(xcl.data() + part_off + 124));
-    uint64_t img_off = uint64_t(t_le32(xcl.data() + part_off + pdi_off + 20));
-    uint64_t img_size = uint64_t(t_le32(xcl.data() + part_off + pdi_off + 16));
-    CHECK(img_size != 0 && part_off + img_off + img_size <= xcl.size());
-    { auto bad = xcl; bad[part_off + img_off] ^= 1; reject(bad); }
-    uint64_t cdo_off = uint64_t(t_le32(xcl.data() + part_off + pdi_off + 28));
-    uint64_t ids_off = uint64_t(t_le32(xcl.data() + part_off + cdo_off + 20));
-    { auto bad = xcl; bad[part_off + ids_off] ^= 1; reject(bad); }
-    { auto bad = xcl; const std::string from = "HM_AUDIO", to = "HM_AUDIX";
-      auto it = std::search(bad.begin() + meta_off, bad.begin() + meta_off + meta_size,
-                            from.begin(), from.end());
-      CHECK(it != bad.begin() + meta_off + meta_size);
-      std::copy(to.begin(), to.end(), it); reject(bad); }
-    { auto bad = xcl; bad[conn_off + 4 + 8] = 2; reject(bad); }
-    { auto bad = xcl; bad.resize(bad.size() - 8); reject(bad); }
-    bool has_elf = false;
-    size_t switches = 0;
-    for (const auto &ent : std::filesystem::directory_iterator(pkg + "/resident")) {
-        if (!ent.is_regular_file() || ent.path().extension() != ".switches") continue;
-        ++switches;
-        const auto sw = read_bin_file(ent.path().string());
-        CHECK(sw.size() % 4 == 0 && sw.size() <= kCombinedAudioMaxSwitchesBytes);
-        const bool elf = sw.size() >= 4 && sw[0] == 0x7f && sw[1] == 'E' &&
-                         sw[2] == 'L' && sw[3] == 'F';
-        has_elf = has_elf || elf;
-    }
-    CHECK(switches == 102u && !has_elf);
-}
-
 } // namespace
 
 int main() {
@@ -751,7 +658,6 @@ int main() {
         return 0;
     }
     test_manifest_authentication_and_open_failures(pkg);
-    test_xclbin_partition_evidence_and_mutations(pkg);
     test_dispatch_real_switches_concurrency_and_failures(pkg);
     std::printf("xdna2_combined_audio_runtime: ok (authenticated resident package)\n");
     return 0;

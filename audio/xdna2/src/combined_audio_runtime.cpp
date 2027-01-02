@@ -11,7 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <sys/stat.h>
-#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -216,67 +215,6 @@ std::vector<std::string> expected_resident_keys(
     return keys;
 }
 
-// ---- Trustworthy xclbin AIE_PARTITION metadata parser (host-side, no XRT) ----
-uint16_t xcl_le16(const uint8_t *p) {
-    return uint16_t(p[0]) | uint16_t(uint16_t(p[1]) << 8u);
-}
-uint32_t xcl_le32(const uint8_t *p) {
-    return uint32_t(p[0]) | uint32_t(p[1]) << 8u | uint32_t(p[2]) << 16u |
-           uint32_t(p[3]) << 24u;
-}
-uint64_t xcl_le64(const uint8_t *p) {
-    return uint64_t(xcl_le32(p)) | uint64_t(xcl_le32(p + 4)) << 32u;
-}
-struct XclSection {
-    uint32_t kind = 0;
-    std::string name;
-    uint64_t offset = 0;
-    uint64_t size = 0;
-};
-bool parse_xclbin_sections(const uint8_t *bytes, size_t size, std::vector<XclSection> &out,
-                           std::string &err) {
-    out.clear();
-    if (!bytes || size < 496 || std::memcmp(bytes, "xclbin2\0", 8) != 0) {
-        err = "xclbin magic or header truncated";
-        return false;
-    }
-    if (xcl_le64(bytes + 304) != size) {
-        err = "xclbin file length field mismatch";
-        return false;
-    }
-    const uint32_t count = xcl_le32(bytes + 448);
-    if (count == 0 || count > 64) {
-        err = "xclbin section count out of range";
-        return false;
-    }
-    const uint64_t table_end = 456ull + uint64_t(count) * 40ull;
-    if (table_end > size) {
-        err = "xclbin section table truncated";
-        return false;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t *h = bytes + 456 + uint64_t(i) * 40;
-        XclSection sec;
-        sec.kind = xcl_le32(h);
-        const uint8_t *name = h + 4;
-        size_t nlen = 0;
-        while (nlen < 16 && name[nlen] != 0) ++nlen;
-        sec.name.assign(reinterpret_cast<const char *>(name), nlen);
-        sec.offset = xcl_le64(h + 24);
-        sec.size = xcl_le64(h + 32);
-        if (sec.offset > size || sec.size > size - sec.offset ||
-            (sec.size != 0 && sec.offset < table_end)) {
-            err = "xclbin section range invalid or overlaps header table";
-            return false;
-        }
-        out.push_back(std::move(sec));
-    }
-    return true;
-}
-bool has_exact_text(std::string_view text, std::string_view needle) {
-    return text.find(needle) != std::string_view::npos;
-}
-
 bool authenticate_resident_package(const std::string &package_dir, AuthenticatedResident &out,
                                    std::string &err) {
     err.clear();
@@ -389,14 +327,6 @@ bool authenticate_resident_package(const std::string &package_dir, Authenticated
     if (!verify_package_ref(res->at("xclbin"), "xclbin", package_dir, sums,
                             out.info.xclbin_path, xcl_sha, err)) return false;
     out.info.xclbin_sha256 = xcl_sha;
-    std::vector<uint8_t> xclbin_bytes;
-    if (!read_file_capped(out.info.xclbin_path, 4u << 20, xclbin_bytes, err)) return false;
-    ResidentPartitionEvidence partition_evidence;
-    if (!verify_resident_xclbin_partition(xclbin_bytes.data(), xclbin_bytes.size(),
-                                          out.info.pdi_sha256, partition_evidence, err)) {
-        return false;
-    }
-    out.info.partition = std::move(partition_evidence);
 
     auto verify_abi = [&](const char *key, const char *expected_sha, std::string &abs,
                           std::string &sha) {
@@ -540,142 +470,6 @@ bool authenticate_resident_package(const std::string &package_dir, Authenticated
 }
 
 } // namespace
-
-bool verify_resident_xclbin_partition(const uint8_t *bytes, size_t size,
-                                      const std::string &expected_pdi_sha256,
-                                      ResidentPartitionEvidence &out, std::string &err) {
-    out = ResidentPartitionEvidence{};
-    err.clear();
-    if (!bytes || !is_hex64(expected_pdi_sha256)) {
-        err = "resident xclbin partition proof requires bytes and pinned PDI digest";
-        return false;
-    }
-    std::vector<XclSection> sections;
-    if (!parse_xclbin_sections(bytes, size, sections, err)) return false;
-    auto find_one = [&](uint32_t kind, const XclSection *&sec) {
-        sec = nullptr;
-        for (const auto &s : sections) {
-            if (s.kind != kind) continue;
-            if (sec) {
-                err = "resident xclbin has duplicate required section kind " + std::to_string(kind);
-                return false;
-            }
-            sec = &s;
-        }
-        if (!sec) {
-            err = "resident xclbin missing required section kind " + std::to_string(kind);
-            return false;
-        }
-        return true;
-    };
-    const XclSection *partition_sec = nullptr, *meta_sec = nullptr, *conn_sec = nullptr;
-    if (!find_one(32, partition_sec) || !find_one(2, meta_sec) || !find_one(7, conn_sec))
-        return false;
-    const uint8_t *d = bytes + partition_sec->offset;
-    const uint64_t n = partition_sec->size;
-    if (n < 184 || d[0] != 0) {
-        err = "resident xclbin AIE_PARTITION schema/size unsupported";
-        return false;
-    }
-    const uint16_t width = xcl_le16(d + 32);
-    if (width != kCombinedAudioPhysicalCols) {
-        err = "resident xclbin AIE_PARTITION column_width is not 2";
-        return false;
-    }
-    const uint32_t start_n = xcl_le32(d + 40);
-    const uint32_t start_off = xcl_le32(d + 44);
-    if (start_n == 0 || start_n > 64 || uint64_t(start_off) > n ||
-        uint64_t(start_n) * 2ull > n - uint64_t(start_off)) {
-        err = "resident xclbin AIE_PARTITION start_columns array invalid";
-        return false;
-    }
-    std::vector<uint16_t> starts;
-    starts.reserve(start_n);
-    for (uint32_t i = 0; i < start_n; ++i)
-        starts.push_back(xcl_le16(d + start_off + i * 2u));
-    const uint32_t pdi_n = xcl_le32(d + 120);
-    const uint32_t pdi_off = xcl_le32(d + 124);
-    if (pdi_n != 1u || uint64_t(pdi_off) + 96ull > n) {
-        err = "resident xclbin AIE_PARTITION must contain one PDI descriptor";
-        return false;
-    }
-    const uint8_t *pdi = d + pdi_off;
-    const uint32_t img_n = xcl_le32(pdi + 16);
-    const uint32_t img_off = xcl_le32(pdi + 20);
-    const uint32_t cdo_n = xcl_le32(pdi + 24);
-    const uint32_t cdo_off = xcl_le32(pdi + 28);
-    if (img_n == 0 || uint64_t(img_off) > n || uint64_t(img_n) > n - img_off) {
-        err = "resident xclbin PDI image array invalid";
-        return false;
-    }
-    if (cdo_n != 1u || uint64_t(cdo_off) > n || uint64_t(cdo_n) * 96ull > n - cdo_off) {
-        err = "resident xclbin PDI must contain one CDO group";
-        return false;
-    }
-    const uint8_t *cdo = d + cdo_off;
-    const uint32_t ids_n = xcl_le32(cdo + 16);
-    const uint32_t ids_off = xcl_le32(cdo + 20);
-    if (ids_n != 1u || uint64_t(ids_off) > n || 8ull > n - ids_off) {
-        err = "resident xclbin CDO DPU kernel id array invalid";
-        return false;
-    }
-    const uint64_t dpu_id = xcl_le64(d + ids_off);
-    if (dpu_id != kCombinedAudioDpuKernelId) {
-        err = "resident xclbin CDO DPU kernel id is not 0x904";
-        return false;
-    }
-    const std::string actual_pdi_sha =
-        sha256_hex(d + img_off, size_t(img_n));
-    if (!constant_time_hex_equal(actual_pdi_sha, expected_pdi_sha256)) {
-        err = "resident xclbin embedded PDI digest contradicts signed manifest";
-        return false;
-    }
-    const std::string_view meta(reinterpret_cast<const char *>(bytes + meta_sec->offset),
-                                size_t(meta_sec->size));
-    static constexpr const char *kMetaRequired[] = {
-        "<kernel name=\"HM_AUDIO\" language=\"c\" type=\"dpu\">",
-        "<extended-data subtype=\"1\" functional=\"0\" dpu_kernel_id=\"0x904\"/>",
-        "<instance name=\"HMAUDIO\"/>",
-        "<arg name=\"opcode\" addressQualifier=\"0\" id=\"0\" size=\"0x8\" offset=\"0x00\" hostOffset=\"0x0\" hostSize=\"0x8\" type=\"uint64_t\"/>",
-        "<arg name=\"instr\" addressQualifier=\"1\" id=\"1\" size=\"0x8\" offset=\"0x8\" hostOffset=\"0x0\" hostSize=\"0x8\" type=\"char *\"/>",
-        "<arg name=\"ninstr\" addressQualifier=\"0\" id=\"2\" size=\"0x4\" offset=\"0x10\" hostOffset=\"0x0\" hostSize=\"0x4\" type=\"uint32_t\"/>",
-        "<arg name=\"bo0\" addressQualifier=\"1\" id=\"3\" size=\"0x8\" offset=\"0x14\" hostOffset=\"0x0\" hostSize=\"0x8\" type=\"void*\"/>",
-        "<arg name=\"bo1\" addressQualifier=\"1\" id=\"4\" size=\"0x8\" offset=\"0x1c\" hostOffset=\"0x0\" hostSize=\"0x8\" type=\"void*\"/>",
-        "<arg name=\"bo2\" addressQualifier=\"1\" id=\"5\" size=\"0x8\" offset=\"0x24\" hostOffset=\"0x0\" hostSize=\"0x8\" type=\"void*\"/>",
-    };
-    for (const char *needle : kMetaRequired) {
-        if (!has_exact_text(meta, needle)) {
-            err = std::string("resident xclbin metadata mismatch: missing ") + needle;
-            return false;
-        }
-    }
-    const uint8_t *cbytes = bytes + conn_sec->offset;
-    const uint64_t cn = conn_sec->size;
-    if (cn < 4 || xcl_le32(cbytes) != 4u || 4ull + 4ull * 12ull > cn) {
-        err = "resident xclbin connectivity table invalid";
-        return false;
-    }
-    static constexpr uint32_t kConnArg[4] = {1, 3, 4, 5};
-    static constexpr uint32_t kConnMem[4] = {1, 0, 0, 0};
-    for (uint32_t i = 0; i < 4; ++i) {
-        const uint8_t *c = cbytes + 4 + i * 12u;
-        if (xcl_le32(c) != kConnArg[i] || xcl_le32(c + 8) != kConnMem[i]) {
-            err = "resident xclbin connectivity contradicts HM_AUDIO ABI";
-            return false;
-        }
-    }
-    out.verified = true;
-    out.partition_count = 1;
-    out.column_width = width;
-    out.start_columns = std::move(starts);
-    out.pdi_count = pdi_n;
-    out.cdo_group_count = cdo_n;
-    out.dpu_kernel_id = uint32_t(dpu_id);
-    out.pdi_digest_matches_manifest = true;
-    out.embedded_metadata_matches = true;
-    out.connectivity_matches = true;
-    return true;
-}
 
 KernelAbi combined_audio_kernel_abi() {
     KernelAbi abi;

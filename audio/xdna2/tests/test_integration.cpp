@@ -924,7 +924,6 @@ int main(int argc, char **argv) {
     if (const char *pkg = std::getenv("HALOMESH_RESIDENT_FINAL_DIR"); pkg && *pkg)
         test_resident_graph(f.dir, pkg);
 
-#ifndef HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE
     char err[256]{};
     void *ctx = nullptr;
     const auto &api = hm_audio_xdna2_backend_v2;
@@ -948,5 +947,4 @@ int main(int argc, char **argv) {
     CHECK(!unsetenv("HALOMESH_AUDIO_COLUMNS"));
     CHECK(!unsetenv("HALOMESH_AUDIO_XDNA2_AOT_DIR"));
     CHECK(!unsetenv("HALOMESH_AUDIO_DEVICE"));
-#endif
 }
