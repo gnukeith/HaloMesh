@@ -20,7 +20,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS, NEMO_PAGE_TOKENS, nemo_request_pages};
-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K};
+use crate::scheduler::{
+    AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K, StepGuard,
+};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
@@ -1703,11 +1705,6 @@ impl JobQueue {
             .any(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))
     }
 
-    fn pop_control(&self) -> Option<(QueueControl, u64)> {
-        let mut state = self.lock();
-        state.controls.pop_front()
-    }
-
     fn take_all(&self) -> Vec<Job> {
         let mut state = self.lock();
         let jobs: Vec<Job> = state.pending.drain(..).collect();
@@ -1844,7 +1841,8 @@ impl BatchSinkCtx {
         }
     }
 
-    /// Reuse the existing per-slot buffers across token steps.
+    /// Replacing a sink can run caller-owned Drop code. Always prepare
+    /// these reusable slots before the final dispatch checks.
     fn prepare<'a>(&mut self, step_id: u64, seqs: impl Iterator<Item = &'a ActiveSeq>) {
         self.step_id = step_id;
         let mut len = 0usize;
@@ -2839,7 +2837,7 @@ impl EngineWorker {
         engine: &EngineHandle,
         engine_health: Option<HmEngineHealthFn>,
         batch: &HmStepBatch,
-        fabric_gate: &FabricGate,
+        _step_guard: StepGuard<'_>,
         broken: &AtomicBool,
         next_step_id: &mut u64,
         ema: &mut EmaState,
@@ -2847,7 +2845,6 @@ impl EngineWorker {
         cb: HmTokenCb,
         cb_ctx: *mut c_void,
     ) -> Result<(), c_int> {
-        let _step_guard = fabric_gate.begin_step();
         let started = Instant::now();
         // SAFETY: `FfiBackend::new` guarantees `ctx` validity and that
         // `step_batch` never unwinds; `batch` and `cb_ctx` are live for the
@@ -3209,7 +3206,7 @@ impl EngineWorker {
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
-                &self.fabric_gate,
+                self.fabric_gate.begin_step(),
                 &self.broken,
                 &mut self.next_step_id,
                 &mut self.ema,
@@ -3770,7 +3767,7 @@ impl EngineWorker {
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
-                &self.fabric_gate,
+                self.fabric_gate.begin_step(),
                 &self.broken,
                 &mut self.next_step_id,
                 &mut self.ema,
@@ -3841,8 +3838,41 @@ impl EngineWorker {
         }
     }
 
+    // Native staging and the wait for Armor both precede this check.
+    // Keep the fabric until the synchronous step returns. A skipped batch
+    // must leave all pending cancels intact for the next control pass.
+    fn dispatch_guard<'a>(
+        &self,
+        fabric: &'a FabricGate,
+        active: &mut [ActiveSeq],
+    ) -> Option<StepGuard<'a>> {
+        let guard = fabric.begin_step();
+        {
+            let state = self.queue.lock();
+            if state.closed || !state.controls.is_empty() || self.broken.load(Ordering::Acquire) {
+                return None;
+            }
+        }
+        let mut ready = true;
+        for seq in active {
+            if seq.terminal.is_some() {
+                continue;
+            }
+            if seq.cancel.load(Ordering::Acquire) {
+                seq.terminal = Some(Err(BackendError::Cancelled));
+            } else if !seq.job.authorized() {
+                seq.terminal = Some(Err(BackendError::KeyRevoked));
+            } else {
+                continue;
+            }
+            ready = false;
+        }
+        ready.then_some(guard)
+    }
+
     fn run_decode_batch(
         &mut self,
+        fabric: &FabricGate,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
@@ -3892,17 +3922,20 @@ impl EngineWorker {
             slot.kind = HM_STEP_KIND_DECODE;
             slot.flags = HM_STEP_FLAG_EMIT;
         }
-        self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
             step_id,
             self.decode_indices.iter().map(|&index| &active[index]),
         );
+        let Some(step_guard) = self.dispatch_guard(fabric, active) else {
+            return;
+        };
+        self.pack_staged_cancels(pending_cancels);
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
         let status = Self::call_engine_step(
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            &self.fabric_gate,
+            step_guard,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -3960,6 +3993,7 @@ impl EngineWorker {
     /// All slots share the ring. Nano can pack one full solo chunk per rank.
     fn run_ring_batch(
         &mut self,
+        fabric: &FabricGate,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
@@ -3981,7 +4015,8 @@ impl EngineWorker {
         let n_decode = self.decode_indices.len();
         let mut chunks = [(0, 0); HM_ENGINE_WORLD_SIZE as usize];
         let mut count = 0;
-        if self.nano_ring() {
+        let multi_owner = self.nano_ring();
+        if multi_owner {
             let mut rows = HM_STEP_PREFILL_RING_TOKENS - n_decode;
             // Each owner runs its whole chunk. Apply hard caps from the first
             // emission and the measured step budget once a stream is decoding.
@@ -4015,16 +4050,14 @@ impl EngineWorker {
                 }
             }
             if count == 0 {
-                self.run_decode_batch(active, pending_cancels);
+                self.run_decode_batch(fabric, active, pending_cancels);
                 return;
             }
         } else {
             let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
                 return;
             };
-            let seq = &mut active[chosen];
-            *cursor = seq.seq_id.wrapping_add(1).max(1);
-            seq.prefill_mixed = true;
+            let seq = &active[chosen];
             let remaining = seq.total.saturating_sub(seq.prefill_offset);
             let ring_cap = HM_STEP_PREFILL_RING_TOKENS - n_decode;
             let chunk_cap = self
@@ -4103,7 +4136,6 @@ impl EngineWorker {
         self.batch.batch.token_ring_slot = HM_PREFILL_RING_SLOT;
         self.batch.batch.token_ring_offset = 0;
         self.batch.batch.token_ring_count = ring_count;
-        self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
             step_id,
             chunks
@@ -4111,12 +4143,16 @@ impl EngineWorker {
                 .map(|&(index, _)| &active[index])
                 .chain(self.decode_indices.iter().map(|&index| &active[index])),
         );
+        let Some(step_guard) = self.dispatch_guard(fabric, active) else {
+            return;
+        };
+        self.pack_staged_cancels(pending_cancels);
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
         let status = Self::call_engine_step(
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            &self.fabric_gate,
+            step_guard,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -4136,6 +4172,10 @@ impl EngineWorker {
         self.complete_staged_cancels();
         for (slot_index, &(index, chunk)) in chunks.iter().enumerate() {
             let seq = &mut active[index];
+            if !multi_owner {
+                *cursor = seq.seq_id.wrapping_add(1).max(1);
+                seq.prefill_mixed = true;
+            }
             seq.prefill_offset += chunk;
             seq.prefill_done = seq.prefill_offset == seq.total;
             Self::apply_track(seq, &self.sink_ctx.seqs[slot_index], false);
@@ -4155,6 +4195,7 @@ impl EngineWorker {
 
     fn run_prefill_batch(
         &mut self,
+        fabric: &FabricGate,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
@@ -4166,7 +4207,6 @@ impl EngineWorker {
             return;
         };
         let seq_id = active[chosen].seq_id;
-        *cursor = seq_id.wrapping_add(1).max(1);
         let prefix_tokens = active[chosen].prefix_tokens;
         let total = active[chosen].total;
         let offset = active[chosen].prefill_offset;
@@ -4179,9 +4219,6 @@ impl EngineWorker {
         // solo prompts (including when only deferred same-scope waiters are
         // queued behind this prefill) or when the prompt finishes in one step.
         let full_chunk = !has_decode && !active[chosen].prefill_mixed && use_ring;
-        if has_decode {
-            active[chosen].prefill_mixed = true;
-        }
         let chunk_cap = if use_ring {
             if full_chunk || active[chosen].prefill_yoco {
                 self.solo_chunk_cap(remaining)
@@ -4248,17 +4285,20 @@ impl EngineWorker {
             self.batch.batch.n_inline_tokens = chunk as u32;
             self.batch.batch.inline_tokens[..chunk].copy_from_slice(&tail[offset..offset + chunk]);
         }
+        self.sink_ctx
+            .prepare(step_id, std::iter::once(&active[chosen]));
+        let Some(step_guard) = self.dispatch_guard(fabric, active) else {
+            return;
+        };
         if !can_yoco {
             self.pack_staged_cancels(pending_cancels);
         }
-        self.sink_ctx
-            .prepare(step_id, std::iter::once(&active[chosen]));
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
         let status = Self::call_engine_step(
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            &self.fabric_gate,
+            step_guard,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -4275,6 +4315,8 @@ impl EngineWorker {
             return;
         }
         self.complete_staged_cancels();
+        *cursor = seq_id.wrapping_add(1).max(1);
+        active[chosen].prefill_mixed |= has_decode;
         active[chosen].prefill_offset = offset + chunk;
         if last {
             active[chosen].prefill_done = true;
@@ -4382,6 +4424,7 @@ impl EngineWorker {
         // Nano cannot prove a live sequence belongs to a different scope.
         // Cancel the target immediately, then drain peers before native revoke.
         let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
+        let fabric = Arc::clone(&self.fabric_gate);
         let idle_width = if self.nano_ring() {
             self.max_batch_seqs
         } else {
@@ -4391,6 +4434,7 @@ impl EngineWorker {
             self.queue.wait_until_work_or_closed(None, idle_width);
         }
         loop {
+            let closed;
             loop {
                 let resume = waiting.front().is_some_and(|(control, _, _)| {
                     let QueueControl::PurgeUser { drain_until, .. } = control;
@@ -4400,10 +4444,13 @@ impl EngineWorker {
                 });
                 let (control, control_seq, prior) = if resume {
                     waiting.pop_front().expect("pending purge")
-                } else if let Some((control, seq)) = self.queue.pop_control() {
-                    (control, seq, 0)
                 } else {
-                    break;
+                    let mut state = self.queue.lock();
+                    let Some((control, seq)) = state.controls.pop_front() else {
+                        closed = state.closed;
+                        break;
+                    };
+                    (control, seq, 0)
                 };
                 match control {
                     QueueControl::PurgeUser {
@@ -4561,7 +4608,7 @@ impl EngineWorker {
                 self.flush_orphan_cancels();
                 continue;
             }
-            if self.queue.is_closed() {
+            if closed {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 fail_jobs(self.queue.take_all(), BackendError::Unavailable);
                 panic_guard.armed = false;
@@ -4574,14 +4621,8 @@ impl EngineWorker {
                 continue;
             }
             for seq in active.iter_mut() {
-                if seq.terminal.is_some() {
-                    continue;
-                }
-                if seq.cancel.load(Ordering::Acquire) {
+                if seq.terminal.is_none() && seq.cancel.load(Ordering::Acquire) {
                     seq.terminal = Some(Err(BackendError::Cancelled));
-                } else if !seq.job.authorized() {
-                    // Revocation can be visible before the purge is queued.
-                    seq.terminal = Some(Err(BackendError::KeyRevoked));
                 }
             }
             self.drain_terminals(&mut active, &mut pending_cancels);
@@ -4626,19 +4667,36 @@ impl EngineWorker {
                     && self.mixed_batch_enabled
                     && self.ext.stage_prefill_tokens.is_some());
             if has_prefill && share_ring {
-                self.run_ring_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                self.run_ring_batch(
+                    &fabric,
+                    &mut active,
+                    &mut pending_cancels,
+                    &mut prefill_cursor,
+                );
             } else if has_decode && has_prefill {
+                let step = self.next_step_id;
                 if prefer_prefill {
-                    self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
-                    prefer_prefill = false;
+                    self.run_prefill_batch(
+                        &fabric,
+                        &mut active,
+                        &mut pending_cancels,
+                        &mut prefill_cursor,
+                    );
                 } else {
-                    self.run_decode_batch(&mut active, &mut pending_cancels);
-                    prefer_prefill = true;
+                    self.run_decode_batch(&fabric, &mut active, &mut pending_cancels);
+                }
+                if self.next_step_id != step {
+                    prefer_prefill = !prefer_prefill;
                 }
             } else if has_decode {
-                self.run_decode_batch(&mut active, &mut pending_cancels);
+                self.run_decode_batch(&fabric, &mut active, &mut pending_cancels);
             } else {
-                self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                self.run_prefill_batch(
+                    &fabric,
+                    &mut active,
+                    &mut pending_cancels,
+                    &mut prefill_cursor,
+                );
             }
         }
     }
@@ -8825,7 +8883,7 @@ mod tests {
             })
             .is_ok()
         );
-        let (control, _seq) = q.pop_control().expect("control");
+        let (control, _seq) = q.lock().controls.pop_front().expect("control");
         let legacy_token = match control {
             QueueControl::PurgeUser { token, .. } => token,
         };
@@ -8969,7 +9027,7 @@ mod tests {
             .is_ok()
         );
         assert!(!q.lock().collecting(3));
-        q.pop_control().unwrap();
+        q.lock().controls.pop_front().unwrap();
         q.finish_purge(86, 1, true);
         assert!(q.lock().collecting(3));
         q.shutdown();
