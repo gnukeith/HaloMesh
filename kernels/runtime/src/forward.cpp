@@ -600,6 +600,14 @@ static hm_engine_status_t compress_batch(Engine &e, const ModelWeights::LayerW &
         return HM_ENGINE_E_HIP;
     ops::rope_apply(e.comp_key,positions,groups,kIndexDim,kRopeDim,layer,0);
     ops::rope_apply(e.comp_latent,positions,groups,kKVDim,kRopeDim,layer,0);
+    if (e.df2_capture_active() && layer == kCandidateLayer) {
+        if (base + groups > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+        if (hipMemcpyAsync(e.df2_kv_staged + size_t(base)*kKVDim, e.comp_latent,
+                           size_t(groups)*kKVDim*2, hipMemcpyDeviceToDevice,
+                           static_cast<hipStream_t>(e.stream)) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+        e.df2_step.has_kv = true;
+    }
     const unsigned stride = index_stride(batch->max_groups,cr);
     const unsigned cap = kSeqPageTableTmpBytes/(stride*4);
     auto *last = cr == 1 ? positions : e.group_last_dev;
@@ -643,6 +651,17 @@ static hm_engine_status_t pack_window(Engine &e, const ModelWeights::LayerW &L, 
         auto *dst = e.dfly_staged + (size_t((layer-28)/4)*kMaxRows+base)*kKVDim;
         if (hipMemcpyAsync(dst, e.kv_full, size_t(rows)*kKVDim*2, hipMemcpyDeviceToDevice,
                            static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
+    }
+    if (e.df2_capture_active()) {
+        const int df2_st = df2::stage_slot_for_layer(layer);
+        if (df2_st >= 0) {
+            if (base + rows > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+            auto *dst = e.df2_win_staged + (size_t(df2_st)*e.df2_capture_rows+base)*kKVDim;
+            if (hipMemcpyAsync(dst, e.kv_full, size_t(rows)*kKVDim*2, hipMemcpyDeviceToDevice,
+                               static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            e.df2_step.win |= (1u << uint32_t(df2_st));
+        }
     }
     if (hm_window_kv_quant_fp8(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full), e.packed_qkv, rows) !=
         HM_OK)
@@ -802,6 +821,19 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             if (st != HM_ENGINE_OK) return st;
             if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36))
                 ops::multi_picks(e,desc,(layer-28)/4,base);
+            if (e.df2_capture_active()) {
+                const int df2_st = df2::stage_slot_for_layer(layer);
+                if (df2_st >= 0) {
+                    if (base + rows > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+                    auto *dst = e.df2_picks_staged +
+                                (size_t(df2_st)*e.df2_capture_rows+base)*kIndexTopK;
+                    if (hipMemcpyAsync(dst, e.topk_pos + size_t(base)*kIndexTopK,
+                                       size_t(rows)*kIndexTopK*4, hipMemcpyDeviceToDevice,
+                                       static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                        return HM_ENGINE_E_HIP;
+                    e.df2_step.picks |= (1u << uint32_t(df2_st));
+                }
+            }
         }
     }
     if (!multi) for (const Run &run : runs) {
@@ -895,6 +927,14 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             }
             if (candidate_src && e.dfly_global_kv)
                 ops::dfly_global_kv_store(e, slot, gcount, graph);
+            if (candidate_src && e.df2_capture_active()) {
+                if (base + r0 + gcount > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+                if (hipMemcpyAsync(e.df2_kv_staged + size_t(base + r0)*kKVDim, e.comp_latent,
+                                   size_t(gcount)*kKVDim*2, hipMemcpyDeviceToDevice,
+                                   static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                    return HM_ENGINE_E_HIP;
+                e.df2_step.has_kv = true;
+            }
             for (uint32_t g0 = 0; g0 < gcount; g0 += kSeqPageTableTmpRows) {
                 uint32_t batch = std::min<uint32_t>(kSeqPageTableTmpRows, gcount - g0);
                 if (!graph)
@@ -936,6 +976,19 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         if (idx_src) {
             st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot);
             if (st != HM_ENGINE_OK) return st;
+            if (e.df2_capture_active()) {
+                const int df2_st = df2::stage_slot_for_layer(layer);
+                if (df2_st >= 0) {
+                    if (base + r0 + cnt > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+                    auto *dst = e.df2_picks_staged +
+                                (size_t(df2_st)*e.df2_capture_rows + base + r0)*kIndexTopK;
+                    if (hipMemcpyAsync(dst, e.topk_pos + size_t(base + r0)*kIndexTopK,
+                                       size_t(cnt)*kIndexTopK*4, hipMemcpyDeviceToDevice,
+                                       static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                        return HM_ENGINE_E_HIP;
+                    e.df2_step.picks |= (1u << uint32_t(df2_st));
+                }
+            }
         }
         if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36)) {
             const uint32_t stage = (layer - 28) / 4;
@@ -1235,7 +1288,7 @@ bool replicated_decode(const ModelWeights &w) {
 }
 
 static int graph_shape(const Engine &e, unsigned rows, std::span<const Run> runs) {
-    if (!e.hip_graphs || runs.size() != 1 || e.plan.slots.size() != 1 ||
+    if (!e.hip_graphs || e.df2_capture_active() || runs.size() != 1 || e.plan.slots.size() != 1 ||
         e.plan.slots.front().kind || e.plan.n_image_rows || e.plan.spec_verify != (rows > 1) ||
         e.slot_seq[runs.front().seqslot]->captures.size) return -1;
     int shape = decode_shape(rows,runs.front().p0);
@@ -1329,6 +1382,17 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 return HM_ENGINE_E_HIP;
             st = normalize();
             if (st != HM_ENGINE_OK) return st;
+            if (!ffn && e.df2_capture_active()) {
+                const int tap = df2::tap_slot_for_pre_layer(layer);
+                if (tap >= 0) {
+                    if (base + n > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+                    auto *dst = e.df2_tap_staged + (size_t(tap)*e.df2_capture_rows + base)*kHidden;
+                    if (hipMemcpyAsync(dst, x, size_t(n)*kHidden*2, hipMemcpyDeviceToDevice,
+                                       static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                        return HM_ENGINE_E_HIP;
+                    e.df2_step.taps |= (1u << uint32_t(tap));
+                }
+            }
             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
                                             !e.pipe && batch.start && e.plan.slots.size() == 1);
@@ -1380,6 +1444,14 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 st = ops::hc_pre_rmsnorm(next,mix,24,bf_ptr(w.norm),n,x);
                 if (st != HM_ENGINE_OK) return st;
             }
+        }
+        if (final && e.df2_capture_active()) {
+            if (base + n > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+            auto *dst = e.df2_tap_staged + (size_t(3)*e.df2_capture_rows + base)*kHidden;
+            if (hipMemcpyAsync(dst, x, size_t(n)*kHidden*2, hipMemcpyDeviceToDevice,
+                               static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            e.df2_step.taps |= (1u << 3u);
         }
         if (result != (ffn ? e.ffn_out_x : e.attn_out_x)+size_t(base)*kHidden) {
             st = record_consumed(e);
@@ -1835,8 +1907,13 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
     /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
     e.prefetch.post(rows);
     hm_engine_status_t st;
+    if (e.df2_capture_active()) {
+        if (rows > e.df2_capture_rows) return HM_ENGINE_E_CAPACITY;
+        e.df2_step.reset(rows);
+    }
     auto &first_seq = *e.slot_seq[runs.front().seqslot];
-    const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
+    const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,
+                        e.yoco_skip && !e.df2_capture_active(),first_seq.cuts);
     st = target_layers(e,rows,runs,eng_prefetch,yoco);
     if (st != HM_ENGINE_OK) return st;
     if (yoco.active())
@@ -1918,6 +1995,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
             const bool prefill = plan.slots[run.slot_index].kind == 1;
             const auto count = run.count;
             if (prefill && !(plan.slots[run.slot_index].flags & 1u)) {
+                if (e.df2_capture_active()) {
+                    st = df2::commit_device_span(e, *s, run.row0, count, tok.data() + run.row0,
+                                                 run.p0, true);
+                    if (st != HM_ENGINE_OK) return st;
+                }
                 s->processed += count;
                 continue;
             }
@@ -2038,6 +2120,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
                 if (st != HM_ENGINE_OK) return st;
             }
+            if (e.df2_capture_active()) {
+                st = df2::commit_device_span(e, *s, run.row0, valid_rows, tok.data() + run.row0,
+                                             run.p0, prefill);
+                if (st != HM_ENGINE_OK) return st;
+            }
             if (!prefill) s->observe(count,valid_rows);
             s->processed += valid_rows;
             for (uint32_t tok_id : emitted_tokens) {
@@ -2090,7 +2177,16 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
             requests[pending++] = {s,token};
         }
     }
-    for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
+    for (const auto &run : runs) {
+        SeqState *s = e.slot_seq[run.seqslot];
+        if (e.df2_capture_active()) {
+            const bool prefill = plan.slots[run.slot_index].kind == 1;
+            st = df2::commit_device_span(e, *s, run.row0, run.count, tok.data() + run.row0,
+                                         run.p0, prefill);
+            if (st != HM_ENGINE_OK) return st;
+        }
+        s->processed += run.count;
+    }
     return finish();
 }
 

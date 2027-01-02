@@ -17,15 +17,6 @@
 
 namespace hmrt {
 
-void vision_note_purge(VisionCache &cache, uint64_t scope);
-void vision_release_cache(VisionCache &cache);
-
-static void secure_zero_host(void *ptr, size_t len) noexcept {
-    if (!ptr || !len) return;
-    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
-    for (size_t i = 0; i < len; ++i) p[i] = 0;
-}
-
 static constexpr uint32_t kPlanMagic = 0x484D5034u;
 static constexpr uint32_t kCmdReady = 0x484D5244u;
 static constexpr uint32_t kCmdHeartbeat = 0x484D4842u;
@@ -139,6 +130,12 @@ void workspace_free(Engine &e) {
     e.ws_bytes = 0;
     e.dfly_global_kv = nullptr;
     e.prefix_storage = nullptr;
+    e.df2_tap_staged = nullptr;
+    e.df2_kv_staged = nullptr;
+    e.df2_win_staged = nullptr;
+    e.df2_picks_staged = nullptr;
+    e.df2_step = {};
+    e.df2_session.reset();
     e.pending_prefix.clear();
     e.baselines = {};
     for (auto &cp : e.prefixes) cp = {};
@@ -150,13 +147,8 @@ void workspace_free(Engine &e) {
     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
-    if (e.vision_upload) {
-        secure_zero_host(e.vision_upload, kVisionUploadBytes);
-        report_cleanup(hipHostFree(e.vision_upload));
-        e.vision_upload = nullptr;
-    }
+    if (e.vision_upload) { report_cleanup(hipHostFree(e.vision_upload)); e.vision_upload = nullptr; }
     if (e.vision_cache.data) report_cleanup(hipFree(e.vision_cache.data));
-    vision_release_cache(e.vision_cache);
     e.vision_cache = {};
     if (e.vision_scratch) { report_cleanup(hipFree(e.vision_scratch)); e.vision_scratch = nullptr; }
     if (e.device_error_mapped) {
@@ -422,6 +414,7 @@ void seq_reset(Engine &e, SeqState &s) {
         if (pg != UINT32_MAX) release_page(e, pg);
     if (s.slot >= 0 && s.slot < int(e.slot_seq.size()) && e.slot_seq[s.slot] == &s)
         e.slot_seq[s.slot] = nullptr;
+    if (e.df2_session) e.df2_session->erase(s.seq_id);
     auto it = e.seqs.find(s.seq_id);
     if (it != e.seqs.end() && it->second == &s) e.seqs.erase(it);
     delete &s;
@@ -579,7 +572,8 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_SUFFIX_MIN_MATCH", e.suffix_min, 4, 12) ||
         !number("HALOMESH_DFLY_KV_PAGES", e.dfly_kv_page_cap, 0, HM_KV_PAGE_SLOTS) ||
         !number("HALOMESH_DFLY_SHORTLIST_K", e.shortlist, 0, kVocab) ||
-        !number("HALOMESH_DFLY_FULL_HEAD", full, 0, 1)) return false;
+        !number("HALOMESH_DFLY_FULL_HEAD", full, 0, 1) ||
+        !number("HALOMESH_DF2TRC2_CAPTURE_ROWS", e.df2_capture_rows, 0, kMaxRows)) return false;
     if (const char *value = std::getenv("HALOMESH_PREFIX_PRELOAD_MAX_BYTES")) {
         auto *end = value+std::strlen(value);
         auto r = std::from_chars(value,end,e.preload_bytes);
@@ -1308,50 +1302,14 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
 // failure participates in the acknowledgement so a peer cannot serve stale data.
 static hm_engine_status_t purge_rank(Engine &e, uint64_t scope) {
     bool ok = true;
-    vision_note_purge(e.vision_cache, scope);
-    bool scrubbed_gpu = false;
-    auto stream = static_cast<hipStream_t>(e.stream);
-    for (auto &entry : e.vision_cache.entries) {
-        if (entry.scope_hash != scope) continue;
-        if (e.vision_cache.data) {
-            if (hipMemsetAsync(e.vision_cache.rows(&entry), 0, kVisionSlotBytes, stream) != hipSuccess)
-                ok = false;
-            scrubbed_gpu = true;
-        }
-        entry = {};
-    }
-    if (e.vision_scratch && e.vision_scratch_bytes) {
-        if (hipMemsetAsync(e.vision_scratch, 0, e.vision_scratch_bytes, stream) != hipSuccess)
-            ok = false;
-        scrubbed_gpu = true;
-    }
-    if (e.img_embed) {
-        if (hipMemsetAsync(e.img_embed, 0, size_t(kMaxRows) * kHidden * sizeof(uint16_t), stream) !=
-            hipSuccess)
-            ok = false;
-        scrubbed_gpu = true;
-    }
-    if (scrubbed_gpu || (e.stream && e.vision_upload)) {
-        if (hipStreamSynchronize(stream) != hipSuccess) ok = false;
-    }
-    if (e.vision_upload) secure_zero_host(e.vision_upload, kVisionUploadBytes);
+    for (auto &entry : e.vision_cache.entries)
+        if (entry.scope_hash == scope) entry = {};
     auto matches = [&](const auto &images) {
         return !images.empty() && images.front().scope_hash == scope;
     };
-    auto scrub_images = [](auto &images) {
-        for (auto &img : images) secure_zero_host(img.bytes.data(), img.bytes.size());
-    };
-    for (auto it = e.pending_images.begin(); it != e.pending_images.end();) {
-        if (matches(it->second)) {
-            scrub_images(it->second);
-            it = e.pending_images.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    std::erase_if(e.pending_images,[&](const auto &p) { return matches(p.second); });
     for (auto &[id,seq] : e.seqs) {
         if (!matches(seq->images)) continue;
-        scrub_images(seq->images);
         seq->images.clear();
         seq->next_image = 0;
     }

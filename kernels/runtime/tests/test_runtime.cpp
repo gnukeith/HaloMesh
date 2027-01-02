@@ -5284,6 +5284,258 @@ static void test_shortlist() {
     }
 }
 
+static void test_df2_capture() {
+    // 1. Fixed binary header and layer-mapping contracts.
+    static_assert(sizeof(df2::Header) == 136);
+    static_assert(offsetof(df2::Header, checksum) == 104);
+    CHECK(df2::tap_slot_for_pre_layer(9) == 0);
+    CHECK(df2::tap_slot_for_pre_layer(15) == 1);
+    CHECK(df2::tap_slot_for_pre_layer(21) == 2);
+    CHECK(df2::tap_slot_for_pre_layer(8) == -1 && df2::tap_slot_for_pre_layer(14) == -1 &&
+          df2::tap_slot_for_pre_layer(20) == -1 && df2::tap_slot_for_pre_layer(39) == -1);
+    CHECK(df2::stage_slot_for_layer(24) == 0 && df2::stage_slot_for_layer(28) == 1 &&
+          df2::stage_slot_for_layer(32) == 2 && df2::stage_slot_for_layer(36) == 3 &&
+          df2::stage_slot_for_layer(20) == -1);
+    CHECK(df2::stage_bytes(0) == 0);
+
+    // 2. Workspace layout: zero bytes & null pointers when OFF; exact bounds & no overlap when ON.
+    {
+        Engine e_off, e_on;
+        e_off.cfg.kv_pool_bytes = e_on.cfg.kv_pool_bytes = size_t(2048) * HM_KV_PAGE_BYTES;
+        e_off.pingpong = e_on.pingpong = false;
+        e_off.w.layers.resize(kLayers);
+        e_on.w.layers.resize(kLayers);
+        auto b_off = workspace_layout(e_off);
+        e_on.df2_capture_rows = 64;
+        auto b_on = workspace_layout(e_on);
+        CHECK(b_on.arena == b_off.arena + df2::stage_bytes(64));
+        CHECK(b_on.private_lane == b_off.private_lane && b_on.staging == b_off.staging);
+        e_on.ws = static_cast<uint8_t *>(
+            mmap(nullptr, b_on.arena, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+        CHECK(e_on.ws != MAP_FAILED);
+        CHECK(workspace_layout(e_on).arena == b_on.arena);
+        CHECK(e_on.df2_tap_staged && e_on.df2_kv_staged && e_on.df2_win_staged &&
+              e_on.df2_picks_staged);
+        auto *lo = e_on.ws, *hi = e_on.ws + b_on.arena;
+        auto *tap_b = reinterpret_cast<uint8_t *>(e_on.df2_tap_staged);
+        auto *kv_b = reinterpret_cast<uint8_t *>(e_on.df2_kv_staged);
+        auto *win_b = reinterpret_cast<uint8_t *>(e_on.df2_win_staged);
+        auto *pick_b = reinterpret_cast<uint8_t *>(e_on.df2_picks_staged);
+        CHECK(tap_b >= lo && tap_b + size_t(df2::kTaps) * 64u * kHidden * 2u <= kv_b);
+        CHECK(kv_b + size_t(64u) * kKVDim * 2u <= win_b);
+        CHECK(win_b + size_t(df2::kStages) * 64u * kKVDim * 2u <= pick_b);
+        CHECK(pick_b + size_t(df2::kStages) * 64u * kIndexTopK * 4u <= hi);
+        CHECK(munmap(e_on.ws, b_on.arena) == 0);
+        e_on.ws = nullptr;
+    }
+
+    // 3. runtime_options parsing: default 0, valid positive value, fail-closed on invalid input.
+    {
+        unsetenv("HALOMESH_DF2TRC2_CAPTURE_ROWS");
+        Engine e;
+        CHECK(runtime_options(e) && !e.df2_capture_active() && e.df2_capture_rows == 0);
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "576", 1);
+        CHECK(runtime_options(e) && e.df2_capture_active() && e.df2_capture_rows == 576);
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "8193", 1);
+        CHECK(!runtime_options(e));
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "-1", 1);
+        CHECK(!runtime_options(e));
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "bad", 1);
+        CHECK(!runtime_options(e));
+        unsetenv("HALOMESH_DF2TRC2_CAPTURE_ROWS");
+    }
+
+    // 4. Commit-gated accumulation + speculative rejection drop + fail-closed validation + atomic I/O.
+    auto make_step = [](uint32_t p0, uint32_t count, const std::vector<uint32_t> &toks,
+                        std::array<std::vector<uint16_t>, df2::kTaps> &taps,
+                        std::vector<uint16_t> &kv,
+                        std::array<std::vector<uint16_t>, df2::kStages> &win,
+                        std::array<std::vector<int32_t>, df2::kStages> &picks) {
+        CHECK(toks.size() == count);
+        for (uint32_t t = 0; t < df2::kTaps; ++t) {
+            taps[t].resize(size_t(count) * kHidden);
+            for (uint32_t r = 0; r < count; ++r) {
+                uint16_t v = f32_to_bf16(0.125f * float(t + 1) + 0.01f * float(p0 + r));
+                std::fill_n(taps[t].data() + size_t(r) * kHidden, kHidden, v);
+            }
+        }
+        kv.resize(size_t(count) * kKVDim);
+        for (uint32_t r = 0; r < count; ++r)
+            std::fill_n(kv.data() + size_t(r) * kKVDim, kKVDim,
+                        f32_to_bf16(0.25f + 0.02f * float(p0 + r)));
+        for (uint32_t s = 0; s < df2::kStages; ++s) {
+            win[s].resize(size_t(count) * kKVDim);
+            picks[s].assign(size_t(count) * kIndexTopK, -1);
+            for (uint32_t r = 0; r < count; ++r) {
+                std::fill_n(win[s].data() + size_t(r) * kKVDim, kKVDim,
+                            f32_to_bf16(-0.5f * float(s + 1) + 0.01f * float(p0 + r)));
+                uint32_t lim = std::min<uint32_t>(p0 + r + 1u, uint32_t(kIndexTopK));
+                for (uint32_t k = 0; k < lim; ++k) picks[s][size_t(r) * kIndexTopK + k] = int32_t(k);
+            }
+        }
+    };
+
+    df2::CaptureSession sess;
+    auto &cap = sess.get_or_create(7);
+    df2::StepMasks full_masks{df2::kTapFullMask, df2::kStageFullMask, df2::kStageFullMask, true, 6};
+    std::string err;
+
+    // Incomplete masks MUST fail closed (never synthesize missing Layer 8 tap / Layer 24 picks / KV).
+    {
+        std::array<std::vector<uint16_t>, df2::kTaps> taps;
+        std::vector<uint16_t> kv;
+        std::array<std::vector<uint16_t>, df2::kStages> win;
+        std::array<std::vector<int32_t>, df2::kStages> picks;
+        std::vector<uint32_t> ptoks = {10, 11, 12, 13};
+        make_step(0, 4, ptoks, taps, kv, win, picks);
+        std::array<const uint16_t *, df2::kTaps> tp{taps[0].data(), taps[1].data(), taps[2].data(), taps[3].data()};
+        std::array<const uint16_t *, df2::kStages> wp{win[0].data(), win[1].data(), win[2].data(), win[3].data()};
+        std::array<const int32_t *, df2::kStages> pp{picks[0].data(), picks[1].data(), picks[2].data(), picks[3].data()};
+
+        df2::StepMasks missing_tap = full_masks;
+        missing_tap.taps &= ~1u;
+        CHECK(!cap.commit_host_span(missing_tap, 0, 4, true, ptoks.data(), tp, kv.data(), wp, pp, &err));
+        df2::StepMasks missing_stage0 = full_masks;
+        missing_stage0.picks &= ~1u;
+        CHECK(!cap.commit_host_span(missing_stage0, 0, 4, true, ptoks.data(), tp, kv.data(), wp, pp, &err));
+        df2::StepMasks missing_kv = full_masks;
+        missing_kv.has_kv = false;
+        CHECK(!cap.commit_host_span(missing_kv, 0, 4, true, ptoks.data(), tp, kv.data(), wp, pp, &err));
+        // Decode commit at processed == 0 MUST be rejected.
+        CHECK(!cap.commit_host_span(full_masks, 0, 1, false, ptoks.data(), tp, kv.data(), wp, pp, &err));
+
+        // Commit valid 4-token prompt prefill.
+        CHECK(cap.commit_host_span(full_masks, 0, 4, true, ptoks.data(), tp, kv.data(), wp, pp, &err));
+        CHECK(cap.prompt == 4 && cap.committed_rows() == 4);
+    }
+
+    // Speculative step with 6 staged rows, only 4 accepted (rows 4,5 rejected with sentinel token 99999).
+    {
+        std::array<std::vector<uint16_t>, df2::kTaps> taps;
+        std::vector<uint16_t> kv;
+        std::array<std::vector<uint16_t>, df2::kStages> win;
+        std::array<std::vector<int32_t>, df2::kStages> picks;
+        std::vector<uint32_t> dtoks = {20, 21, 22, 23, 99999, 99998};
+        make_step(4, 6, dtoks, taps, kv, win, picks);
+        std::array<const uint16_t *, df2::kTaps> tp{taps[0].data(), taps[1].data(), taps[2].data(), taps[3].data()};
+        std::array<const uint16_t *, df2::kStages> wp{win[0].data(), win[1].data(), win[2].data(), win[3].data()};
+        std::array<const int32_t *, df2::kStages> pp{picks[0].data(), picks[1].data(), picks[2].data(), picks[3].data()};
+        CHECK(cap.commit_host_span(full_masks, 4, 4, false, dtoks.data(), tp, kv.data(), wp, pp, &err));
+        CHECK(cap.committed_rows() == 8);
+        for (int32_t t : cap.tokens) CHECK(t != 99999 && t != 99998);
+    }
+
+    // Subsequent decode step starts contiguously at abs_pos == 8 (4 more tokens -> total 12, tail 8 >= 6).
+    {
+        std::array<std::vector<uint16_t>, df2::kTaps> taps;
+        std::vector<uint16_t> kv;
+        std::array<std::vector<uint16_t>, df2::kStages> win;
+        std::array<std::vector<int32_t>, df2::kStages> picks;
+        std::vector<uint32_t> dtoks = {30, 31, 32, 33};
+        make_step(8, 4, dtoks, taps, kv, win, picks);
+        std::array<const uint16_t *, df2::kTaps> tp{taps[0].data(), taps[1].data(), taps[2].data(), taps[3].data()};
+        std::array<const uint16_t *, df2::kStages> wp{win[0].data(), win[1].data(), win[2].data(), win[3].data()};
+        std::array<const int32_t *, df2::kStages> pp{picks[0].data(), picks[1].data(), picks[2].data(), picks[3].data()};
+        // Gap at p0 == 9 must be refused.
+        CHECK(!cap.commit_host_span(full_masks, 9, 4, false, dtoks.data(), tp, kv.data(), wp, pp, &err));
+        CHECK(cap.commit_host_span(full_masks, 8, 4, false, dtoks.data(), tp, kv.data(), wp, pp, &err));
+        CHECK(cap.committed_rows() == 12);
+    }
+
+    // Export both synthetic (teacher_k=0) and real-mode (teacher_k=32 + sampled meta) and test atomic I/O + tamper/DF2TRC1/symlink rejection.
+    df2::TraceBuffer tb;
+    CHECK(cap.export_trace(tb, /*full_hidden=*/false, /*synthetic=*/true, sess.target_id, sess.tokenizer_id, &err));
+
+    char tmpl[] = "/tmp/hm_df2trc2_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    CHECK(chmod(dir, 0700) == 0);
+    std::string trace_path = std::string(dir) + "/sample.df2trc2";
+    CHECK(df2::write_trace_atomic(trace_path, tb, /*allow_synthetic=*/true, &err));
+    struct stat st{};
+    CHECK(stat(trace_path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    // Real mode refuses synthetic flag; allow_synthetic=true roundtrips identically.
+    df2::TraceBuffer loaded;
+    CHECK(!df2::read_trace_verified(trace_path, loaded, /*allow_synthetic=*/false, &err));
+    CHECK(df2::read_trace_verified(trace_path, loaded, /*allow_synthetic=*/true, &err));
+    CHECK(loaded.tokens == tb.tokens && loaded.taps == tb.taps &&
+          loaded.global_kv == tb.global_kv && loaded.windows == tb.windows &&
+          loaded.picks == tb.picks);
+
+    // Symlink refused fail-closed.
+    std::string link_path = std::string(dir) + "/link.df2trc2";
+    CHECK(symlink(trace_path.c_str(), link_path.c_str()) == 0);
+    CHECK(!df2::read_trace_verified(link_path, loaded, true, &err));
+
+    // Tampered payload rejected by SHA-256.
+    std::vector<uint8_t> wire;
+    CHECK(df2::serialize_trace(tb, wire, true, &err));
+    wire.back() ^= 0x01u;
+    CHECK(!df2::parse_trace_bytes(wire.data(), wire.size(), loaded, true, &err));
+
+    // DF2TRC1 v1 trace rejected explicitly with missing-real-features error.
+    std::vector<uint8_t> v1(256, 0);
+    std::memcpy(v1.data(), df2::kMagicV1, 8);
+    CHECK(!df2::parse_trace_bytes(v1.data(), v1.size(), loaded, true, &err));
+    CHECK(err.find("DF2TRC1") != std::string::npos);
+
+    // Real non-synthetic trace with teacher_k=32 + sampled meta validates; zeroed tap or NaN BF16 rejected.
+    df2::TraceBuffer real_tb;
+    CHECK(cap.export_trace(real_tb, /*full_hidden=*/false, /*synthetic=*/false, sess.target_id, sess.tokenizer_id, &err));
+    // Without teacher_k >= 32, real mode rejects!
+    CHECK(!df2::validate_trace(real_tb, false, &err));
+    real_tb.teacher_k = 32;
+    const uint32_t n = uint32_t(real_tb.tokens.size());
+    real_tb.teacher_ids.resize(size_t(n) * 32u);
+    real_tb.teacher_logp.resize(size_t(n) * 33u);
+    for (uint32_t r = 0; r < n; ++r) {
+        uint32_t top0 = (r + 1u < n) ? uint32_t(real_tb.tokens[r + 1u]) : 42u;
+        double sum_p = 0.0;
+        uint32_t next_id = 100;
+        for (uint32_t k = 0; k < 32u; ++k) {
+            uint32_t id = (k == 0) ? top0 : next_id++;
+            if (k > 0 && id == top0) id = next_id++;
+            real_tb.teacher_ids[size_t(r) * 32u + k] = int32_t(id);
+            double p = (k == 0) ? 0.5 : (0.45 / 31.0);
+            real_tb.teacher_logp[size_t(r) * 33u + k] = float(std::log(p));
+            sum_p += std::exp(double(real_tb.teacher_logp[size_t(r) * 33u + k]));
+        }
+        real_tb.teacher_logp[size_t(r) * 33u + 32u] = float(std::log(std::max(1.0 - sum_p, 1e-9)));
+    }
+    CHECK(df2::validate_trace(real_tb, /*allow_synthetic=*/false, &err));
+    // All-zero tap in real mode rejected (anti-synthesis).
+    df2::TraceBuffer zero_tap = real_tb;
+    const size_t tap_plane = zero_tap.taps.size() / df2::kTaps;
+    std::fill_n(zero_tap.taps.data() + tap_plane, tap_plane, uint16_t(0));
+    CHECK(!df2::validate_trace(zero_tap, /*allow_synthetic=*/false, &err));
+    // NaN BF16 rejected.
+    df2::TraceBuffer nan_tb = real_tb;
+    nan_tb.global_kv[0] = 0x7FC0u;
+    CHECK(!df2::validate_trace(nan_tb, /*allow_synthetic=*/false, &err));
+    // Non-causal pick rejected.
+    df2::TraceBuffer bad_pick = real_tb;
+    bad_pick.picks[0] = int32_t(real_tb.prompt);  // >= prompt at idx 0
+    CHECK(!df2::validate_trace(bad_pick, /*allow_synthetic=*/false, &err));
+
+    // Optional cross-language C++ <-> Python DF2TRC2 verification hook.
+    if (const char *xdir = std::getenv("HALOMESH_TEST_DF2TRC2_XCHECK_DIR"); xdir && *xdir) {
+        std::string cpp_out = std::string(xdir) + "/cpp_written.df2trc2";
+        CHECK(df2::write_trace_atomic(cpp_out, real_tb, /*allow_synthetic=*/false, &err));
+        std::string py_in = std::string(xdir) + "/py_written.df2trc2";
+        struct stat pst{};
+        if (stat(py_in.c_str(), &pst) == 0) {
+            df2::TraceBuffer py_tb;
+            CHECK(df2::read_trace_verified(py_in, py_tb, /*allow_synthetic=*/true, &err));
+            CHECK(py_tb.tokens.size() >= size_t(py_tb.prompt) + df2::kMinTail);
+        }
+    }
+
+    unlink(link_path.c_str());
+    unlink(trace_path.c_str());
+    rmdir(dir);
+}
+
 int run_fabric_parity();
 
 int main(int argc, char **argv) {
@@ -5375,6 +5627,7 @@ int main(int argc, char **argv) {
     test_head_chunks();
     test_workspace_layout();
     test_workspace_bounds();
+    test_df2_capture();
     std::printf("runtime_tests: all checks passed\n");
     return 0;
 }
