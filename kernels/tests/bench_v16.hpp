@@ -731,7 +731,71 @@ void expert_u2_checks(Bench &b, unsigned m, unsigned k, unsigned h) {
     }
 }
 
+// Compare fused gather + up with an independent host gather and the original
+// projection. Local RNG keeps all timed fixtures unchanged.
+void check_expert_gather(Bench &b) {
+    constexpr unsigned k = 768, n = 4096, rows = 37;
+    constexpr unsigned offsets[]{91, 92, 92, 94, 109, 125, 142, 173, 205, 238};
+    constexpr unsigned m = offsets[9] - offsets[0];
+    std::mt19937 gen(19);
+    vector<float> source(rows * k), host(m * k);
+    vector<unsigned> index(m);
+    for (auto &v : source) v = (int(gen() % 65537) - 32768) / 16384.f;
+    for (unsigned r = 0; r < rows; ++r) {
+        // Column zero selects a single exactly representable activation.
+        source[r * k] = float(1 + r % 8);
+        std::fill_n(source.data() + r * k + 32, 32, -0.f);
+        // Change scale at the exact E4M3 boundary and one FP32 step above.
+        source[r * k + 64 + r % 32] = r % 2 ? 3.5f : 0x1.c00002p+1f;
+        for (unsigned i = 96; i < k; ++i)
+            source[r * k + i] = std::ldexp(source[r * k + i], int(i / 32) - 18);
+    }
+    for (unsigned r = 0; r < m; ++r) {
+        index[r] = (r * 17 + 4) % rows;
+        std::copy_n(source.data() + index[r] * k, k, host.data() + r * k);
+    }
+    vector<uint8_t> data(n * k / 2), scales(n * k / 32);
+    for (auto &v : data) v = gen();
+    for (auto &s : scales) s = 123 + gen() % 5;
+    std::fill_n(data.data(), k / 2, 0);
+    data[0] = 2;
+    scales[0] = 127;
+    Buffer<uint8_t> w(data), s(scales);
+    hm_expert experts[9]{};
+    for (auto &expert : experts) expert.w1 = {w.p, s.p};
+    Buffer<float> src(source), input(host), raw(m * k), scratch(m * k), out(m * n), ref(m * n);
+    Buffer<unsigned> ids(index);
+    hm::ExpertGather gather{rows, ids.p, raw.p, scratch.p};
+    auto run = [&](const unsigned *bounds, unsigned count) {
+        check(hm::project_experts_f32(b.ctx, src.p, experts, bounds, count, out.p, m, n, k, 0, &gather));
+    };
+    auto compare = [&](const unsigned *bounds, unsigned count) {
+        check(hm_mxfp4_experts_f32(b.ctx, input.p, experts, bounds, count, ref.p, m, n, k, 0));
+        run(bounds, count);
+        Errors errors;
+        auto got = out.read();
+        exact_bits(errors, got, ref.read());
+        exact_bits(errors, raw.read(), host);
+        for (unsigned r = 0; r < m; ++r)
+            if (got[r * n] != host[r * k]) fail("expert gather unit projection");
+        device_error(b, HM_OK);
+    };
+    constexpr unsigned raw_only[]{91, 92, 156, 238};
+    compare(raw_only, 3);
+    raw.poison();
+    out.poison();
+    compare(offsets, 9);
+    check(hipMemset(src.p + index[1] * k + 17, 0xff, sizeof(float)));
+    run(offsets, 9);
+    device_error(b, HM_NONFINITE);
+    check(hipMemset(src.p, 0, source.size() * sizeof(float)));
+    check(hipMemset(ids.p + 1, 0xff, sizeof(unsigned)));
+    run(offsets, 9);
+    device_error(b, HM_INVALID_ARGUMENT);
+}
+
 void grouped_checks(Bench &b) {
+    check_expert_gather(b);
     for (unsigned m : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65}) grouped_errors(b, m);
     grouped_errors(b, v9::tail_rows);
     for (unsigned m : {1, 3, 9, 17, 33, 64})

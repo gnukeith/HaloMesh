@@ -185,6 +185,22 @@ int main() {
         fail("invalid expert projection accepted");
     experts[1].w1.scales = nullptr;
     if (project(split, 2, 3, 0) != HM_INVALID_ARGUMENT) fail("partial expert list accepted");
+    experts[1].w1.scales = data;
+    experts[0].w2 = experts[1].w2 = {data, data};
+    alignas(16) float gathered[96]{}, scratch[96]{}, result[96]{};
+    unsigned indices[3]{};
+    auto gather = [&](hm::ExpertGather plan, unsigned down = 0) {
+        return hm::project_experts_f32(c, input, experts, split, 2, result, 3, 32, 32, down, &plan);
+    };
+    if (gather({0, indices, gathered, scratch}) != HM_INVALID_ARGUMENT ||
+        gather({1, nullptr, gathered, scratch}) != HM_INVALID_ARGUMENT ||
+        gather({1, indices, gathered + 1, scratch}) != HM_INVALID_ARGUMENT ||
+        gather({1, indices, gathered, nullptr}) != HM_INVALID_ARGUMENT ||
+        gather({1, indices, gathered, gathered}) != HM_INVALID_ARGUMENT ||
+        gather({1, indices, gathered, input}) != HM_INVALID_ARGUMENT ||
+        gather({1, indices, result, scratch}) != HM_INVALID_ARGUMENT ||
+        gather({1, indices, gathered, scratch}, 1) != HM_INVALID_ARGUMENT)
+        fail("invalid expert gather accepted");
     experts[0] = experts[1] = {};
     unsigned ids[6]{};
     float routes[6]{};

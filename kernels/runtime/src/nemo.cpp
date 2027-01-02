@@ -1,5 +1,6 @@
 #include "runtime_internal.hpp"
 #if HM_NEMO_NANO
+#include "../../hip/grouped.hpp"
 #include "nemo_pick.hpp"
 #endif
 #include <hip/hip_runtime.h>
@@ -1511,16 +1512,24 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
                             const unsigned n = down ? nemo::kLatent : nemo::kMoeF;
                             const unsigned k = down ? nemo::kMoeF : nemo::kLatent;
 #if HM_NEMO_NANO
-                            return hm_mxfp4_experts_f32(ctx, x, L.experts.data() + ei,
-                                                        host.offset + ei, end - ei, y, m, n, k, down);
+                            // expert_batch_end caps m at kMaxRows. Both buffers hold
+                            // kMaxRows*kLatent floats. The same stream finishes all
+                            // up reads before down overwrites its output buffer.
+                            const hm::ExpertGather gather{rows, ri + off, ws.expert_in, ws.expert_down};
+                            return hm::project_experts_f32(ctx, x, L.experts.data() + ei,
+                                host.offset + ei, end - ei, y, m, n, k, down, down ? nullptr : &gather);
 #else
                             const auto w = down ? L.experts[ei].w2 : L.experts[ei].w1;
                             return m == 1 ? hm_mxfp4_gemv_f32(ctx, x, w, {}, y, HM_FP32, n, k)
                                           : hm_mxfp4_gemm_wmma_f32(ctx, x, w, y, HM_FP32, m, n, k);
 #endif
                         };
+#if HM_NEMO_NANO
+                        if (project(ws.mixed, ws.expert_mid, false) != HM_OK) return HM_ENGINE_E_HIP;
+#else
                         ops::gather_rows_f32(ws.mixed, nemo::kLatent, ri + off, m, ws.expert_in);
                         if (project(ws.expert_in, ws.expert_mid, false) != HM_OK) return HM_ENGINE_E_HIP;
+#endif
                         ops::relu2_f32_inplace(ws.expert_mid, size_t(m) * nemo::kMoeF);
                         if (project(ws.expert_mid, ws.expert_down, true) != HM_OK) return HM_ENGINE_E_HIP;
                         ops::store_weighted_slots(ws.expert_down, rd + off, rw + off,
