@@ -1,8 +1,13 @@
 #include "weights.hpp"
+#include "graph_checkpoint.hpp"
+#include "integration.hpp"
+#include "graph_runtime.hpp"
 #include "json.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <initializer_list>
 #include <string_view>
@@ -136,8 +141,48 @@ bool starts_with(std::string_view s, std::string_view prefix) {
 
 } // namespace
 
-bool validate_full_checkpoint(const std::string &model_dir, WeightAuditSummary &summary,
-                              hm::st::Header *out_header, std::string &err) {
+bool validate_graph_config(const std::string &dir, std::string &err) {
+    std::string raw;
+    if (!read_file_ro(dir + "/config.json", raw, err)) return false;
+    try {
+        using json::Value;
+        const auto root = json::parse(raw);
+        const auto &enc = root.at("encoder_config"), &dec = root.at("decoder_config");
+        auto flag = [](const Value &v, bool want) {
+            return v.kind == Value::Kind::Bool && v.boolean == want;
+        };
+        auto compatible = [&](const Value &v, bool mlp_bias) {
+            const auto &rope = v.at("rope_parameters");
+            const auto *factor = rope.find("partial_rotary_factor");
+            return v.at("hidden_act").string() == "silu" &&
+                   v.at("rms_norm_eps").number() == 2.44140625e-10 &&
+                   flag(v.at("mlp_bias"), mlp_bias) && flag(v.at("attention_bias"), false) &&
+                   rope.at("rope_type").string() == "default" &&
+                   rope.at("rope_theta").number() == rowops::kRopeTheta &&
+                   (!factor || factor->number() == 1);
+        };
+        const auto *act = enc.find("subsampler_hidden_act");
+        const auto *channels = enc.find("subsampling_conv_channels");
+        if (root.at("model_type").string() == "cohere_asr_v2" && compatible(enc, true) &&
+            compatible(dec, false) && flag(enc.at("qk_norm"), true) &&
+            flag(enc.at("attention_output_bias"), true) && flag(enc.at("convolution_bias"), true) &&
+            enc.at("feed_forward_residual_scale").number() == 0.5 &&
+            enc.at("subsampling_conv_kernel_size").integer() == 3 &&
+            enc.at("subsampling_conv_stride").integer() == 2 &&
+            (!channels || channels->integer() == 256) && (!act || act->string() == "silu") &&
+            dec.at("encoder_hidden_size").integer() == 768 &&
+            dec.at("max_position_embeddings").integer() == rowops::kDecoderPositions)
+            return true;
+        err = "unsupported native graph configuration";
+    } catch (const std::exception &e) {
+        err = std::string("invalid graph configuration: ") + e.what();
+    }
+    return false;
+}
+
+bool validate_checkpoint_at(const std::string &model_dir, const std::string &path,
+                                   WeightAuditSummary &summary, hm::st::Header *out_header,
+                                   std::string &err) {
     summary = WeightAuditSummary{};
     if (model_dir.empty()) {
         err = "model_dir is empty";
@@ -146,7 +191,7 @@ bool validate_full_checkpoint(const std::string &model_dir, WeightAuditSummary &
     if (!validate_config_json(model_dir, err)) return false;
 
     hm::st::Header h;
-    if (!hm::st::read_header(model_dir + "/model.safetensors", h, err)) return false;
+    if (!hm::st::read_header(path, h, err)) return false;
 
     const uint64_t payload_bytes = h.file_size - h.data_base;
     if (h.data_end != payload_bytes) {
@@ -200,12 +245,13 @@ bool validate_full_checkpoint(const std::string &model_dir, WeightAuditSummary &
 
     std::sort(spans.begin(), spans.end(),
               [](const Span &a, const Span &b) { return a.begin < b.begin; });
-    for (size_t idx = 1; idx < spans.size(); ++idx) {
-        if (spans[idx].begin < spans[idx - 1].end) {
-            err = "overlapping safetensors offsets between " + spans[idx - 1].name + " and " +
-                  spans[idx].name;
+    uint64_t expected_begin = 0;
+    for (const auto &span : spans) {
+        if (span.begin != expected_begin || span.end > payload_bytes) {
+            err = "non-contiguous safetensors offsets at " + span.name;
             return false;
         }
+        expected_begin = span.end;
     }
 
     // Validate all 939 tensor names and exact shapes.
@@ -373,6 +419,12 @@ bool validate_full_checkpoint(const std::string &model_dir, WeightAuditSummary &
     return true;
 }
 
+bool validate_full_checkpoint(const std::string &model_dir, WeightAuditSummary &summary,
+                              hm::st::Header *out_header, std::string &err) {
+    return validate_checkpoint_at(model_dir, model_dir + "/model.safetensors", summary,
+                                  out_header, err);
+}
+
 bool plan_weight_bos(const WeightAuditSummary &summary, bool include_ctc_head,
                      uint64_t ram_budget_bytes, WeightBoLayout &out, std::string &err) {
     constexpr uint64_t kBoPageAlign = 65536ull; // 64 KiB alignment for AIE2p ShimDMA panels
@@ -393,6 +445,147 @@ bool plan_weight_bos(const WeightAuditSummary &summary, bool include_ctc_head,
         return false;
     }
     return true;
+}
+
+std::vector<const PlannedTensor *> resident_tensors(const CohereWeightPlan &plan) {
+    std::vector<const PlannedTensor *> result;
+    result.reserve(plan.planned_tensor_count);
+    auto append = [&](const auto &list) {
+        for (const auto &tensor : list) result.push_back(&tensor);
+    };
+    append(plan.pre_encode);
+    for (const auto &layer : plan.encoder_layers) {
+        append(layer.conv.tensors);
+        append(layer.attention.tensors);
+        append(layer.feed_forward1.tensors);
+        append(layer.feed_forward2.tensors);
+        append(layer.norms.tensors);
+    }
+    append(plan.encoder_final_norm);
+    append(plan.decoder_bridge_once);
+    for (const auto &layer : plan.decoder_layers) {
+        append(layer.self_attention.tensors);
+        append(layer.cross_attention.tensors);
+        append(layer.cross_kv_once.tensors);
+        append(layer.ffn.tensors);
+        append(layer.norms.tensors);
+    }
+    append(plan.decoder_lm_head);
+    append(plan.decoder_final_norm);
+    append(plan.aux_ctc_head);
+    return result;
+}
+
+hm_audio_status_t load_resident_weights(const std::string &model_dir, XrtAotExecutor &executor,
+                                        ResidentBos &out, std::string &err, GemmBank *bank) {
+    if (!executor.is_ready() || executor.weights_resident() || executor.faulted()) {
+        err = "resident upload requires a newly initialized executor";
+        return HM_AUDIO_ERR_BACKEND;
+    }
+    out = {};
+    struct Upload {
+        XrtAotExecutor &executor;
+        GemmBank *bank;
+        int fd;
+        bool committed = false;
+        ~Upload() {
+            if (fd >= 0) ::close(fd);
+            if (!committed) {
+                if (bank) *bank = {};
+                executor.shutdown();
+            }
+        }
+    } upload{executor, bank, ::open((model_dir + "/model.safetensors").c_str(),
+                              O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+    struct stat before{};
+    if (upload.fd < 0 || ::fstat(upload.fd, &before) || !S_ISREG(before.st_mode)) {
+        err = "cannot open regular safetensors file read-only";
+        return HM_AUDIO_ERR_WEIGHTS;
+    }
+    // The path-based parser must inspect the same inode used by pread, even across rename.
+    hm::st::Header header;
+    WeightAuditSummary audit;
+    if (!validate_checkpoint_at(model_dir, "/proc/self/fd/" + std::to_string(upload.fd),
+                                audit, &header, err))
+        return HM_AUDIO_ERR_WEIGHTS;
+
+    const auto &plan = executor.weight_plan();
+    WeightBoLayout layout;
+    if (!plan_weight_bos(audit, plan.includes_ctc_head, kDefaultPinnedRamBudgetBytes, layout, err) ||
+        !validate_cohere_weight_plan(plan, err) || layout.total_pinned_bytes != plan.total_pinned_bytes) {
+        if (err.empty()) err = "resident weight plan differs from checkpoint";
+        return HM_AUDIO_ERR_WEIGHTS;
+    }
+    ResidentBos handles{};
+    for (const auto &bo : plan.bos) {
+        if (!bo.used_bytes) continue;
+        // Use the weight memory group for storage only. A canonical BO is never a GEMM B panel.
+        const auto slot = bo.id == WeightBoId::DecStep ? XrtKernelSlot::DecoderVerify
+                                                       : XrtKernelSlot::Encoder1s;
+        auto &id = handles[size_t(bo.id)];
+        auto st = executor.allocate_bo(uint32_t(slot), kCohereGemmArgB, bo.bo_bytes, false, id, err);
+        if (st != HM_AUDIO_OK) return st;
+        if (std::count(handles.begin(), handles.end(), id) != 1) {
+            err = "duplicate resident BO handle";
+            return HM_AUDIO_ERR_BACKEND;
+        }
+    }
+
+    // Bound host staging too. The executor accounts for the final device flush separately.
+    DramPacer staging(executor.pacing_policy());
+    const auto &clock = executor.config().clock;
+    std::vector<uint16_t> tensor;
+    uint64_t copied = 0;
+    for (const auto *t : resident_tensors(plan)) {
+        const auto it = header.tensors.find(t->name);
+        if (it == header.tensors.end() || it->second.dtype != "BF16" ||
+            !std::equal(it->second.shape.begin(), it->second.shape.end(),
+                        t->shape.begin(), t->shape.begin() + t->rank) ||
+            it->second.end - it->second.begin != t->bytes ||
+            !validate_bo_range(audit.payload_bytes, it->second.begin, t->bytes, err) ||
+            !validate_bo_range(plan.bos[size_t(t->bo)].used_bytes, t->bo_offset, t->bytes, err)) {
+            err = "resident tensor disagrees with validated header: " + t->name;
+            return HM_AUDIO_ERR_WEIGHTS;
+        }
+        const auto offset = header.data_base + it->second.begin;
+        tensor.resize(t->bytes / sizeof(uint16_t));
+        auto *raw = reinterpret_cast<uint8_t *>(tensor.data());
+        for (uint64_t pos = 0; pos < t->bytes;) {
+            const size_t want = std::min<uint64_t>(1024 * 1024, t->bytes - pos);
+            const auto delay = staging.consume_bytes(2 * want, clock.now_ns(clock.user));
+            if (delay && !clock.sleep_ns(delay, clock.user)) {
+                err = "DPM0 host staging wait failed";
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            const auto n = ::pread(upload.fd, raw + pos, want, off_t(offset + pos));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                err = "short read in resident tensor: " + t->name;
+                return HM_AUDIO_ERR_WEIGHTS;
+            }
+            auto st = executor.write_bo_range(handles[size_t(t->bo)], t->bo_offset + pos,
+                                              raw + pos, size_t(n), err);
+            if (st != HM_AUDIO_OK) return st;
+            pos += uint64_t(n);
+            copied += uint64_t(n);
+        }
+        if (bank) {
+            const auto st = bank->bind(executor, *t, tensor, err);
+            if (st != HM_AUDIO_OK) return st;
+        }
+    }
+    struct stat after{};
+    if (copied != plan.resident_weight_bytes || ::fstat(upload.fd, &after) ||
+        after.st_size != before.st_size || after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+        after.st_ctim.tv_nsec != before.st_ctim.tv_nsec) {
+        err = "checkpoint changed or upload was incomplete";
+        return HM_AUDIO_ERR_WEIGHTS;
+    }
+    const auto st = executor.commit_resident_weights(handles, err);
+    if (st != HM_AUDIO_OK) return st;
+    out = handles;
+    upload.committed = true;
+    return HM_AUDIO_OK;
 }
 
 } // namespace hm::audio::xdna2

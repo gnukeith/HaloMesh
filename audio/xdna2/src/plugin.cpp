@@ -1,22 +1,27 @@
-#include "bucket_plan.hpp"
-#include "ctc_spec.hpp"
-#include "halomesh_audio_xdna2_abi.h"
-#include "runtime.hpp"
-#include "tokenizer.hpp"
-#include "weights.hpp"
+#include "session.hpp"
+#include "dpm.hpp"
+#ifdef HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE
+#include "graph_resident.hpp"
+#include <atomic>
+#endif
 
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <charconv>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <new>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace hm::audio::xdna2 {
+
+#if defined(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE) && defined(HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK)
+namespace resident_dev_test {
+using HostFactory = std::unique_ptr<XrtHostApi> (*)();
+}
+#endif
 
 namespace {
 
@@ -27,10 +32,10 @@ constexpr uint32_t kHardMaxDecoderTokens = 4096u;
 
 constexpr uint64_t kPluginCaps =
     HM_AUDIO_CAP_V2 | HM_AUDIO_CAP_ZERO_COPY_BO | HM_AUDIO_CAP_SESSIONS |
-    HM_AUDIO_CAP_BATCH_DECODE | HM_AUDIO_CAP_CTC_SPEC_K8 | HM_AUDIO_CAP_NATIVE_BF16 |
+    HM_AUDIO_CAP_CTC_SPEC_K8 | HM_AUDIO_CAP_NATIVE_BF16 |
     HM_AUDIO_CAP_POWER_PACING;
 
-void set_err(char *err, size_t n, const std::string &msg) {
+void set_err(char *err, size_t n, std::string_view msg) {
     if (!err || n == 0) return;
     const size_t c = std::min(msg.size(), n - 1);
     std::memcpy(err, msg.data(), c);
@@ -41,71 +46,179 @@ void clear_err(char *err, size_t n) {
     if (err && n > 0) err[0] = '\0';
 }
 
-struct SessionState {
-    uint64_t id = 0;
-    uint32_t node_id = 0;
-    uint32_t transcript_mode = HM_AUDIO_VERBATIM;
-    uint32_t max_decoder_tokens = kDefaultMaxDecoderTokens;
-    std::string language;
-    std::vector<uint32_t> prompt_ids;
-    CtcSpecSession ctc_spec;
-    uint32_t expected_chunk_seq = 0;
-    uint32_t kv_len = 0;
-    bool has_chunk = false;
-    bool cancelled = false;
-};
-
-struct PluginContext {
-    std::mutex mu;
-    std::string model_dir;
-    std::string aot_dir;
-    PrecisionMode precision = PrecisionMode::PureBf16MacElem64;
-    WeightAuditSummary weights_summary{};
-    WeightBoLayout bo_layout{};
-    CohereTokenizer tokenizer;
-    AotManifest aot_manifest{};
-    DramPacer pacer;
-    AmdxdnaDevice device;
-    XrtAotExecutor executor;
-    uint32_t local_node_id = 0;
-    uint64_t next_session_id = 1;
-    std::unordered_map<uint64_t, SessionState> sessions;
-};
-
 bool parse_env_u32(const char *name, uint32_t &out, std::string &err) {
     const char *raw = std::getenv(name);
-    if (!raw || !*raw) return true;
-    char *end = nullptr;
-    const unsigned long v = std::strtoul(raw, &end, 10);
-    if (!end || *end != '\0' || v > 0xfffffffful) {
+    if (!raw) return true;
+    const char *end = raw + std::strlen(raw);
+    auto result = std::from_chars(raw, end, out);
+    if (result.ec != std::errc{} || result.ptr != end) {
         err = std::string("invalid integer env ") + name;
         return false;
     }
-    out = uint32_t(v);
     return true;
 }
 
-bool parse_env_double(const char *name, double &out, double min_val, double max_val,
-                      std::string &err) {
-    const char *raw = std::getenv(name);
-    if (!raw || !*raw) return true;
-    char *end = nullptr;
-    const double v = std::strtod(raw, &end);
-    if (!end || *end != '\0' || !std::isfinite(v) || v < min_val || v > max_val) {
-        err = std::string("invalid floating-point env ") + name;
+bool parse_pacing(PacingPolicy &policy, OperationLimits &limits, std::string &err) {
+    if (const char *raw = std::getenv("HALOMESH_AUDIO_DRAM_CAP_GBS")) {
+        const char *end = raw + std::strlen(raw);
+        double cap = 0;
+        auto result = std::from_chars(raw, end, cap);
+        if (result.ec != std::errc{} || result.ptr != end ||
+            !(cap >= 0.25 && cap <= policy.dram_cap_gbs_when_gpu_active)) {
+            err = "HALOMESH_AUDIO_DRAM_CAP_GBS must be within [0.25, 2.436]";
+            return false;
+        }
+        policy.dram_cap_gbs_when_gpu_active = cap;
+    }
+    const char *dpm = std::getenv("HALOMESH_AUDIO_DPM");
+    if (dpm && std::string_view(dpm) != "low") {
+        err = "HALOMESH_AUDIO_DPM must be low (DPM0)";
         return false;
     }
-    out = v;
-    return true;
+    return parse_env_u32("HALOMESH_AUDIO_COLUMNS", limits.active_cols, err) &&
+           validate_operation_limits(limits, policy, err);
 }
 
-hm_audio_status_t xdna2_load(const char *model_dir, void **ctx_out, char *err, size_t err_len) {
+#ifdef HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE
+namespace {
+std::atomic<bool> g_resident_dev_active{false};
+#if defined(HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK)
+std::atomic<resident_dev_test::HostFactory> g_resident_dev_test_factory{nullptr};
+#endif
+
+#ifdef HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK
+std::unique_ptr<XrtHostApi> make_resident_dev_host() {
+    const auto factory = g_resident_dev_test_factory.load(std::memory_order_acquire);
+    return factory ? factory() : std::unique_ptr<XrtHostApi>{};
+}
+#else
+std::unique_ptr<XrtHostApi> make_resident_dev_host() {
+    // Supported SDK native XRT host adapter. Null when built without XRT 2.25;
+    // load fails closed with the pinned toolchain diagnostic.
+    return make_default_host_api();
+}
+#endif
+
+class ResidentOwnedGraph final : public NpuGraph {
+public:
+    ResidentOwnedGraph(std::unique_ptr<XrtHostApi> host, std::unique_ptr<NpuGraph> inner)
+        : host_(std::move(host)), inner_(std::move(inner)) {}
+    ~ResidentOwnedGraph() override {
+        inner_.reset(); // binder closes/unloads/shuts down through host_ first
+        host_.reset();
+        g_resident_dev_active.store(false, std::memory_order_release);
+    }
+    ResidentOwnedGraph(const ResidentOwnedGraph &) = delete;
+    ResidentOwnedGraph &operator=(const ResidentOwnedGraph &) = delete;
+    std::unique_ptr<NpuChunk> open(std::string &err) override {
+        return inner_ ? inner_->open(err) : std::unique_ptr<NpuChunk>{};
+    }
+
+private:
+    std::unique_ptr<XrtHostApi> host_;
+    std::unique_ptr<NpuGraph> inner_;
+};
+
+hm_audio_status_t resident_dev_load(const char *model_dir, void **ctx_out, char *err,
+                                    size_t err_len) {
     try {
+        if (ctx_out) *ctx_out = nullptr;
+        if (!model_dir || !*model_dir || !ctx_out) {
+            set_err(err, err_len, "xdna2 resident dev load: model_dir and ctx_out required");
+            return HM_AUDIO_ERR_INVALID;
+        }
+        std::string e;
+        PrecisionMode precision = PrecisionMode::PureBf16MacElem64;
+        if (!parse_precision_mode(std::getenv("HALOMESH_AUDIO_PRECISION"), precision, e)) {
+            set_err(err, err_len, e);
+            return HM_AUDIO_ERR_INVALID;
+        }
+        if (precision != PrecisionMode::PureBf16MacElem64) {
+            set_err(err, err_len, "resident dev candidate requires native Pure BF16");
+            return HM_AUDIO_ERR_INVALID;
+        }
+        auto ctx = std::make_unique<PluginContext>();
+        PacingPolicy policy{};
+        XrtExecutionConfig config;
+        if (!parse_pacing(policy, config.limits, e) ||
+            !parse_env_u32("HALOMESH_AUDIO_NODE_ID", ctx->local_node_id, e)) {
+            set_err(err, err_len, e);
+            return HM_AUDIO_ERR_INVALID;
+        }
+        ctx->pacer.set_policy(policy);
+        ctx->executor.set_pacing_policy(policy);
+        if (ctx->executor.configure(config, e) != HM_AUDIO_OK) {
+            set_err(err, err_len, e);
+            return HM_AUDIO_ERR_INVALID;
+        }
+        const char *pkg_env = std::getenv("HALOMESH_AUDIO_XDNA2_RESIDENT_PACKAGE");
+        if (!pkg_env || !*pkg_env) {
+            set_err(err, err_len,
+                    "resident dev candidate requires HALOMESH_AUDIO_XDNA2_RESIDENT_PACKAGE");
+            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
+        }
+        std::string package_dir(pkg_env);
+        // Validate tokenizer/model presence before constructing the native adapter
+        // or entering the exclusive resident-context gate.
+        if (!ctx->tokenizer.load(model_dir, e)) {
+            set_err(err, err_len, e);
+            return HM_AUDIO_ERR_MODEL;
+        }
+        bool expected = false;
+        if (!g_resident_dev_active.compare_exchange_strong(expected, true,
+                                                            std::memory_order_acq_rel)) {
+            set_err(err, err_len,
+                    "resident dev candidate already active in this process; exclusive ownership "
+                    "gate refuses a second context");
+            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
+        }
+        struct ActiveGuard {
+            bool armed = true;
+            ~ActiveGuard() {
+                if (armed) g_resident_dev_active.store(false, std::memory_order_release);
+            }
+        } guard;
+        std::unique_ptr<XrtHostApi> host = make_resident_dev_host();
+        if (!host) {
+            set_err(err, err_len,
+                    XrtAotExecutor::missing_toolchain_diagnostic() +
+                        "; resident dev candidate requires the supported XRT 2.25 native host adapter");
+            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
+        }
+        const hm_audio_status_t st =
+            graph::prepare_resident_host_graph(*ctx, *host, model_dir, package_dir, e);
+        if (st != HM_AUDIO_OK) {
+            set_err(err, err_len, e.empty() ? "resident graph preparation failed" : e);
+            return st;
+        }
+        auto inner = std::move(ctx->graph);
+        if (!inner) {
+            set_err(err, err_len, "resident graph preparation returned no graph");
+            return HM_AUDIO_ERR_BACKEND;
+        }
+        ctx->graph = std::make_unique<ResidentOwnedGraph>(std::move(host), std::move(inner));
+        guard.armed = false; // ResidentOwnedGraph releases the exclusive flag on teardown
+        *ctx_out = ctx.release();
+        clear_err(err, err_len);
+        return HM_AUDIO_OK;
+    } catch (...) {
+        set_err(err, err_len, "xdna2 resident dev load unknown exception");
+        return HM_AUDIO_ERR_BACKEND;
+    }
+}
+} // namespace
+#endif
+
+hm_audio_status_t xdna2_load(const char *model_dir, void **ctx_out, char *err, size_t err_len) {
+#if defined(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE)
+    return resident_dev_load(model_dir, ctx_out, err, err_len);
+#else
+    try {
+        if (ctx_out) *ctx_out = nullptr;
         if (!model_dir || !*model_dir || !ctx_out) {
             set_err(err, err_len, "xdna2 load: model_dir and ctx_out required");
             return HM_AUDIO_ERR_INVALID;
         }
-        *ctx_out = nullptr;
 
         std::string e;
         PrecisionMode precision = PrecisionMode::PureBf16MacElem64;
@@ -114,86 +227,98 @@ hm_audio_status_t xdna2_load(const char *model_dir, void **ctx_out, char *err, s
             return HM_AUDIO_ERR_INVALID;
         }
 
-        auto *ctx = new (std::nothrow) PluginContext();
-        if (!ctx) {
-            set_err(err, err_len, "xdna2 load: out of memory");
-            return HM_AUDIO_ERR_BACKEND;
-        }
-        ctx->model_dir = model_dir;
-        ctx->precision = precision;
+        auto ctx = std::make_unique<PluginContext>();
 
         PacingPolicy policy{};
-        if (!parse_env_double("HALOMESH_AUDIO_DRAM_CAP_GBS", policy.dram_cap_gbs_when_gpu_active,
-                              0.25, 24.36, e) ||
+        XrtExecutionConfig config;
+        if (!parse_pacing(policy, config.limits, e) ||
             !parse_env_u32("HALOMESH_AUDIO_NODE_ID", ctx->local_node_id, e)) {
-            delete ctx;
             set_err(err, err_len, e);
             return HM_AUDIO_ERR_INVALID;
         }
         ctx->pacer.set_policy(policy);
+        ctx->executor.set_pacing_policy(policy);
+        if (ctx->executor.configure(config, e) != HM_AUDIO_OK) {
+            set_err(err, err_len, e);
+            return HM_AUDIO_ERR_INVALID;
+        }
 
         // 1. Strict read-only full 939-tensor BF16 checkpoint validation.
-        if (!validate_full_checkpoint(ctx->model_dir, ctx->weights_summary, nullptr, e)) {
-            delete ctx;
+        WeightAuditSummary summary;
+        if (!validate_full_checkpoint(model_dir, summary, nullptr, e)) {
             set_err(err, err_len, e);
             return HM_AUDIO_ERR_WEIGHTS;
         }
-        if (!plan_weight_bos(ctx->weights_summary, true, kDefaultPinnedRamBudgetBytes,
-                             ctx->bo_layout, e)) {
-            delete ctx;
-            set_err(err, err_len, e);
-            return HM_AUDIO_ERR_WEIGHTS;
-        }
-
         // 2. Load Cohere tokenizer + alignment_tokenizer (ctc_to_dec[14965]).
-        if (!ctx->tokenizer.load(ctx->model_dir, e)) {
-            delete ctx;
+        if (!ctx->tokenizer.load(model_dir, e)) {
             set_err(err, err_len, e);
             return HM_AUDIO_ERR_MODEL;
         }
 
-        // 3. Require live XDNA 2 char device + firmware >= 1.1.0.0 + AIE2p metadata.
+        // 3. Require pinned AOT pure-BF16 xclbin/switches manifest + XRT 2.25.0 runtime.
+        const char *aot_env = std::getenv("HALOMESH_AUDIO_XDNA2_AOT_DIR");
+        DpmPrograms programs;
+        const std::string aot_dir = (aot_env && *aot_env) ? aot_env : "";
+        if (!load_dpm_programs(aot_dir, config.limits.active_cols, programs, e)) {
+            set_err(err, err_len, e);
+            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
+        }
+        // Each selected xclbin consumes the full configured column width.
+        // The split loader keeps both contexts alive even between dispatches.
+        // Reject before opening the device, changing DPM or creating XRT units.
+        const auto &decoder = programs.manifest.dec_one_xclbin;
+        for (const auto &bucket : programs.manifest.buckets) {
+            if (bucket.xclbin.rel_path != decoder.rel_path || bucket.xclbin.sha256 != decoder.sha256) {
+                set_err(err, err_len, "independent encoder and decoder contexts exceed the DPM0 column cap");
+                return HM_AUDIO_ERR_NPU_UNAVAILABLE;
+            }
+        }
+        if (!ctx->open_chunk) {
+            set_err(err, err_len, "no proven shared native ASR graph");
+            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
+        }
+
+        // 4. Require live XDNA 2 char device + firmware >= 1.1.0.0 + AIE2p metadata.
         const char *dev_path = std::getenv("HALOMESH_AUDIO_DEVICE");
         hm_audio_status_t st =
             ctx->device.open(dev_path, default_linux_syscall_ops(), e);
         if (st != HM_AUDIO_OK) {
-            delete ctx;
             set_err(err, err_len, e);
             return st;
         }
 
-        // 4. Require pinned AOT pure-BF16 xclbin/switches manifest + XRT 2.25.0 runtime.
-        const char *aot_env = std::getenv("HALOMESH_AUDIO_XDNA2_AOT_DIR");
-        ctx->aot_dir = (aot_env && *aot_env) ? aot_env : "";
-        if (!load_and_verify_aot_manifest(ctx->aot_dir, ctx->aot_manifest, e)) {
-            delete ctx;
-            set_err(err, err_len, e);
-            return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-        }
-        st = ctx->executor.initialize(ctx->aot_dir, ctx->aot_manifest, e);
+        st = ctx->device.set_power_mode(config.limits.power_mode, config.limits.active_cols,
+                                        ctx->pacer, e);
         if (st != HM_AUDIO_OK) {
-            delete ctx;
+            set_err(err, err_len, e);
+            return st;
+        }
+        st = ctx->executor.initialize(aot_dir, programs.manifest, e);
+        if (st != HM_AUDIO_OK) {
             set_err(err, err_len, e);
             return st;
         }
 
+        st = ctx->gemm.prepare(ctx->executor, programs, e);
+        if (st == HM_AUDIO_OK)
+            st = load_resident_weights(model_dir, ctx->executor, ctx->weights, e, &ctx->gemm);
+        if (st != HM_AUDIO_OK) {
+            set_err(err, err_len, e);
+            return st;
+        }
         clear_err(err, err_len);
-        *ctx_out = ctx;
+        *ctx_out = ctx.release();
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 load exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 load unknown exception");
         return HM_AUDIO_ERR_BACKEND;
     }
+#endif
 }
 
 void xdna2_unload(void *raw_ctx) {
     if (!raw_ctx) return;
     auto *ctx = static_cast<PluginContext *>(raw_ctx);
-    ctx->executor.shutdown();
-    ctx->device.close();
     delete ctx;
 }
 
@@ -203,6 +328,7 @@ hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel,
                                             char *out_text, size_t out_text_cap, char *err,
                                             size_t err_len) {
     try {
+        if (out_text && out_text_cap) out_text[0] = 0;
         if (!raw_ctx || !log_mel || !frame_mask || !out_text || out_text_cap == 0) {
             set_err(err, err_len, "xdna2 transcribe_features: invalid null arguments");
             return HM_AUDIO_ERR_INVALID;
@@ -235,16 +361,6 @@ hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel,
             set_err(err, err_len, "xdna2 transcribe_features: bad valid_frames count");
             return HM_AUDIO_ERR_INVALID;
         }
-        for (uint32_t t = 0; t < valid_frames; ++t) {
-            const float *row = log_mel + size_t(t) * HM_AUDIO_MEL_BINS;
-            for (int m = 0; m < HM_AUDIO_MEL_BINS; ++m) {
-                if (!std::isfinite(row[m])) {
-                    set_err(err, err_len, "xdna2 transcribe_features: non-finite mel value");
-                    return HM_AUDIO_ERR_INVALID;
-                }
-            }
-        }
-
         auto *ctx = static_cast<PluginContext *>(raw_ctx);
         std::lock_guard<std::mutex> lock(ctx->mu);
 
@@ -255,39 +371,89 @@ hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel,
             return HM_AUDIO_ERR_INVALID;
         }
         BucketSelection sel{};
-        if (!select_bucket(uint32_t(frames), valid_frames, 32u, sel, e)) {
+        if (!select_bucket(uint32_t(frames), valid_frames, kDefaultMaxDecoderTokens, sel, e)) {
             set_err(err, err_len, e);
             return HM_AUDIO_ERR_INVALID;
         }
 
-        // Dispatch strictly to XDNA 2 AOT executor (zero CPU/GPU fallback).
-        const hm_audio_status_t st = ctx->executor.run_encoder_bucket(sel, 0, 0, true, e);
+        SessionState s;
+        s.prompt_ids.assign(prompt.begin(), prompt.end());
+        CtcSpecConfig cfg;
+        cfg.english_cap_i = language && std::string_view(language) == "en";
+        s.ctc_spec = CtcSpecSession(cfg);
+        auto st = start_chunk(*ctx, s, sel, log_mel, HM_AUDIO_BO_KIND_MEL_F32, e);
         if (st != HM_AUDIO_OK) {
             set_err(err, err_len, e);
             return st;
         }
-        set_err(err, err_len, XrtAotExecutor::missing_toolchain_diagnostic());
-        return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 transcribe_features exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
+        std::vector<uint32_t> tokens, proposed;
+        tokens.reserve(s.max_decoder_tokens);
+        CtcVerifyResult result;
+        while (s.chunk) {
+            s.ctc_spec.propose_draft(s.draft, ctx->tokenizer, proposed);
+            const size_t remaining = s.max_decoder_tokens - tokens.size();
+            if (proposed.size() >= remaining) proposed.resize(remaining - 1);
+            st = decode_step(*ctx, s, proposed, result, e);
+            if (st != HM_AUDIO_OK) {
+                set_err(err, err_len, e);
+                return st;
+            }
+            tokens.insert(tokens.end(), result.emitted_tokens.begin(), result.emitted_tokens.end());
+        }
+        if (!result.hit_eos) {
+            set_err(err, err_len, "decoder reached token limit without EOS");
+            return HM_AUDIO_ERR_BACKEND;
+        }
+        std::string text;
+        if (!ctx->tokenizer.detokenize(tokens.data(), tokens.size(), text, e) ||
+            text.find('\0') != std::string::npos) {
+            set_err(err, err_len, "invalid decoder text");
+            return HM_AUDIO_ERR_BACKEND;
+        }
+        if (text.size() >= out_text_cap) {
+            set_err(err, err_len, "transcript exceeds output capacity");
+            return HM_AUDIO_ERR_INVALID;
+        }
+        std::memcpy(out_text, text.c_str(), text.size() + 1);
+        clear_err(err, err_len);
+        return HM_AUDIO_OK;
     } catch (...) {
         set_err(err, err_len, "xdna2 transcribe_features unknown exception");
         return HM_AUDIO_ERR_BACKEND;
     }
 }
 
-hm_audio_status_t xdna2_query_caps(void *, uint64_t *caps, uint32_t *max_batch,
+hm_audio_status_t xdna2_query_caps(void *raw_ctx, uint64_t *caps, uint32_t *max_batch,
                                    uint32_t *max_verify_k, uint64_t *sram_bytes, char *err,
                                    size_t err_len) {
     if (!caps || !max_batch || !max_verify_k || !sram_bytes) {
         set_err(err, err_len, "xdna2 query_caps: output pointers required");
         return HM_AUDIO_ERR_INVALID;
     }
-    *caps = kPluginCaps;
-    *max_batch = kMaxBatchSize;
-    *max_verify_k = kMaxVerifyK;
-    *sram_bytes = kMemTileTotalBytes;
+    // A null query describes static v2 interface limits, never device readiness.
+    if (!raw_ctx) {
+        *caps = kPluginCaps;
+        *max_batch = kMaxBatchSize;
+        *max_verify_k = kMaxVerifyK;
+        *sram_bytes = kMemTileTotalBytes;
+        clear_err(err, err_len);
+        return HM_AUDIO_OK;
+    }
+    try {
+        auto &ctx = *static_cast<PluginContext *>(raw_ctx);
+        std::lock_guard<std::mutex> lock(ctx.mu);
+        const bool ready = ctx.open_chunk && ctx.executor.weights_resident() &&
+                           ctx.executor.is_ready() && !ctx.executor.faulted();
+        *caps = HM_AUDIO_CAP_V2;
+        if (ready) *caps |= HM_AUDIO_CAP_NATIVE_BF16 | HM_AUDIO_CAP_POWER_PACING |
+                             HM_AUDIO_CAP_CTC_SPEC_K8 | HM_AUDIO_CAP_SESSIONS;
+        *max_batch = ready ? 1u : 0u;
+        *max_verify_k = ready ? kMaxVerifyK : 0u;
+        *sram_bytes = ready ? ctx.device.active_cols() * (kMemTileTotalBytes / 8u) : 0;
+    } catch (...) {
+        set_err(err, err_len, "cannot query live XDNA2 capabilities");
+        return HM_AUDIO_ERR_BACKEND;
+    }
     clear_err(err, err_len);
     return HM_AUDIO_OK;
 }
@@ -310,9 +476,6 @@ hm_audio_status_t xdna2_probe_health(void *raw_ctx, uint32_t *fw_major, uint32_t
         }
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 probe_health exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 probe_health unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -329,6 +492,12 @@ hm_audio_status_t xdna2_set_power_mode(void *raw_ctx, uint32_t power_mode, uint3
         auto *ctx = static_cast<PluginContext *>(raw_ctx);
         std::lock_guard<std::mutex> lock(ctx->mu);
         std::string e;
+        // Changing the partition requires reloading matching AOT artifacts.
+        if (power_mode != kDpm0PowerMode ||
+            active_cols != ctx->executor.config().limits.active_cols) {
+            set_err(err, err_len, "power request differs from loaded DPM0 partition");
+            return HM_AUDIO_ERR_INVALID;
+        }
         const hm_audio_status_t st =
             ctx->device.set_power_mode(power_mode, active_cols, ctx->pacer, e);
         if (st != HM_AUDIO_OK) {
@@ -337,9 +506,6 @@ hm_audio_status_t xdna2_set_power_mode(void *raw_ctx, uint32_t power_mode, uint3
         }
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 set_power_mode exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 set_power_mode unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -357,17 +523,25 @@ hm_audio_status_t xdna2_bo_create(void *raw_ctx, uint64_t size, uint32_t kind, u
         auto *ctx = static_cast<PluginContext *>(raw_ctx);
         std::lock_guard<std::mutex> lock(ctx->mu);
         std::string e;
+        *out_handle = 0;
+        if (out_map_ptr) *out_map_ptr = nullptr;
+        const auto aligned = pinned_size(size);
+        const auto limit = ctx->executor.config().max_total_bo_bytes;
+        if (!aligned || ctx->gemm.pinned_bytes > limit ||
+            ctx->external_bytes > limit - ctx->gemm.pinned_bytes ||
+            aligned > limit - ctx->gemm.pinned_bytes - ctx->external_bytes) {
+            set_err(err, err_len, "invalid BO size or combined pinned memory limit exceeded");
+            return HM_AUDIO_ERR_INVALID;
+        }
         const hm_audio_status_t st =
             ctx->device.bo_create(size, kind, flags, *out_handle, out_map_ptr, e);
+        if (st == HM_AUDIO_OK) ctx->external_bytes += aligned;
         if (st != HM_AUDIO_OK) {
             set_err(err, err_len, e);
             return st;
         }
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 bo_create exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 bo_create unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -383,16 +557,20 @@ hm_audio_status_t xdna2_bo_destroy(void *raw_ctx, uint64_t handle, char *err, si
         auto *ctx = static_cast<PluginContext *>(raw_ctx);
         std::lock_guard<std::mutex> lock(ctx->mu);
         std::string e;
+        const auto *bo = ctx->device.find_bo(handle);
+        if (!bo || bo->mapped_size > ctx->external_bytes) {
+            set_err(err, err_len, "unknown external BO");
+            return HM_AUDIO_ERR_INVALID;
+        }
+        const auto bytes = bo->mapped_size;
         const hm_audio_status_t st = ctx->device.bo_destroy(handle, e);
+        if (st == HM_AUDIO_OK) ctx->external_bytes -= bytes;
         if (st != HM_AUDIO_OK) {
             set_err(err, err_len, e);
             return st;
         }
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 bo_destroy exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 bo_destroy unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -416,9 +594,6 @@ hm_audio_status_t xdna2_bo_sync(void *raw_ctx, uint64_t handle, uint32_t sync_di
         }
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 bo_sync exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 bo_sync unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -460,12 +635,17 @@ hm_audio_status_t xdna2_session_open(void *raw_ctx, const hm_audio_session_cfg_t
         }
 
         SessionState s;
-        s.id = ctx->next_session_id++;
-        s.node_id = cfg->node_id;
-        s.transcript_mode = cfg->transcript_mode;
+        if (ctx->sessions.size() >= kMaxBatchSize || ctx->next_session_id == 0) {
+            set_err(err, err_len, "session capacity exhausted");
+            return HM_AUDIO_ERR_BACKEND;
+        }
         s.max_decoder_tokens =
             (cfg->max_decoder_tokens == 0u) ? kDefaultMaxDecoderTokens : cfg->max_decoder_tokens;
-        if (cfg->language && *cfg->language) s.language = cfg->language;
+        if ((cfg->prompt_token_ids == nullptr) != (cfg->n_prompt_tokens == 0) ||
+            cfg->flags || cfg->transcript_mode > HM_AUDIO_CLEAN) {
+            set_err(err, err_len, "invalid prompt, flags or transcript mode");
+            return HM_AUDIO_ERR_INVALID;
+        }
 
         std::string e;
         if (cfg->prompt_token_ids && cfg->n_prompt_tokens > 0) {
@@ -493,18 +673,16 @@ hm_audio_status_t xdna2_session_open(void *raw_ctx, const hm_audio_session_cfg_t
 
         CtcSpecConfig scfg{};
         scfg.k_verify = kDefaultCtcVerifyK;
-        scfg.pnc_enabled = true;
-        scfg.english_cap_i = (s.language.empty() || s.language == "en");
+        scfg.pnc_enabled = std::find(s.prompt_ids.begin(), s.prompt_ids.end(),
+                                     ctx->tokenizer.find_decoder_id("<|pnc|>")) != s.prompt_ids.end();
+        scfg.english_cap_i = cfg->language && std::string_view(cfg->language) == "en";
         s.ctc_spec = CtcSpecSession(scfg);
 
-        const uint64_t sid = s.id;
+        const uint64_t sid = ctx->next_session_id++;
         ctx->sessions.emplace(sid, std::move(s));
         *out_session = sid;
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 session_open exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 session_open unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -517,9 +695,8 @@ hm_audio_status_t xdna2_session_push_chunk(void *raw_ctx, uint64_t session_id,
                                            uint32_t chunk_seq, uint32_t flags,
                                            hm_audio_fence_t *fence, char *err, size_t err_len) {
     try {
-        (void)flags;
-        if (!raw_ctx) {
-            set_err(err, err_len, "xdna2 session_push_chunk: null context");
+        if (!raw_ctx || flags || (fence && fence->flags)) {
+            set_err(err, err_len, "session_push_chunk requires synchronous operation");
             return HM_AUDIO_ERR_INVALID;
         }
         auto *ctx = static_cast<PluginContext *>(raw_ctx);
@@ -534,50 +711,46 @@ hm_audio_status_t xdna2_session_push_chunk(void *raw_ctx, uint64_t session_id,
             set_err(err, err_len, "xdna2 session_push_chunk: session already cancelled");
             return HM_AUDIO_ERR_INVALID;
         }
-        if (chunk_seq != sit->second.expected_chunk_seq) {
+        if (chunk_seq == UINT32_MAX || chunk_seq != sit->second.expected_chunk_seq) {
             set_err(err, err_len, "xdna2 session_push_chunk: non-monotonic chunk_seq");
             return HM_AUDIO_ERR_INVALID;
         }
 
         std::string e;
         BucketSelection sel{};
-        if (!select_bucket(frames, valid_frames, 32u, sel, e)) {
+        if (!select_bucket(frames, valid_frames, sit->second.max_decoder_tokens, sel, e)) {
             set_err(err, err_len, e);
             return HM_AUDIO_ERR_INVALID;
         }
 
         const BoRecord *bo = ctx->device.find_bo(mel_bo_handle);
-        if (!bo) {
-            set_err(err, err_len, "xdna2 session_push_chunk: unknown mel BO handle");
+        if (!bo || !bo->map_ptr || (bo->kind != HM_AUDIO_BO_KIND_MEL_F32 &&
+                                    bo->kind != HM_AUDIO_BO_KIND_MEL_BF16)) {
+            set_err(err, err_len, "session_push_chunk requires mapped mel BO");
             return HM_AUDIO_ERR_INVALID;
         }
         const uint64_t elem_bytes = (bo->kind == HM_AUDIO_BO_KIND_MEL_F32) ? 4ull : 2ull;
         const uint64_t mel_bytes = uint64_t(frames) * kMelBins * elem_bytes;
+        if (mel_offset % elem_bytes != 0) {
+            set_err(err, err_len, "misaligned mel BO offset");
+            return HM_AUDIO_ERR_INVALID;
+        }
         if (!validate_bo_sync_args(bo->requested_size, HM_AUDIO_BO_SYNC_TO_DEVICE, mel_offset,
                                    mel_bytes, e)) {
             set_err(err, err_len, e);
             return HM_AUDIO_ERR_INVALID;
         }
 
-        if (fence) {
-            fence->fd = -1;
-            fence->flags = 0;
-        }
-        const hm_audio_status_t st =
-            ctx->executor.run_encoder_bucket(sel, bo->xdna_addr, mel_offset, true, e);
+        const auto *src = static_cast<const uint8_t *>(bo->map_ptr) + mel_offset;
+        const auto st = start_chunk(*ctx, sit->second, sel, src, bo->kind, e);
         if (st != HM_AUDIO_OK) {
             set_err(err, err_len, e);
             return st;
         }
+        if (fence) fence->fd = -1;
         ++sit->second.expected_chunk_seq;
-        sit->second.has_chunk = true;
-        sit->second.kv_len = uint32_t(sit->second.prompt_ids.size());
-        sit->second.ctc_spec.reset();
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 session_push_chunk exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 session_push_chunk unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -588,52 +761,51 @@ hm_audio_status_t xdna2_session_decode_batch(void *raw_ctx, hm_audio_decode_item
                                              uint32_t n_items, uint32_t flags,
                                              hm_audio_fence_t *fence, char *err, size_t err_len) {
     try {
-        (void)flags;
-        if (!raw_ctx || !items || n_items == 0 || n_items > kMaxBatchSize) {
-            set_err(err, err_len, "xdna2 session_decode_batch: invalid batch arguments");
+        if (!raw_ctx || !items || !n_items || n_items > kMaxBatchSize) {
+            set_err(err, err_len, "invalid decode batch");
             return HM_AUDIO_ERR_INVALID;
         }
-        auto *ctx = static_cast<PluginContext *>(raw_ctx);
-        std::lock_guard<std::mutex> lock(ctx->mu);
-
-        uint32_t max_k = 1u;
-        for (uint32_t i = 0; i < n_items; ++i) {
-            const auto sit = ctx->sessions.find(items[i].session);
-            if (sit == ctx->sessions.end() || sit->second.cancelled || !sit->second.has_chunk) {
-                set_err(err, err_len,
-                        "xdna2 session_decode_batch: inactive or unprimed session at item " +
-                            std::to_string(i));
-                return HM_AUDIO_ERR_INVALID;
-            }
-            if (items[i].mode == HM_AUDIO_DECODE_VERIFY) {
-                if (!items[i].input_tokens || items[i].n_input == 0 ||
-                    items[i].n_input >= kMaxVerifyK) {
-                    set_err(err, err_len,
-                            "xdna2 session_decode_batch: VERIFY requires 1..7 draft tokens");
-                    return HM_AUDIO_ERR_INVALID;
-                }
-                max_k = std::max(max_k, items[i].n_input + 1u);
-            } else if (items[i].mode != HM_AUDIO_DECODE_GREEDY) {
-                set_err(err, err_len, "xdna2 session_decode_batch: invalid decode mode");
-                return HM_AUDIO_ERR_INVALID;
-            }
+        if (n_items != 1 || flags || (fence && fence->flags)) {
+            set_err(err, err_len, "only synchronous single-session decode is available");
+            return HM_AUDIO_ERR_UNSUPPORTED;
         }
-
-        if (fence) {
-            fence->fd = -1;
-            fence->flags = 0;
+        auto &ctx = *static_cast<PluginContext *>(raw_ctx);
+        std::lock_guard<std::mutex> lock(ctx.mu);
+        auto &item = items[0];
+        item.status = uint32_t(HM_AUDIO_ERR_INVALID);
+        item.out_next_token = kInvalidTokenId;
+        item.out_eos = item.out_accepted = 0;
+        const auto it = ctx.sessions.find(item.session);
+        if (it == ctx.sessions.end() || !it->second.chunk || it->second.cancelled || item.flags) {
+            set_err(err, err_len, "inactive decode session or unsupported flags");
+            return HM_AUDIO_ERR_INVALID;
+        }
+        auto &s = it->second;
+        std::vector<uint32_t> draft;
+        if (item.mode == HM_AUDIO_DECODE_VERIFY && item.input_tokens &&
+            item.n_input > 0 && item.n_input < kMaxVerifyK) {
+            draft.assign(item.input_tokens, item.input_tokens + item.n_input);
+        } else if (item.mode != HM_AUDIO_DECODE_GREEDY ||
+                   !((!item.input_tokens && !item.n_input) ||
+                     (item.input_tokens && item.n_input == 1 &&
+                      item.input_tokens[0] == (s.first ? s.prompt_ids.back() : s.last_token)))) {
+            set_err(err, err_len, "invalid decode mode, draft, or preceding token");
+            return HM_AUDIO_ERR_INVALID;
         }
         std::string e;
-        const hm_audio_status_t st = ctx->executor.run_decoder_verify(n_items, max_k, e);
+        CtcVerifyResult result;
+        const auto st = decode_step(ctx, s, draft, result, e);
+        item.status = uint32_t(st);
         if (st != HM_AUDIO_OK) {
             set_err(err, err_len, e);
             return st;
         }
+        item.out_next_token = result.emitted_tokens.back();
+        item.out_accepted = result.accepted_draft_count;
+        item.out_eos = result.hit_eos;
+        if (fence) fence->fd = -1;
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 session_decode_batch exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 session_decode_batch unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -647,7 +819,7 @@ hm_audio_status_t xdna2_fence_wait(void *raw_ctx, hm_audio_fence_t *fence, uint3
         set_err(err, err_len, "xdna2 fence_wait: invalid arguments");
         return HM_AUDIO_ERR_INVALID;
     }
-    if (fence->fd < 0) {
+    if (fence->fd == -1 && !fence->flags) {
         *op_status = HM_AUDIO_OK;
         clear_err(err, err_len);
         return HM_AUDIO_OK;
@@ -671,12 +843,12 @@ hm_audio_status_t xdna2_session_cancel(void *raw_ctx, uint64_t session_id, char 
             set_err(err, err_len, "xdna2 session_cancel: unknown session");
             return HM_AUDIO_ERR_INVALID;
         }
+        sit->second.chunk.reset();
+        sit->second.draft = {};
+        sit->second.ctc_spec.reset();
         sit->second.cancelled = true;
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 session_cancel exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 session_cancel unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -700,9 +872,6 @@ hm_audio_status_t xdna2_session_close(void *raw_ctx, uint64_t session_id, char *
         ctx->sessions.erase(sit);
         clear_err(err, err_len);
         return HM_AUDIO_OK;
-    } catch (const std::exception &ex) {
-        set_err(err, err_len, std::string("xdna2 session_close exception: ") + ex.what());
-        return HM_AUDIO_ERR_BACKEND;
     } catch (...) {
         set_err(err, err_len, "xdna2 session_close unknown exception");
         return HM_AUDIO_ERR_BACKEND;
@@ -712,6 +881,14 @@ hm_audio_status_t xdna2_session_close(void *raw_ctx, uint64_t session_id, char *
 } // namespace
 
 } // namespace hm::audio::xdna2
+
+#if defined(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE) && defined(HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK)
+namespace hm::audio::xdna2::resident_dev_test {
+void set_host_factory(HostFactory factory) {
+    hm::audio::xdna2::g_resident_dev_test_factory.store(factory, std::memory_order_release);
+}
+} // namespace hm::audio::xdna2::resident_dev_test
+#endif
 
 extern "C" HM_AUDIO_API const hm_audio_npu_vtable_t hm_audio_xdna2_backend = {
     HM_AUDIO_ABI_VERSION,

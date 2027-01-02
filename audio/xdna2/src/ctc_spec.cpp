@@ -95,24 +95,45 @@ size_t CtcSpecSession::compute_causal_cursor(const CtcDraftSequence &draft) cons
     const size_t n_c = draft.dec_ids.size();
     if (n_c == 0) return 0;
 
-    size_t p = std::min(cursor_hint_, n_c);
     const size_t cur_len = emitted_norm_.size();
+    const size_t anchor_idx = std::min(cursor_hint_, n_c);
+    size_t p = anchor_idx;
     while (p < n_c && draft.char_starts[p] < cur_len) ++p;
 
-    // Sliding 6-char suffix recovery handles dropped spoken fillers (HM_AUDIO_CLEAN)
-    // and contraction/punctuation length shifts without ever peeking ahead of AED output.
-    if (cur_len >= 3 && p < n_c) {
+    // Sliding 6-char suffix recovery handles both dropped spoken fillers (HM_AUDIO_CLEAN,
+    // forward shift) and AED word expansions/plurals (backward shift) without ever peeking
+    // ahead of emitted AED output.
+    if (cur_len >= 3) {
         const size_t tail_len = std::min<size_t>(6, cur_len);
         const std::string_view tail(emitted_norm_.data() + (cur_len - tail_len), tail_len);
-        const size_t base = draft.char_starts[p];
-        const size_t lo = (base > 6) ? (base - 6) : 0;
-        const size_t hi = std::min(draft.norm_full.size(), base + 24);
+        const size_t anchor_ch =
+            (anchor_idx < n_c) ? draft.char_starts[anchor_idx] : draft.norm_full.size();
+        const size_t ref_ch = (p < n_c) ? draft.char_starts[p] : draft.norm_full.size();
+        const size_t target_ref = std::min(cur_len, draft.norm_full.size());
+        const size_t lo_base = std::min({anchor_ch, ref_ch, target_ref});
+        const size_t hi_base = std::max({anchor_ch, ref_ch, target_ref});
+        const size_t lo = (lo_base > 24) ? (lo_base - 24) : 0;
+        const size_t hi = std::min(draft.norm_full.size(), hi_base + 24);
         if (hi > lo) {
             const std::string_view window(draft.norm_full.data() + lo, hi - lo);
-            const size_t rel_hit = window.find(tail);
-            if (rel_hit != std::string_view::npos) {
-                const size_t target_ch = lo + rel_hit + tail_len;
-                while (p < n_c && draft.char_starts[p] < target_ch) ++p;
+            size_t best_end = std::string_view::npos;
+            size_t best_dist = std::string_view::npos;
+            for (size_t pos = window.find(tail); pos != std::string_view::npos;
+                 pos = window.find(tail, pos + 1)) {
+                const size_t end_ch = lo + pos + tail_len;
+                const size_t dist =
+                    (end_ch >= target_ref) ? (end_ch - target_ref) : (target_ref - end_ch);
+                if (best_end == std::string_view::npos || dist < best_dist ||
+                    (dist == best_dist && end_ch >= target_ref)) {
+                    best_end = end_ch;
+                    best_dist = dist;
+                }
+            }
+            if (best_end != std::string_view::npos) {
+                const auto it = std::lower_bound(
+                    draft.char_starts.begin(), draft.char_starts.end(), best_end,
+                    [](uint32_t start, size_t target) { return size_t(start) < target; });
+                p = size_t(it - draft.char_starts.begin());
             }
         }
     }
