@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS};
 use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
@@ -1864,6 +1865,36 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
+    /// A parked sequence replays its last output once. Each decode slot
+    /// shares the workspace, and one image token expands to a whole grid.
+    fn prefill_chunk(&self, token_limit: usize, decode_slots: usize) -> usize {
+        // Even with every other slot decoding, the first image always fits.
+        const _: () = assert!(HM_STEP_MAX_SLOTS + MAX_IMAGE_ROWS <= HM_STEP_PREFILL_RING_TOKENS);
+        let replay = usize::from(self.resumed && self.prefill_offset == 0);
+        let mut rows = HM_STEP_PREFILL_RING_TOKENS - decode_slots - replay;
+        let limit = token_limit.min(rows);
+        let request = &self.job.request;
+        if request.images.is_empty() {
+            return limit;
+        }
+        let start = self.prefix_tokens + self.prefill_offset;
+        for (i, &token) in request.input_tokens[start..start + limit]
+            .iter()
+            .enumerate()
+        {
+            let cost = if token == IMAGE_TOKEN_ID {
+                MAX_IMAGE_ROWS
+            } else {
+                1
+            };
+            if cost > rows {
+                return i;
+            }
+            rows -= cost;
+        }
+        limit
+    }
+
     fn finish_result(&self, finish_reason: FinishReason) -> BatchResult {
         BatchResult {
             output_text: String::new(),
@@ -3092,7 +3123,7 @@ impl EngineWorker {
         let chunk_cap = self
             .budget_chunk(remaining.min(ring_cap))
             .min(request_cap.max(1));
-        let chunk = remaining.min(chunk_cap).max(1);
+        let chunk = active[chosen].prefill_chunk(remaining.min(chunk_cap).max(1), n_decode);
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -3248,17 +3279,6 @@ impl EngineWorker {
         if has_decode {
             active[chosen].prefill_mixed = true;
         }
-        let has_other_ready = self
-            .queue
-            .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
-        let can_yoco = active[chosen].prefill_yoco
-            || (full_chunk
-                && active[chosen].job.request.images.is_empty()
-                && pending_cancels.is_empty()
-                && active[chosen].terminal.is_none()
-                && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
-                && ((active.len() == 1 && !has_other_ready)
-                    || remaining <= self.solo_prefill_chunk));
         let chunk_cap = if use_ring {
             if full_chunk || active[chosen].prefill_yoco {
                 if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
@@ -3275,7 +3295,7 @@ impl EngineWorker {
         } else {
             HM_STEP_INLINE_TOKENS
         };
-        let chunk = remaining.min(chunk_cap).max(1);
+        let chunk = active[chosen].prefill_chunk(remaining.min(chunk_cap).max(1), 0);
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -3284,6 +3304,16 @@ impl EngineWorker {
             }
         };
         let last = offset + chunk == total;
+        let has_other_ready = self
+            .queue
+            .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
+        let can_yoco = active[chosen].prefill_yoco
+            || (full_chunk
+                && active[chosen].job.request.images.is_empty()
+                && pending_cancels.is_empty()
+                && active[chosen].terminal.is_none()
+                && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
+                && (last || (active.len() == 1 && !has_other_ready)));
         let inline_count = if use_ring { 0 } else { chunk };
         self.batch.reset(step_id, 1, inline_count);
         self.batch.batch.n_slots = 1;

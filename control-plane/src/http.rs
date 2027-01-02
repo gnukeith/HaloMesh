@@ -27,7 +27,8 @@ use crate::ffi::{
 use crate::keys::{AuthContext, KeyError, KeyInfo, KeyStore};
 use crate::metrics::Metrics;
 use crate::prefix::{
-    Claim, CoalesceKey, LeaderGuard, PrefixCache, PrefixCoalescer, PrefixError, prefix_digest,
+    Claim, CoalesceKey, LeaderGuard, MAX_IMAGE_ROWS, PrefixCache, PrefixCoalescer, PrefixError,
+    prefix_digest,
 };
 use crate::scheduler::{Scheduler, SchedulerCompletion, SchedulerError};
 use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_id};
@@ -1054,7 +1055,7 @@ async fn chat_completions(
             "prompt exceeds configured token limit",
         ));
     }
-    let image_extra = plan.images.len().saturating_mul(1024);
+    let image_extra = plan.images.len().saturating_mul(MAX_IMAGE_ROWS);
     let joint_total = prompt_len
         .checked_add(image_extra)
         .and_then(|v| v.checked_add(max_tokens as usize))

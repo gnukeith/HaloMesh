@@ -23,7 +23,7 @@ use halomesh_control_plane::ffi::{
 };
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
-use halomesh_control_plane::prefix::MemoryBudget;
+use halomesh_control_plane::prefix::{IMAGE_TOKEN_ID, MemoryBudget};
 use halomesh_control_plane::scheduler::{
     DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K, MAX_VERIFY_TOKENS_PER_BATCH, Scheduler,
     SchedulerConfig, SchedulerError,
@@ -4100,6 +4100,224 @@ fn ffi_three_concurrent_same_scope_agents_coalesce_shared_prefix() {
         "leader cold prefill must keep YOCO active while same-scope waiters are deferred"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn row_budget_scheduler(engine: &BatchMockEngine) -> (PathBuf, AuthContext, Arc<Scheduler>) {
+    unsafe extern "C" fn accept_images(
+        _: *mut c_void,
+        _: u32,
+        _: *const HmRuntimeImage,
+        _: u32,
+    ) -> i32 {
+        0
+    }
+    let ext = FfiExtensions {
+        set_seq_images: Some(accept_images),
+        ..batch_ext()
+    };
+    let ctx = engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: each test keeps the engine alive until the scheduler drops.
+    let backend = unsafe { FfiBackend::new(ctx, batch_mock_step).with_extensions(ext) }
+        .with_mixed_batch(true)
+        .with_solo_prefill_chunk(8192);
+    scheduler_for(Arc::new(backend))
+}
+
+fn test_image() -> ImageRecord {
+    ImageRecord {
+        digest: [9; 32],
+        media_type: "image/png".into(),
+        data: vec![0x89, b'P', b'N', b'G'],
+        detail: None,
+    }
+}
+
+#[test]
+fn ffi_row_budget_splits_images_without_losing_prompt_tokens() {
+    for (len, start, count) in [
+        (88_030, 76_951, 1),
+        (253_952, 248_243, 1),
+        (10_000, 7_500, 1),
+        (12, 0, 12),
+        (8192, 0, 1),
+    ] {
+        let engine = BatchMockEngine::new(1);
+        let (dir, auth, scheduler) = row_budget_scheduler(&engine);
+        let mut prompt: Vec<u32> = (0..len as u32).map(|i| i % 65_536).collect();
+        prompt[start..start + count].fill(IMAGE_TOKEN_ID);
+        let result = scheduler
+            .submit_batch_with_images(
+                &auth,
+                7,
+                "halomesh-model",
+                prompt.clone(),
+                1,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                vec![test_image(); count],
+                &StringSink::default(),
+            )
+            .expect("vision prefill");
+        assert_eq!(result.output_tokens, 1);
+        let mut offset = 0;
+        for record in engine.records() {
+            let slot = record.slots[0];
+            if slot.kind != HM_STEP_KIND_PREFILL {
+                continue;
+            }
+            let chunk = &record.ring_tokens;
+            assert_eq!(slot.pos as usize, offset);
+            assert_eq!(slot.token_count as usize, chunk.len());
+            assert_eq!(chunk, &prompt[offset..offset + chunk.len()]);
+            let images = chunk.iter().filter(|&&t| t == IMAGE_TOKEN_ID).count();
+            let rows = chunk.len() - images + images * 1024;
+            assert!(rows <= 8192, "{rows} rows at token {offset}");
+            if offset + 8192 <= start {
+                assert_eq!(chunk.len(), 8192);
+            }
+            if offset == 0 && start == 0 {
+                assert_eq!(rows, 8192);
+            }
+            offset += chunk.len();
+        }
+        assert_eq!(offset, len);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn ffi_row_budget_reserves_replay_only_on_first_resumed_chunk() {
+    let engine = BatchMockEngine::new(10);
+    let (dir, auth, scheduler) = row_budget_scheduler(&engine);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [1; 16],
+        ),
+        park_on_finish: true,
+    };
+    let turn = |prompt| {
+        scheduler
+            .submit_batch_with_session(
+                &auth,
+                7,
+                "halomesh-model",
+                prompt,
+                1,
+                session.clone(),
+                &StringSink::default(),
+            )
+            .expect("session turn")
+    };
+    turn(vec![7]);
+    let mut next = vec![7, 1000];
+    next.extend(std::iter::repeat_n(8, 16_384));
+    assert_eq!(turn(next).cache_hit_tokens, 2);
+    let chunks: Vec<_> = engine
+        .records()
+        .into_iter()
+        .map(|step| step.slots[0])
+        .filter(|slot| slot.kind == HM_STEP_KIND_PREFILL)
+        .map(|slot| (slot.pos, slot.token_count))
+        .collect();
+    assert_eq!(chunks, [(0, 1), (2, 8191), (8193, 8192), (16385, 1)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ffi_row_budget_resumed_split_does_not_hold_other_prefills() {
+    let engine = BatchMockEngine::new(10);
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the scheduler drops before the engine.
+    let backend = unsafe { FfiBackend::new(ctx, batch_mock_step).with_extensions(batch_ext()) }
+        .with_max_batch_seqs(1)
+        .with_solo_prefill_chunk(8192);
+    let (dir, auth, scheduler) = scheduler_for(Arc::new(backend));
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [2; 16],
+        ),
+        park_on_finish: true,
+    };
+    // One slot keeps the resumption and its competitor queued behind the first turn.
+    let emission = engine.emit_override.lock().unwrap();
+    let submit =
+        |prompt, session| submit_async_request(&scheduler, &auth, 7, prompt, 1, session, None).1;
+    let first = submit(vec![7], Some(session.clone()));
+    let mut prompt = vec![7, 1000];
+    prompt.extend(std::iter::repeat_n(8, 8192));
+    let resumed = submit(prompt, Some(session));
+    let other = submit(vec![9], None);
+    drop(emission);
+    let timeout = Duration::from_secs(5);
+    first.recv_timeout(timeout).unwrap().unwrap();
+    assert_eq!(
+        resumed
+            .recv_timeout(timeout)
+            .unwrap()
+            .unwrap()
+            .cache_hit_tokens,
+        2
+    );
+    other.recv_timeout(timeout).unwrap().unwrap();
+    let records = engine.records();
+    let split = records[1].slots[0];
+    assert_eq!((split.pos, split.token_count), (2, 8191));
+    assert_eq!(split.late_flags, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ffi_row_budget_leaves_room_for_decode_alongside_images() {
+    let engine = BatchMockEngine::new(3);
+    let (dir, auth, scheduler) = row_budget_scheduler(&engine);
+    // Hold the decoder's first emission until the image request is queued.
+    let emission = engine.emit_override.lock().unwrap();
+    let (_, decoder) = submit_async_request(&scheduler, &auth, 7, vec![1], 3, None, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    scheduler
+        .submit_async_with_images(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![IMAGE_TOKEN_ID; 8],
+            1,
+            SamplingParams::default(),
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            vec![test_image(); 8],
+            None,
+            None,
+            Arc::new(StringSink::default()),
+            Box::new(move |result| tx.send(result).unwrap()),
+        )
+        .unwrap();
+    drop(emission);
+    let timeout = Duration::from_secs(5);
+    let images = rx.recv_timeout(timeout).unwrap().unwrap();
+    let decoded = decoder.recv_timeout(timeout).unwrap().unwrap();
+    assert_eq!(images.output_tokens, 1);
+    assert_eq!(decoded.output_tokens, 3);
+    let records = engine.records();
+    let mixed = &records[1];
+    assert_eq!(mixed.slots[0].kind, HM_STEP_KIND_PREFILL);
+    assert_eq!(mixed.slots[0].token_count, 7);
+    assert_eq!(mixed.slots[1].kind, HM_STEP_KIND_DECODE);
+    assert_eq!(mixed.slots[1].token_offset, 7);
+    assert_eq!(&mixed.ring_tokens[..7], &[IMAGE_TOKEN_ID; 7]);
+    assert_eq!(records[2].slots[0].pos, 7);
+    assert_eq!(records[2].slots[0].token_count, 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

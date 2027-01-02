@@ -30,6 +30,8 @@ pub const WARM_TOOL_PIN_LIMIT: usize = 32;
 pub const POOL_KV: u32 = 0;
 pub const POOL_ENGRAM: u32 = 1;
 pub const IMAGE_TOKEN_ID: u32 = 129_264;
+/// Runtime vision grid, including row separators and both boundary markers.
+pub(crate) const MAX_IMAGE_ROWS: usize = 1024;
 /// Global cap on tracked prompt scopes and per-scope 128-token page digests.
 /// Digests are in-memory only, never logged, and never persisted to disk.
 pub const DIVERGENCE_SCOPE_CAP: usize = 64;

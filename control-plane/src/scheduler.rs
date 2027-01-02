@@ -20,8 +20,8 @@ use crate::ffi::{
 };
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{
-    ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MemoryBudget, POOL_ENGRAM,
-    POOL_KV,
+    ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MAX_IMAGE_ROWS, MemoryBudget,
+    POOL_ENGRAM, POOL_KV,
 };
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
@@ -1191,7 +1191,7 @@ impl Scheduler {
         if input_tokens.is_empty() || max_tokens == 0 {
             return Err(SchedulerError::Invalid);
         }
-        let image_extra = images.len().saturating_mul(1024);
+        let image_extra = images.len().saturating_mul(MAX_IMAGE_ROWS);
         let total_tokens = input_tokens
             .len()
             .checked_add(image_extra)
