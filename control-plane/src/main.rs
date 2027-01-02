@@ -10,14 +10,17 @@ unsafe extern "C" {
 }
 
 use axum::serve::ListenerExt;
+use halomesh_control_plane::audio::{
+    AudioBackend, DEFAULT_MAX_AUDIO_BODY_BYTES, DEFAULT_MAX_AUDIO_INFLIGHT_BYTES,
+    DEFAULT_MAX_AUDIO_TEXT_BYTES, UnavailableAudio, UnixAudioBackend, UnixAudioConfig,
+};
 use halomesh_control_plane::ffi::{
-    ArmorGuard, AudioBackend, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK_MIN,
+    ArmorGuard, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK_MIN,
     DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, HM_MAX_BATCH_SEQS,
     HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS,
-    LatencyBudget, LiveArmorConfig, LiveArmorGuard, LiveAudioBackend, LiveAudioConfig,
-    LiveFabricConfig, LiveFabricLink, LiveRuntimeBackend, LiveRuntimeConfig, MAX_STEP_BUDGET_MS,
-    MIN_SOLO_PREFILL_CHUNK, MIN_STEP_BUDGET_MS, UnavailableArmor, UnavailableAudio,
-    UnavailableBackend,
+    LatencyBudget, LiveArmorConfig, LiveArmorGuard, LiveFabricConfig, LiveFabricLink,
+    LiveRuntimeBackend, LiveRuntimeConfig, MAX_STEP_BUDGET_MS, MIN_SOLO_PREFILL_CHUNK,
+    MIN_STEP_BUDGET_MS, UnavailableArmor, UnavailableBackend,
 };
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
@@ -352,21 +355,16 @@ fn build_armor() -> Result<Arc<dyn ArmorGuard>, Box<dyn Error>> {
     .map_err(|err| format!("failed to attach live CPU Tool Armor: {err}").into())
 }
 
-fn build_audio() -> Result<Arc<dyn AudioBackend>, Box<dyn Error>> {
-    let Some(lib_path) = configured_env("HALOMESH_AUDIO_LIB")? else {
+async fn build_audio(max_text_bytes: usize) -> Result<Arc<dyn AudioBackend>, Box<dyn Error>> {
+    let Some(socket_path) = configured_env("HALOMESH_AUDIO_SOCKET")? else {
         return Ok(Arc::new(UnavailableAudio));
     };
-    let model_dir = required_env("HALOMESH_AUDIO_MODEL_DIR")?;
-    let npu_backend_lib = configured_env("HALOMESH_AUDIO_NPU_BACKEND")?;
-    let device_path = configured_env("HALOMESH_AUDIO_DEVICE")?;
-    LiveAudioBackend::open(&LiveAudioConfig {
-        lib_path,
-        model_dir,
-        npu_backend_lib,
-        device_path,
-    })
-    .map(|audio| Arc::new(audio) as Arc<dyn AudioBackend>)
-    .map_err(|err| format!("failed to attach live NPU audio worker: {err}").into())
+    let mut cfg = UnixAudioConfig::new(socket_path);
+    cfg.max_text_bytes = max_text_bytes;
+    UnixAudioBackend::open_async(&cfg)
+        .await
+        .map(|audio| Arc::new(audio) as Arc<dyn AudioBackend>)
+        .map_err(|err| format!("failed to attach live TinyASR audio worker: {err}").into())
 }
 
 #[tokio::main]
@@ -385,6 +383,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let suffix_max_k = parse_suffix_max_k_env()?;
     let fairness_lead_cap = parse_fairness_lead_cap_env()?;
     let backend_timeout_secs = parse_optional_u64_env("HALOMESH_BACKEND_TIMEOUT_SECS")?;
+    let max_audio_body_bytes = parse_optional_u64_env("HALOMESH_AUDIO_MAX_BODY_BYTES")?
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MAX_AUDIO_BODY_BYTES);
+    let max_audio_inflight_bytes = parse_optional_u64_env("HALOMESH_AUDIO_MAX_INFLIGHT_BYTES")?
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MAX_AUDIO_INFLIGHT_BYTES);
+    let max_audio_text_bytes = parse_optional_u64_env("HALOMESH_AUDIO_MAX_TEXT_BYTES")?
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MAX_AUDIO_TEXT_BYTES);
     let served_model =
         configured_env("HALOMESH_MODEL_ID")?.unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
     let vision_enabled = configured_env("HALOMESH_VISION_SHARD")?.is_some()
@@ -410,12 +417,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )));
     let coalescer = Arc::new(PrefixCoalescer::new());
     // A configured live component must attach cleanly; never fall back to a
-    // placeholder when its library, shards, fabric, model, or NPU is missing.
+    // placeholder when its library, shards, fabric, model, or audio worker is missing.
     let backend = build_backend(&tokenizer_path)?;
     let monitor_backend = backend.is_available();
     let watch_backend = backend.clone();
     let armor = build_armor()?;
-    let audio = build_audio()?;
+    let audio = build_audio(max_audio_text_bytes).await?;
     let scheduler = Arc::new(Scheduler::new(
         keys.clone(),
         budget,
@@ -437,6 +444,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     config.max_context_tokens = max_context_tokens;
     config.max_tokens_limit = config.max_tokens_limit.min(max_context_tokens as u32);
+    config.max_audio_body_bytes = max_audio_body_bytes;
+    config.max_audio_inflight_bytes = max_audio_inflight_bytes;
+    config.max_audio_text_bytes = max_audio_text_bytes;
     config.served_model = served_model;
     config.vision_enabled = vision_enabled;
     if let Some(sink_url) = configured_env("HALOMESH_TRACE_SINK_URL")? {
