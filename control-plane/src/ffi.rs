@@ -20,9 +20,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS, NEMO_PAGE_TOKENS, nemo_request_pages};
-use crate::scheduler::{
-    AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K, StepGuard,
-};
+use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
@@ -2841,7 +2839,7 @@ impl EngineWorker {
         engine: &EngineHandle,
         engine_health: Option<HmEngineHealthFn>,
         batch: &HmStepBatch,
-        _step_guard: StepGuard<'_>,
+        fabric_gate: &FabricGate,
         broken: &AtomicBool,
         next_step_id: &mut u64,
         ema: &mut EmaState,
@@ -2849,6 +2847,7 @@ impl EngineWorker {
         cb: HmTokenCb,
         cb_ctx: *mut c_void,
     ) -> Result<(), c_int> {
+        let _step_guard = fabric_gate.begin_step();
         let started = Instant::now();
         // SAFETY: `FfiBackend::new` guarantees `ctx` validity and that
         // `step_batch` never unwinds; `batch` and `cb_ctx` are live for the
@@ -3210,7 +3209,7 @@ impl EngineWorker {
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
-                self.fabric_gate.begin_step(),
+                &self.fabric_gate,
                 &self.broken,
                 &mut self.next_step_id,
                 &mut self.ema,
@@ -3771,7 +3770,7 @@ impl EngineWorker {
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
-                self.fabric_gate.begin_step(),
+                &self.fabric_gate,
                 &self.broken,
                 &mut self.next_step_id,
                 &mut self.ema,
@@ -3844,7 +3843,6 @@ impl EngineWorker {
 
     fn run_decode_batch(
         &mut self,
-        step_guard: StepGuard<'_>,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
@@ -3904,7 +3902,7 @@ impl EngineWorker {
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            step_guard,
+            &self.fabric_gate,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -3962,7 +3960,6 @@ impl EngineWorker {
     /// All slots share the ring. Nano can pack one full solo chunk per rank.
     fn run_ring_batch(
         &mut self,
-        step_guard: StepGuard<'_>,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
@@ -4018,7 +4015,7 @@ impl EngineWorker {
                 }
             }
             if count == 0 {
-                self.run_decode_batch(step_guard, active, pending_cancels);
+                self.run_decode_batch(active, pending_cancels);
                 return;
             }
         } else {
@@ -4119,7 +4116,7 @@ impl EngineWorker {
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            step_guard,
+            &self.fabric_gate,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -4158,7 +4155,6 @@ impl EngineWorker {
 
     fn run_prefill_batch(
         &mut self,
-        step_guard: StepGuard<'_>,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
@@ -4262,7 +4258,7 @@ impl EngineWorker {
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            step_guard,
+            &self.fabric_gate,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -4386,7 +4382,6 @@ impl EngineWorker {
         // Nano cannot prove a live sequence belongs to a different scope.
         // Cancel the target immediately, then drain peers before native revoke.
         let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
-        let fabric = Arc::clone(&self.fabric_gate);
         let idle_width = if self.nano_ring() {
             self.max_batch_seqs
         } else {
@@ -4579,8 +4574,14 @@ impl EngineWorker {
                 continue;
             }
             for seq in active.iter_mut() {
-                if seq.terminal.is_none() && seq.cancel.load(Ordering::Acquire) {
+                if seq.terminal.is_some() {
+                    continue;
+                }
+                if seq.cancel.load(Ordering::Acquire) {
                     seq.terminal = Some(Err(BackendError::Cancelled));
+                } else if !seq.job.authorized() {
+                    // Revocation can be visible before the purge is queued.
+                    seq.terminal = Some(Err(BackendError::KeyRevoked));
                 }
             }
             self.drain_terminals(&mut active, &mut pending_cancels);
@@ -4614,35 +4615,6 @@ impl EngineWorker {
                 let _ = self.queue.wait_until_work_or_closed(timeout, idle_width);
                 continue;
             }
-            // Acquire once, before staging. A burst can outlast a revocation,
-            // purge or shutdown. Never wait again between validation and step.
-            let step_guard = fabric.begin_step();
-            if self.broken.load(Ordering::Acquire) {
-                continue;
-            }
-            if step_guard.waited {
-                let state = self.queue.lock();
-                if state.closed || !state.controls.is_empty() {
-                    continue;
-                }
-            }
-            let mut rejected = false;
-            for seq in &mut active {
-                if seq.terminal.is_some() {
-                    continue;
-                }
-                if seq.cancel.load(Ordering::Acquire) {
-                    seq.terminal = Some(Err(BackendError::Cancelled));
-                } else if !seq.job.authorized() {
-                    seq.terminal = Some(Err(BackendError::KeyRevoked));
-                } else {
-                    continue;
-                }
-                rejected = true;
-            }
-            if rejected {
-                continue;
-            }
             let has_decode = active
                 .iter()
                 .any(|seq| seq.prefill_done && seq.terminal.is_none());
@@ -4654,34 +4626,19 @@ impl EngineWorker {
                     && self.mixed_batch_enabled
                     && self.ext.stage_prefill_tokens.is_some());
             if has_prefill && share_ring {
-                self.run_ring_batch(
-                    step_guard,
-                    &mut active,
-                    &mut pending_cancels,
-                    &mut prefill_cursor,
-                );
+                self.run_ring_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
             } else if has_decode && has_prefill {
                 if prefer_prefill {
-                    self.run_prefill_batch(
-                        step_guard,
-                        &mut active,
-                        &mut pending_cancels,
-                        &mut prefill_cursor,
-                    );
+                    self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
                     prefer_prefill = false;
                 } else {
-                    self.run_decode_batch(step_guard, &mut active, &mut pending_cancels);
+                    self.run_decode_batch(&mut active, &mut pending_cancels);
                     prefer_prefill = true;
                 }
             } else if has_decode {
-                self.run_decode_batch(step_guard, &mut active, &mut pending_cancels);
+                self.run_decode_batch(&mut active, &mut pending_cancels);
             } else {
-                self.run_prefill_batch(
-                    step_guard,
-                    &mut active,
-                    &mut pending_cancels,
-                    &mut prefill_cursor,
-                );
+                self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
             }
         }
     }

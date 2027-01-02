@@ -143,7 +143,6 @@ pub struct BurstGuard<'a> {
 /// Tool Armor bursts get a clean pause boundary instead of timing out.
 pub struct StepGuard<'a> {
     gate: &'a FabricGate,
-    pub(crate) waited: bool,
 }
 
 impl FabricGate {
@@ -189,7 +188,6 @@ impl FabricGate {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let waited = state.burst_active || state.burst_waiting > 0;
         loop {
             if state.burst_active {
                 state = match self.cv.wait(state) {
@@ -209,7 +207,7 @@ impl FabricGate {
                 continue;
             }
             state.decode_active = state.decode_active.saturating_add(1);
-            return StepGuard { gate: self, waited };
+            return StepGuard { gate: self };
         }
     }
 
