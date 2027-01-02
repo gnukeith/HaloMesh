@@ -3290,6 +3290,8 @@ decltype(hm_rdma_engine_exchange_inline) __real_hm_rdma_engine_exchange_inline;
 hm_transport_status_t __real_hm_rdma_exchange_idle_worker(
     hm_rdma_engine_t *, hm_rdma_inline_exchange_t *, uint64_t, uint32_t);
 decltype(hm_rdma_engine_acquire_ex) __real_hm_rdma_engine_acquire_ex;
+decltype(hm_rdma_engine_slot_layout) __real_hm_rdma_engine_slot_layout;
+decltype(hm_rdma_engine_next_seq) __real_hm_rdma_engine_next_seq;
 decltype(hm_rdma_allgather_bytes) __real_hm_rdma_allgather_bytes;
 decltype(hm_rdma_allreduce_signal) __real_hm_rdma_allreduce_signal;
 decltype(hm_rdma_engine_allreduce) __real_hm_rdma_engine_allreduce;
@@ -4682,6 +4684,7 @@ struct LocalReduction {
     std::vector<float> tx;
     std::vector<uint16_t> result;
     unsigned calls = 0, fail_at = UINT32_MAX;
+    unsigned slots = 2;
     bool wrong_signal = false, omit_signal = false;
     void *mapped[2]{};
 };
@@ -4697,15 +4700,41 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_engine_acquire_ex(hm_rdma_engine
     }
     c->payload_bytes = bytes;
     c->mode = mode;
+    c->seq = local.calls;
     c->input_bytes = fp32 ? bytes : bytes/2;
     c->output_bytes = bytes/2;
     c->input_dtype = fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
     c->output_dtype = HM_RDMA_DTYPE_BF16;
-    c->slot = local.calls%2;
+    c->slot = local.calls%local.slots;
     c->tx = local.mapped[c->slot] ? local.mapped[c->slot] : local.tx.data();
     c->result_storage = local.mapped[c->slot] ? static_cast<void *>(static_cast<uint8_t *>(c->tx)+bytes) : local.result.data();
     c->result = c->result_storage;
     return HM_TRANSPORT_OK;
+}
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_slot_layout(
+        const hm_rdma_engine_t *rdma, uint64_t seq, uint32_t payload, uint32_t mode,
+        void **tx, void **result, uint32_t *input_bytes, uint32_t *output_bytes) {
+    if (real_fabric) return __real_hm_rdma_engine_slot_layout(rdma,seq,payload,mode,tx,result,input_bytes,output_bytes);
+    auto &local = *reinterpret_cast<LocalReduction *>(const_cast<hm_rdma_engine_t *>(rdma));
+    bool fp32 = mode == bf16_mode(payload/4,true);
+    if (!(fp32 || mode == bf16_mode(payload/4,false))) return HM_TRANSPORT_E_INVALID;
+    const unsigned slot = static_cast<unsigned>(seq % local.slots);
+    if (!local.mapped[0]) {
+        local.tx.resize(payload/4);
+        local.result.resize(payload/4);
+    }
+    *tx = local.mapped[slot] ? local.mapped[slot] : local.tx.data();
+    *result = local.mapped[slot]
+                  ? static_cast<void *>(static_cast<uint8_t *>(local.mapped[slot]) + payload)
+                  : static_cast<void *>(local.result.data());
+    *input_bytes = fp32 ? payload : payload/2;
+    *output_bytes = payload/2;
+    return HM_TRANSPORT_OK;
+}
+extern "C" uint64_t __wrap_hm_rdma_engine_next_seq(const hm_rdma_engine_t *rdma) {
+    if (real_fabric) return __real_hm_rdma_engine_next_seq(rdma);
+    auto &local = *reinterpret_cast<LocalReduction *>(const_cast<hm_rdma_engine_t *>(rdma));
+    return local.calls;
 }
 extern "C" hm_transport_status_t __wrap_hm_rdma_allgather_bytes(
         hm_rdma_engine_t *rdma, uint32_t slot, const size_t *offset, const size_t *len,
@@ -4886,6 +4915,144 @@ static void test_pipe_progress() {
     CHECK(pipe.turns.cancel(HM_ENGINE_E_PROTOCOL) == HM_ENGINE_E_HIP);
     e.pipe = nullptr;
     stop_prefill_worker(e);
+}
+
+static void test_pipe_queue_worker() {
+    Engine e;
+    LocalReduction local;
+    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+    e.fabric.connected = true;
+    e.fabric_slots = 2;
+    e.cfg.rank = 0;
+    start_prefill_worker(e);
+    CHECK(pipe_queue_idle(e));
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+
+    auto enqueue = [&](PipeSignals &f, uint64_t seq, uint64_t ticket, unsigned input) {
+        f.produced = ticket;
+        f.done = 0;
+        const unsigned payload = 128;
+        const unsigned mode = bf16_mode(payload / 4, false);
+        void *tx = nullptr, *result = nullptr;
+        uint32_t in_bytes = 0, out_bytes = 0;
+        CHECK(hm_rdma_engine_slot_layout(e.fabric.rdma, seq, payload, mode, &tx, &result,
+                                         &in_bytes, &out_bytes) == HM_TRANSPORT_OK);
+        CHECK(input <= in_bytes);
+        PipeQueueJob job{};
+        job.job = {&f, ticket, input, {}};
+        job.seq = seq;
+        job.slot = uint32_t(seq % e.fabric_slots);
+        job.payload = payload;
+        job.mode = mode;
+        job.output = 0;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(e.pipe_queue.mu);
+            CHECK(e.pipe_queue.count < HM_RDMA_MAX_SLOTS);
+            e.pipe_queue.ring[e.pipe_queue.tail] = job;
+            e.pipe_queue.tail = (e.pipe_queue.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++e.pipe_queue.count;
+            e.pipe_queue.in_flight.fetch_add(1, std::memory_order_release);
+        }
+        e.pipe_queue.cv.notify_one();
+    };
+
+    PipeSignals sig[4]{};
+    local.calls = 0;
+    local.fail_at = UINT32_MAX;
+    for (uint64_t i = 0; i < 4; ++i) enqueue(sig[i], i, 10 + i, 64);
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+    CHECK(pipe_queue_idle(e));
+    CHECK(local.calls == 4 && !e.fabric_fatal);
+    for (uint64_t i = 0; i < 4; ++i) CHECK(sig[i].done == 10 + i);
+
+    local.calls = 0;
+    local.fail_at = 1;
+    e.fabric_fatal = false;
+    for (uint64_t i = 0; i < 4; ++i) enqueue(sig[i], i, 20 + i, 64);
+    CHECK(drain_pipe(e) == HM_ENGINE_E_RDMA);
+    CHECK(local.calls == 2 && e.fabric_fatal);
+    CHECK(sig[0].done == 20);
+    for (uint64_t i = 1; i < 4; ++i) CHECK(sig[i].done == HM_RDMA_SIGNAL_ERROR);
+    CHECK(pipe_queue_idle(e));
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+
+    local.calls = 0;
+    local.fail_at = UINT32_MAX;
+    e.fabric_fatal = false;
+    enqueue(sig[0], 0, 30, 64);
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+    CHECK(local.calls == 1 && sig[0].done == 30 && pipe_queue_idle(e));
+
+    PipeSignals gated{};
+    local.calls = 0;
+    gated.produced = 0;
+    gated.done = 0;
+    {
+        const unsigned payload = 128;
+        const unsigned mode = bf16_mode(payload / 4, false);
+        void *tx = nullptr, *result = nullptr;
+        uint32_t in_bytes = 0, out_bytes = 0;
+        CHECK(hm_rdma_engine_slot_layout(e.fabric.rdma, 0, payload, mode, &tx, &result,
+                                         &in_bytes, &out_bytes) == HM_TRANSPORT_OK);
+        PipeQueueJob job{};
+        job.job = {&gated, 50, 64, {}};
+        job.seq = 0;
+        job.slot = 0;
+        job.payload = payload;
+        job.mode = mode;
+        job.output = 0;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(e.pipe_queue.mu);
+            e.pipe_queue.ring[e.pipe_queue.tail] = job;
+            e.pipe_queue.tail = (e.pipe_queue.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++e.pipe_queue.count;
+            e.pipe_queue.in_flight.fetch_add(1, std::memory_order_release);
+        }
+        e.pipe_queue.cv.notify_one();
+    }
+    CHECK(!pipe_queue_idle(e));
+    CHECK(local.calls == 0 && gated.done == 0);
+    __atomic_store_n(&gated.produced, 50, __ATOMIC_RELEASE);
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+    CHECK(local.calls == 1 && gated.done == 50 && pipe_queue_idle(e));
+
+    PipeSignals cancelled{};
+    cancelled.produced = 0;
+    cancelled.done = 0;
+    local.calls = 0;
+    {
+        const unsigned payload = 128;
+        const unsigned mode = bf16_mode(payload / 4, false);
+        void *tx = nullptr, *result = nullptr;
+        uint32_t in_bytes = 0, out_bytes = 0;
+        CHECK(hm_rdma_engine_slot_layout(e.fabric.rdma, 0, payload, mode, &tx, &result,
+                                         &in_bytes, &out_bytes) == HM_TRANSPORT_OK);
+        PipeQueueJob job{};
+        job.job = {&cancelled, 60, 64, {}};
+        job.seq = 0;
+        job.slot = 0;
+        job.payload = payload;
+        job.mode = mode;
+        job.output = 0;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(e.pipe_queue.mu);
+            e.pipe_queue.ring[e.pipe_queue.tail] = job;
+            e.pipe_queue.tail = (e.pipe_queue.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++e.pipe_queue.count;
+            e.pipe_queue.in_flight.fetch_add(1, std::memory_order_release);
+        }
+        e.pipe_queue.cv.notify_one();
+    }
+    CHECK(!pipe_queue_idle(e));
+    stop_prefill_worker(e);
+    CHECK(cancelled.done == HM_RDMA_SIGNAL_ERROR);
+    CHECK(pipe_queue_idle(e));
 }
 
 static void test_cp_progress() {
@@ -8419,6 +8586,7 @@ int main(int argc, char **argv) {
     test_switches();
     test_dspark_options();
     test_pipe_progress();
+    test_pipe_queue_worker();
     test_cp_progress();
     test_cp_graph();
     test_pipe_transfers();

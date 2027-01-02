@@ -119,13 +119,26 @@ struct PipeJob {
     size_t input = 0;
     RawGather gather{};
 };
+struct PipeQueueJob {
+    PipeJob job{};
+    uint64_t seq = 0;
+    uint32_t slot = 0;
+    uint32_t payload = 0;
+    uint32_t mode = 0;
+    size_t output = 0;
+    void *tx = nullptr;
+    void *result = nullptr;
+};
 struct PipeState {
     PipeTurns turns;
     // Acquiring a smaller slot may clear the previous output. Track the
     // actual transport ring distance, including raw gathers in its sequence.
     struct Read { const uint64_t *consumed; uint64_t ticket; };
     Read reads[HM_RDMA_MAX_SLOTS]{};
+    Read last_gather[2]{};
     unsigned cursor = 0;
+    uint64_t next_seq = 0;
+    bool seq_valid = false;
 };
 
 } // namespace hmrt

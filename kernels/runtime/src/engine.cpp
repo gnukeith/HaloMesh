@@ -335,17 +335,22 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
 static bool stop_prefill_worker_bounded(Engine &e,
                                         std::chrono::steady_clock::time_point deadline) {
     auto &w = e.worker;
-    if (!w.thread.joinable()) return true;
+    if (!w.thread.joinable() && !e.pipe_queue.thread.joinable()) return true;
     w.stop_requested.store(true, std::memory_order_release);
     w.state.store(Engine::PrefillWorker::Stop, std::memory_order_release);
     w.state.notify_one();
-    while (!w.exited.load(std::memory_order_acquire)) {
+    request_pipe_queue_stop(e);
+    while ((w.thread.joinable() && !w.exited.load(std::memory_order_acquire)) ||
+           !pipe_queue_exited(e)) {
         if (std::chrono::steady_clock::now() >= deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    w.thread.join();
-    w.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
-    w.stop_requested.store(false, std::memory_order_release);
+    if (w.thread.joinable()) {
+        w.thread.join();
+        w.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
+        w.stop_requested.store(false, std::memory_order_release);
+    }
+    join_pipe_queue(e);
     return true;
 }
 
@@ -1941,7 +1946,8 @@ static hm_engine_status_t purge_rank(Engine &e, uint64_t scope, ScopeOp op) {
     const bool strict = op == ScopeOp::Revoke;
     hm_engine_status_t local_st = HM_ENGINE_OK;
     const bool worker_idle =
-        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle;
+        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle &&
+        pipe_queue_idle(e);
     const bool cp_idle = !e.cp_capture();
     const bool can_touch_gpu = !strict || (worker_idle && cp_idle);
     if (!can_touch_gpu)

@@ -259,7 +259,8 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
     }
     if (e.spec_q_slab_mask != live_spec_q_mask) precondition_violated = true;
     const bool worker_idle =
-        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle;
+        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle &&
+        pipe_queue_idle(e);
     const bool cp_idle = !e.cp_capture();
     const bool can_touch_gpu = worker_idle && cp_idle;
     if (!can_touch_gpu) {

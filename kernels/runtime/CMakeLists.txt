@@ -123,7 +123,8 @@ target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inli
     -Wl,--wrap=hm_rdma_engine_terminal_status_recv
     -Wl,--wrap=hm_rdma_engine_health -Wl,--wrap=hipStreamSynchronize
     -Wl,--wrap=hm_rdma_engine_acquire_ex -Wl,--wrap=hm_rdma_engine_allreduce
-    -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
+    -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes
+    -Wl,--wrap=hm_rdma_engine_slot_layout -Wl,--wrap=hm_rdma_engine_next_seq)
 target_link_libraries(test_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}" halomesh_transport_pic
     ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
