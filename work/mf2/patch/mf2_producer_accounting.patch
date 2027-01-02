@@ -1,0 +1,484 @@
+diff -ruN base/runtime/src/engine.cpp cand/runtime/src/engine.cpp
+--- base/runtime/src/engine.cpp	2026-12-30 11:31:25.907619600 +0000
++++ cand/runtime/src/engine.cpp	2026-12-30 12:00:17.211077818 +0000
+@@ -1569,7 +1569,13 @@
+         (void)exchange_cmd(e, kCmdShutdown, 0, 0, nullptr, nullptr, nullptr);
+     }
+     const bool drained = workspace_free(e);
+-    e.spec_telemetry.emit_drain_queued(e.step_counter, drained);
++    // A terminal drain that throws is not a completed capture: the verdict stays
++    // drain_ok=false and the final publish below still happens, so the terminal
++    // state is never lost because the drain itself failed.
++    try {
++        e.spec_telemetry.emit_drain_queued(e.step_counter, drained);
++    } catch (...) {
++    }
+     e.spec_telemetry.stop_output();
+     if (!drained) {
+         // A live prefill worker still references Engine and RDMA; keep both
+@@ -2113,22 +2119,71 @@
+     return st;
+ }
+ 
++// Telemetry state of one step. The scope below finalizes it exactly once on
++// every exit, including unwind, while step_mu is still held: an exception from a
++// client callback, a snapshot publish or a periodic emit must never erase an
++// attempted step, the commits it already made or the delivery it already did.
++struct StepTelemetryState {
++    bool on = false;
++    bool begun = false;
++    bool finalized = false;
++    bool profile_closed = false;
++    uint64_t end_ns = 0;
++    int status = -1;
++};
++
++struct StepLock {
++    Engine &e;
++    StepTelemetryState &ts;
++    std::unique_lock<std::mutex> lk;
++    StepLock(Engine &eng, StepTelemetryState &s) : e(eng), ts(s), lk(eng.step_mu) {}
++    StepLock(const StepLock &) = delete;
++    StepLock &operator=(const StepLock &) = delete;
++    ~StepLock() {
++        if (!ts.begun || ts.finalized) return;
++        // Unwind path: record the step once, keep the first known status, and
++        // drop any pending profile publication. This runs before the mutex is
++        // released, so the finalize is still under step_mu. Never throws: a
++        // destructor that throws during unwinding would terminate the process.
++        try {
++            if (ts.on && !ts.end_ns) ts.end_ns = spec_telem::now_ns();
++            if (ts.on)
++                e.spec_telemetry.finalize_step_queued(
++                    e.step_counter,
++                    ts.status >= 0 ? ts.status : int(HM_ENGINE_E_CAPACITY), ts.end_ns);
++            if (!ts.profile_closed) step_profile::finish_publication(step_prof(e), false);
++        } catch (...) {
++        }
++    }
++};
++
+ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx) {
+     if (!e.fabric_ready || e.fabric_fatal) return HM_ENGINE_E_RDMA;
+     if (e.cfg.rank != 0) return HM_ENGINE_E_PROTOCOL;
+     // Hold step_mu for engine state while leaving fabric_mu unlocked during step_plan_build
+     // (which runs rank-0 JPEG decode + ViT) so hb_thread keeps workers alive.
+-    std::lock_guard<std::mutex> slk(e.step_mu);
++    StepTelemetryState ts;
++    StepLock slk(e, ts);
+     if (e.fabric_fatal) return HM_ENGINE_E_RDMA;
+     const bool telemetry_on = e.spec_telemetry.enabled();
++    ts.on = telemetry_on;
+     e.spec_telemetry.begin_step();
+-    uint64_t end_ns = 0;
++    ts.begun = true;
+     auto stamp_end = [&]() {
+-        if (telemetry_on && !end_ns) end_ns = spec_telem::now_ns();
++        if (telemetry_on && !ts.end_ns) ts.end_ns = spec_telem::now_ns();
++    };
++    // Finalize the step exactly once. The first known status wins: a later
++    // throw must not rewrite an outcome that already happened.
++    auto finish_telemetry = [&](int status) {
++        if (ts.finalized) return;
++        ts.finalized = true;
++        ts.status = status;
++        if (!telemetry_on) return;
++        if (!ts.end_ns) ts.end_ns = spec_telem::now_ns();
++        e.spec_telemetry.finalize_step_queued(e.step_counter, status, ts.end_ns);
+     };
+     auto fail = [&](hm_engine_status_t status) {
+-        if (telemetry_on)
+-            e.spec_telemetry.finalize_step_queued(e.step_counter, int(status), end_ns);
++        finish_telemetry(int(status));
+         return status;
+     };
+     auto &plan = e.plan;
+@@ -2144,12 +2199,14 @@
+         std::lock_guard<std::mutex> flk(e.fabric_mu);
+         if (e.fabric_fatal) {
+             out_st = HM_ENGINE_E_RDMA;
++            ts.status = int(out_st);
+             stamp_end();
+         } else {
+             st = step_plan_broadcast(e, plan, true);
+             if (st != HM_ENGINE_OK) {
+                 e.fabric_fatal = true;
+                 out_st = st;
++                ts.status = int(out_st);
+                 stamp_end();
+                 std::fprintf(stderr, "halomesh_runtime: step_plan_broadcast failed: %d step=%llu\n",
+                              int(st), static_cast<unsigned long long>(batch.step_id));
+@@ -2159,8 +2216,10 @@
+                 if (st != HM_ENGINE_OK) {
+                     e.fabric_fatal = true;
+                     out_st = st;
++                    ts.status = int(out_st);
+                     stamp_end();
+                     step_profile::finish_publication(step_prof(e), false);
++                    ts.profile_closed = true;
+                     std::fprintf(stderr,
+                                  "halomesh_runtime: forward_execute failed: %d step=%llu hip_last=%d\n",
+                                  int(st), static_cast<unsigned long long>(batch.step_id),
+@@ -2170,6 +2229,7 @@
+                     ++e.step_counter;
+                     stamp_end();
+                     step_profile::finish_publication(step_prof(e), true);
++                    ts.profile_closed = true;
+                     if (e.decode_telemetry && (e.step_counter % 256u) == 0u)
+                         emit_mr_ffn_telemetry(e);
+                 }
+@@ -2177,10 +2237,8 @@
+         }
+     }
+     if (out_st != HM_ENGINE_OK) return fail(out_st);
+-    if (telemetry_on) {
+-        e.spec_telemetry.finalize_step_queued(e.step_counter, int(HM_ENGINE_OK), end_ns);
+-        e.spec_telemetry.maybe_emit_periodic_queued(e.step_counter);
+-    }
++    finish_telemetry(int(HM_ENGINE_OK));
++    if (telemetry_on) e.spec_telemetry.maybe_emit_periodic_queued(e.step_counter);
+     maybe_emit_step_profile(e);
+     return HM_ENGINE_OK;
+ }
+diff -ruN base/runtime/src/forward.cpp cand/runtime/src/forward.cpp
+--- base/runtime/src/forward.cpp	2026-12-30 11:31:25.907820460 +0000
++++ cand/runtime/src/forward.cpp	2026-12-30 12:06:09.241711455 +0000
+@@ -2835,6 +2835,9 @@
+ void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {
+     const bool eos = s.sp.eos_token_id && token == s.sp.eos_token_id;
+     const bool rank0 = !engine.cfg.rank;
++    // One pointer test decides whether any census work happens at all. The
++    // refusal latch below is engine state and always runs.
++    const bool timed = engine.spec_telemetry.enabled();
+     if (rank0 && callback) {
+         if (status == HM_ENGINE_OK) {
+             const auto &plan = engine.plan;
+@@ -2853,24 +2856,26 @@
+             event.text_len = uint32_t(text.size());
+             // Only the client callback call is timed, and only while telemetry is
+             // enabled: a disabled engine pays one pointer test, not two clocks.
+-            const bool timed = engine.spec_telemetry.enabled();
+             const uint64_t t0 = timed ? engine.spec_telemetry.now_ns() : 0u;
+             const bool refused = callback(context,&event) != 0;
+             if (timed)
+                 callback_ns += spec_telem::delta_ns(t0, engine.spec_telemetry.now_ns());
++            // The refusal latch is engine state and always runs. The census is
++            // telemetry: a disabled engine pays one pointer test, not four
++            // counter updates per committed token.
+             if (refused) {
+                 status = HM_ENGINE_E_PROTOCOL;
+-                ++delivered_refused;
++                if (timed) ++delivered_refused;
+             } else {
+-                ++delivered_accepted;
++                if (timed) ++delivered_accepted;
+             }
+         } else {
+             // A latched refusal suppresses this callback. The token is still
+             // committed by the model and the engine status is unchanged.
+-            ++delivered_suppressed;
++            if (timed) ++delivered_suppressed;
+         }
+     } else {
+-        ++delivered_unattempted;
++        if (timed) ++delivered_unattempted;
+     }
+     ++s.emitted;
+     s.history.append(token, engine.suffix_limit != 0);
+@@ -3130,6 +3135,31 @@
+     hm_engine_status_t st;
+     auto &first_seq = *e.slot_seq[runs.front().seqslot];
+     const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
++    // Client callback wall time is not engine work. Transfer it to telemetry on
++    // every exit, after the verify scope has stopped, so a failure exit cannot
++    // leave client time inside verify_ms. Only intervals that intersected a
++    // verify scope are subtracted; the rest is published as callback_ms alone.
++    // Declared before verify_phase so the transfer runs after that scope stops.
++    struct CallbackTimeScope {
++        Engine &e;
++        TokenSink *sink = nullptr;
++        bool in_verify = false;
++        bool done = false;
++        explicit CallbackTimeScope(Engine &eng) : e(eng) {}
++        CallbackTimeScope(const CallbackTimeScope &) = delete;
++        CallbackTimeScope &operator=(const CallbackTimeScope &) = delete;
++        ~CallbackTimeScope() { flush(); }
++        void flush() {
++            if (done) return;
++            done = true;
++            if (!sink) return;
++            const uint64_t ns = sink->callback_ns;
++            if (!ns) return;
++            if (in_verify) e.spec_telemetry.exclude_phase_ns(spec_telem::Phase::Verify, ns);
++            else e.spec_telemetry.add_callback_ns(ns);
++        }
++    } cb_time{e};
++    cb_time.in_verify = plan.spec_verify;
+     spec_telem::HostPhase verify_phase(
+         e.spec_telemetry, plan.spec_verify ? spec_telem::Phase::Verify : spec_telem::Phase::None);
+     st = target_layers(e,rows,runs,eng_prefetch,yoco);
+@@ -3219,6 +3249,7 @@
+         }
+     }
+     TokenSink sink{e,cb,cb_ctx};
++    cb_time.sink = &sink;
+     DraftRequest requests[kSpecSlots];
+     unsigned pending = 0, prefill_ready = 0;
+     auto finish = [&]() {
+@@ -3607,8 +3638,7 @@
+         // Client callback time is not verify work. Remove it from the shared
+         // batch verify scope (every slot, not just the first) and publish it
+         // separately as callback_ms; the phase is never divided among slots.
+-        if (spec_telem_on && sink.callback_ns)
+-            e.spec_telemetry.exclude_phase_ns(spec_telem::Phase::Verify, sink.callback_ns);
++        cb_time.flush();
+         // Drafting reuses x_norm and logits. Consume every target row first.
+         return finish();
+     }
+@@ -3637,13 +3667,14 @@
+             st = check_device_error(e);
+             if (st != HM_ENGINE_OK) return st;
+         }
+-        const uint32_t acc0 = sink.delivered_accepted;
+-        const uint32_t ref0 = sink.delivered_refused;
+-        const uint32_t sup0 = sink.delivered_suppressed;
+-        const uint32_t una0 = sink.delivered_unattempted;
+-        sink.emit(*s,plan.rows[r].slot_index,token);
+         const auto &meta = plan.slots[plan.rows[r].slot_index];
+-        if (!meta.kind && spec_telem_on) {
++        const bool track = !meta.kind && spec_telem_on;
++        const uint32_t acc0 = track ? sink.delivered_accepted : 0u;
++        const uint32_t ref0 = track ? sink.delivered_refused : 0u;
++        const uint32_t sup0 = track ? sink.delivered_suppressed : 0u;
++        const uint32_t una0 = track ? sink.delivered_unattempted : 0u;
++        sink.emit(*s,plan.rows[r].slot_index,token);
++        if (track) {
+             const uint32_t telemetry_slot =
+                 s->slot >= 0 && uint32_t(s->slot) < spec_telem::kMaxSlots
+                     ? uint32_t(s->slot)
+diff -ruN base/runtime/src/spec_telemetry.hpp cand/runtime/src/spec_telemetry.hpp
+--- base/runtime/src/spec_telemetry.hpp	2026-12-30 11:31:25.908160133 +0000
++++ cand/runtime/src/spec_telemetry.hpp	2026-12-30 11:59:26.069260795 +0000
+@@ -344,6 +344,8 @@
+     uint64_t bytes_written = 0;
+     uint64_t bytes_dropped = 0;
+     uint64_t partial_messages = 0;
++    uint64_t unsubmitted_known_bytes = 0;
++    uint64_t unsubmitted_unknown_records = 0;
+ 
+     uint64_t dropped_records() const { return sat_add(frames_dropped, write_failures); }
+     bool loss_consistent() const {
+@@ -433,6 +435,10 @@
+     uint64_t delivery_streams = 0;
+     uint64_t delivery_incomplete_streams = 0;
+     uint64_t callback_ns = 0;
++    // Built-but-unsubmitted frames: known lengths and unknown overflows kept
++    // apart so a reader never has to read bytes_attempted as generated bytes.
++    uint64_t unsubmitted_known_bytes = 0;
++    uint64_t unsubmitted_unknown_records = 0;
+ 
+     uint64_t dropped_records() const { return sat_add(frames_dropped, write_failures); }
+     bool loss_consistent() const {
+@@ -462,7 +468,7 @@
+         W_SPLIT_AGGREGATES, W_SPLIT_SUMMARY_MISSING, W_SPLIT_END_WRITTEN, W_SPLIT_END_MISSING,
+         W_POST_FINAL, W_DELIVERY_ACCEPTED, W_DELIVERY_REFUSED, W_DELIVERY_SUPPRESSED,
+         W_DELIVERY_UNATTEMPTED, W_DELIVERY_STREAMS, W_DELIVERY_INCOMPLETE,
+-        W_CALLBACK_NS, W_COUNT
++        W_CALLBACK_NS, W_UNSUBMITTED_KNOWN_BYTES, W_UNSUBMITTED_UNKNOWN_RECORDS, W_COUNT
+     };
+ 
+     DiagChannel() {
+@@ -549,6 +555,8 @@
+         st(W_DELIVERY_STREAMS, s.delivery_streams);
+         st(W_DELIVERY_INCOMPLETE, s.delivery_incomplete_streams);
+         st(W_CALLBACK_NS, s.callback_ns);
++        st(W_UNSUBMITTED_KNOWN_BYTES, s.unsubmitted_known_bytes);
++        st(W_UNSUBMITTED_UNKNOWN_RECORDS, s.unsubmitted_unknown_records);
+         (void)s.version;
+         st(W_VERSION, version_.fetch_add(1, std::memory_order_relaxed) + 1);
+         seq_.fetch_add(1, std::memory_order_release);
+@@ -636,6 +644,8 @@
+             s.delivery_streams = w[W_DELIVERY_STREAMS];
+             s.delivery_incomplete_streams = w[W_DELIVERY_INCOMPLETE];
+             s.callback_ns = w[W_CALLBACK_NS];
++            s.unsubmitted_known_bytes = w[W_UNSUBMITTED_KNOWN_BYTES];
++            s.unsubmitted_unknown_records = w[W_UNSUBMITTED_UNKNOWN_RECORDS];
+             out = s;
+             return true;
+         }
+@@ -1163,6 +1173,13 @@
+     uint64_t bytes_written = 0;
+     uint64_t bytes_dropped = 0;
+     uint64_t partial_messages = 0;
++    // Frames that were built and measured but never submitted because they
++    // break a framing bound, kept apart from frames whose length is genuinely
++    // unknown (formatter overflow). bytes_attempted/bytes_dropped stay the
++    // ledger of submitted lengths, so record and byte equality still hold and
++    // no emitted field changes.
++    uint64_t unsubmitted_known_bytes = 0;
++    uint64_t unsubmitted_unknown_records = 0;
+ 
+     ~OutputSink() { stop(); }
+ 
+@@ -1173,6 +1190,7 @@
+     void clear_counters() {
+         records_attempted = records_written = frames_dropped = write_failures = 0;
+         bytes_attempted = bytes_written = bytes_dropped = partial_messages = 0;
++        unsubmitted_known_bytes = unsubmitted_unknown_records = 0;
+     }
+ 
+     void reset() {
+@@ -1203,6 +1221,18 @@
+         ++records_attempted;
+         ++frames_dropped;
+     }
++    // Fully built and measured, rejected by a framing bound: the record is
++    // accounted and its known length is kept apart from the submitted bytes.
++    void note_unsubmitted_known(size_t n) {
++        note_unbuilt_drop();
++        unsubmitted_known_bytes = sat_add(unsubmitted_known_bytes, uint64_t(n));
++    }
++    // The formatter overflowed, so the length is unknown: counted as a record
++    // and never guessed as bytes.
++    void note_unsubmitted_unknown() {
++        note_unbuilt_drop();
++        ++unsubmitted_unknown_records;
++    }
+     void mark_failed(size_t n, size_t wrote, int err, bool partial) {
+         if (partial) ++partial_messages;
+         if (wrote) bytes_written = sat_add(bytes_written, uint64_t(wrote));
+@@ -1310,6 +1340,8 @@
+         h.bytes_written = bytes_written;
+         h.bytes_dropped = bytes_dropped;
+         h.partial_messages = partial_messages;
++        h.unsubmitted_known_bytes = unsubmitted_known_bytes;
++        h.unsubmitted_unknown_records = unsubmitted_unknown_records;
+         return h;
+     }
+ };
+@@ -1364,7 +1396,8 @@
+     // attempt/outcome ledger as the descriptor sink.
+     bool write_file_line(FILE *out, const char *data, size_t size) {
+         if (!out || !data || !size) {
+-            sink.note_unbuilt_drop();
++            if (data && size) sink.note_unsubmitted_known(size);
++            else sink.note_unsubmitted_unknown();
+             return false;
+         }
+         sink.attempt(size);
+@@ -1382,6 +1415,13 @@
+         return false;
+     }
+ 
++    // Account one built frame that a framing bound refused. The length is known
++    // unless the formatter overflowed, and the two cases are kept apart.
++    void note_unsent(const LineBuffer &b) {
++        if (b.overflow || !b.data) sink.note_unsubmitted_unknown();
++        else sink.note_unsubmitted_known(b.size);
++    }
++
+     void publish_diag(bool final_flag = false) {
+         if (!diag) return;
+         // A publish after the terminal one supersedes the terminal numbers; count
+@@ -1459,6 +1499,8 @@
+         s.delivery_streams = delivery.streams;
+         s.delivery_incomplete_streams = delivery.incomplete_streams;
+         s.callback_ns = callback_ns;
++        s.unsubmitted_known_bytes = h.unsubmitted_known_bytes;
++        s.unsubmitted_unknown_records = h.unsubmitted_unknown_records;
+         diag->publish(s);
+     }
+ 
+@@ -1734,6 +1776,13 @@
+         }
+     }
+ 
++    // Client callback time that never intersected a phase scope: published as
++    // callback_ms without removing anything from any phase scope.
++    void add_callback_ns(uint64_t ns) {
++        if (!scratch.active || !ns) return;
++        scratch.callback_ns = sat_add(scratch.callback_ns, ns);
++    }
++
+     static void add_counts(Counts &d, const Counts &s) {
+         d.steps = sat_add(d.steps, s.steps);
+         d.decode_steps = sat_add(d.decode_steps, s.decode_steps);
+@@ -2371,7 +2420,7 @@
+             work_buf, aggregate_id, engine_steps, event, complete, include_complete, planned);
+         bool summary_ok = false;
+         if (!summary_fits) {
+-            sink.note_unbuilt_drop();
++            note_unsent(work_buf);
+             ++split.summary_missing;
+         } else {
+             summary_ok = emit_one(work_buf.data, work_buf.size);
+@@ -2382,7 +2431,7 @@
+         auto detail = [&](LineBuffer &b) {
+             ++detail_attempted;
+             if (!fits_split_frame(b)) {
+-                sink.note_unbuilt_drop();
++                note_unsent(b);
+                 ++detail_dropped;
+                 ++dropped;
+                 return;
+@@ -2418,7 +2467,7 @@
+         // Its outcome used to be discarded; now it is counted either way.
+         bool end_ok = false;
+         if (!fits_split_frame(work_buf)) {
+-            sink.note_unbuilt_drop();
++            note_unsent(work_buf);
+             ++split.end_missing;
+         } else if (emit_one(work_buf.data, work_buf.size)) {
+             ++split.end_written;
+@@ -2647,7 +2696,7 @@
+             return true;
+         }
+         if (work_buf.overflow) {
+-            sink.note_unbuilt_drop();
++            sink.note_unsubmitted_unknown();
+             publish_diag();
+             return false;
+         }
+@@ -2662,7 +2711,7 @@
+         build_step(engine_steps, status, end_ns_override, built);
+         if (!built) return false;
+         if (work_buf.overflow) {
+-            sink.note_unbuilt_drop();
++            sink.note_unsubmitted_unknown();
+             publish_diag();
+             return false;
+         }
+@@ -2712,8 +2761,10 @@
+         drain_emitted = true;
+         final_engine_steps = engine_steps;
+         final_complete = complete;
++        // A drain whose teardown did not finish is not a completed capture,
++        // however cleanly its frames landed.
+         drain_written =
+-            emit_aggregate_file(out, engine_steps, "drain", complete, true).full_ok;
++            complete && emit_aggregate_file(out, engine_steps, "drain", complete, true).full_ok;
+         publish_diag(); // drain_ok must already carry this drain's verdict
+         return drain_written;
+     }
+@@ -2723,8 +2774,10 @@
+         drain_emitted = true;
+         final_engine_steps = engine_steps;
+         final_complete = complete;
++        // A drain whose teardown did not finish is not a completed capture,
++        // however cleanly its frames landed.
+         drain_written =
+-            emit_aggregate_sink(engine_steps, "drain", complete, true).full_ok;
++            complete && emit_aggregate_sink(engine_steps, "drain", complete, true).full_ok;
+         publish_diag(); // drain_ok must already carry this drain's verdict
+         return drain_written;
+     }
+@@ -2921,6 +2974,9 @@
+     void exclude_phase_ns(Phase phase, uint64_t ns) {
+         if (state_) state_->exclude_phase_ns(phase, ns);
+     }
++    void add_callback_ns(uint64_t ns) {
++        if (state_) state_->add_callback_ns(ns);
++    }
+     const DeliveryCensus &delivery_census() const {
+         return state_ ? state_->delivery : empty_delivery();
+     }

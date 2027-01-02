@@ -1,0 +1,166 @@
+{
+  "claim": {
+    "arm_pair": [
+      "v6",
+      "v4b"
+    ],
+    "equal_positions": 864,
+    "source": "cycle compare-v1 events, aggregate facts only",
+    "stock_disagreement": {
+      "cached": 120,
+      "cold": 165
+    }
+  },
+  "verdict": {
+    "arms": [],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "missing_evidence": [
+      {
+        "class": "per_ordinal_target_tokens",
+        "required": "target_commit per ordinal with token_id, abs_pos, prior_digest, state_in, sampling and logits_present"
+      },
+      {
+        "class": "per_ordinal_decision_counts",
+        "required": "verification, accepted_prefix, correction and bonus per ordinal with state_in and per-kind counts"
+      },
+      {
+        "class": "per_ordinal_delivery",
+        "required": "callback and client_receipt per ordinal with token_id, abs_pos, prior_digest, state_in and flags"
+      },
+      {
+        "class": "per_request_cache_state",
+        "required": "prefix_lookup, restore, prefill_begin and prefill_end with state_in and input_count, reused, executed"
+      },
+      {
+        "class": "engine_prior_identity",
+        "required": "per-ordinal prior_digest chained from the arm prompt digest"
+      },
+      {
+        "class": "state_identity_per_stage",
+        "required": "state_in on every stage record with cache_key_digest, input_count, reused, executed, prefix_start, prefix_end, history_end, rank"
+      },
+      {
+        "class": "mode_control",
+        "required": "sampling.temperature on every target record; greedy requires exactly 0"
+      },
+      {
+        "class": "rng_identity",
+        "required": "rng seed, step_id, seq_id and emit_index for sampled seeded replay"
+      },
+      {
+        "class": "distribution_evidence",
+        "required": "per-ordinal distribution or logit digest for sampled-law comparison"
+      }
+    ],
+    "mode": "greedy",
+    "notes": [
+      "aggregate facts cannot be compared at any stage"
+    ],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MISSING_DATA",
+        "field": "per_ordinal_target_tokens",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "per_ordinal_decision_counts",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "per_ordinal_delivery",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "per_request_cache_state",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "engine_prior_identity",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "state_identity_per_stage",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "mode_control",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "rng_identity",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "distribution_evidence",
+        "kind": null
+      }
+    ],
+    "problem_count": 9,
+    "problems": [
+      {
+        "code": "MISSING_DATA",
+        "detail": "target_commit per ordinal with token_id, abs_pos, prior_digest, state_in, sampling and logits_present",
+        "field": "per_ordinal_target_tokens"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "verification, accepted_prefix, correction and bonus per ordinal with state_in and per-kind counts",
+        "field": "per_ordinal_decision_counts"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "callback and client_receipt per ordinal with token_id, abs_pos, prior_digest, state_in and flags",
+        "field": "per_ordinal_delivery"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "prefix_lookup, restore, prefill_begin and prefill_end with state_in and input_count, reused, executed",
+        "field": "per_request_cache_state"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "per-ordinal prior_digest chained from the arm prompt digest",
+        "field": "engine_prior_identity"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "state_in on every stage record with cache_key_digest, input_count, reused, executed, prefix_start, prefix_end, history_end, rank",
+        "field": "state_identity_per_stage"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "sampling.temperature on every target record; greedy requires exactly 0",
+        "field": "mode_control"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "rng seed, step_id, seq_id and emit_index for sampled seeded replay",
+        "field": "rng_identity"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "per-ordinal distribution or logit digest for sampled-law comparison",
+        "field": "distribution_evidence"
+      }
+    ],
+    "provenance": null,
+    "rejection": "MISSING_DATA",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  }
+}

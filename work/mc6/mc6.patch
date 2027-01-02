@@ -1,0 +1,483 @@
+diff -ruN base/hip/attention.hip candidate/hip/attention.hip
+--- base/hip/attention.hip	2026-12-30 12:02:33.479165922 +0000
++++ candidate/hip/attention.hip	2026-12-30 12:20:15.219225000 +0000
+@@ -1,4 +1,5 @@
+ #include "attention_tile.hpp"
++#include "halomesh_kernels_internal.h"
+ 
+ namespace {
+ using namespace hm;
+@@ -23,7 +24,9 @@
+ 
+ // Eight waves share a query. Each wave scores eight gathered keys and each
+ // thread carries two output channels across successive 64-key online tiles.
+-__global__ __launch_bounds__(256) void attention(hm_attention p, unsigned *err) {
++template <bool Split>
++__global__ __launch_bounds__(256) void attention(hm_attention p, const hm_bf16 *kv_hi,
++                                                 uint32_t kv_split, unsigned *err) {
+     unsigned r = blockIdx.y, h = blockIdx.x, t = threadIdx.x, lane = t % 32, wave = t / 32;
+     size_t head = size_t(r) * p.heads + h;
+     __shared__ float q[512], prob[64], rescale, denom, peak;
+@@ -59,7 +62,7 @@
+             int k = key[j];
+             float score = 0;
+             if (k >= 0) {
+-                const auto *kv = cache + size_t(k) * 512;
++                const auto *kv = attention_row<Split>(cache, kv_hi, kv_split, k);
+ #pragma unroll
+                 for (int d = 0; d < 512; d += 32)
+                     score = fmaf(q[d + lane], expand(kv[d + lane]), score);
+@@ -91,7 +94,7 @@
+         for (int j = 0; j < 64; j++) {
+             int k = key[j];
+             if (k < 0) continue;
+-            auto *kv = cache + size_t(k) * 512 + 2 * t;
++            auto *kv = attention_row<Split>(cache, kv_hi, kv_split, k) + 2 * t;
+             acc.x = fmaf(prob[j], expand(kv[0]), acc.x);
+             acc.y = fmaf(prob[j], expand(kv[1]), acc.y);
+         }
+@@ -122,8 +125,9 @@
+ // Keep the tile in registers through softmax. A full 64 x 512 BF16 tile
+ // alone would exhaust LDS. Use a single 16-key WMMA slice at prefill
+ // sizes to keep two transpose buffers resident per CU.
+-template <unsigned Keys>
+-__global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned *err) {
++template <unsigned Keys, bool Split>
++__global__ __launch_bounds__(512) void attention_heads(hm_attention p, const hm_bf16 *kv_hi,
++                                                          uint32_t kv_split, unsigned *err) {
+     using Acc = float __attribute__((ext_vector_type(8)));
+     unsigned r = blockIdx.y, first = 16 * blockIdx.x, t = threadIdx.x;
+     unsigned wave = t / 32, lane = t % 32, l = t % 16, half = lane / 16;
+@@ -180,10 +184,10 @@
+         int k = index[key];
+         BfFragment kv[4]{};
+         if (k >= 0) {
++            const auto *row = attention_row<Split>(cache, kv_hi, kv_split, k);
+ #pragma unroll
+             for (unsigned i = 0; i < 4; ++i)
+-                __builtin_memcpy(&kv[i], cache + size_t(k) * 512 + channel + 32 * i + 16 * half,
+-                                 sizeof(BfFragment));
++                __builtin_memcpy(&kv[i], row + channel + 32 * i + 16 * half, sizeof(BfFragment));
+         }
+         Acc dot{};
+         auto product = [&](unsigned i) {
+@@ -376,15 +380,40 @@
+         store(out, HM_BF16, base + d, v[i] * inv * expand(weight[d]), err);
+     }
+ }
++// One descriptor check for both entries. The split entry adds its own bank
++// checks on top, so hm_sparse_mla keeps its exact original contract.
++bool valid_attention(hm_context c, hm_attention p) {
++    return valid(c) && aligned(p.q, 2) && (!p.kv || aligned(p.kv, 2)) && aligned(p.indices, 4) &&
++           aligned(p.positions, 4) && aligned(p.sink, 4) && p.output && p.m && p.m <= 65535 &&
++           p.heads && p.heads <= 65535 && p.n && p.n <= INT32_MAX && p.width &&
++           p.width <= INT32_MAX && p.layer < 40 &&
++           (!p.tree || (aligned(p.tree, 2) && p.tree_start <= p.n && p.n - p.tree_start <= 16 &&
++                        p.m <= 16));
++}
++// Split == false never reads kv_hi or kv_split, so the original launches keep
++// their original device code; only two unused scalar kernel arguments are added.
++template <bool Split>
++hm_status_t launch_attention(hm_context c, hm_attention p, const hm_bf16 *kv_hi,
++                             uint32_t kv_split) {
++    if (p.m > 16 && p.heads > 16 && p.width >= 256)
++        return Split ? launch_attention_prefill_split(c, p, kv_hi, kv_split)
++                     : launch_attention_prefill(c, p);
++    if (unsigned keys = attention_keys(p.m, p.heads)) {
++        dim3 grid((p.heads + 15) / 16, p.m);
++        if (keys == 16)
++            attention_heads<16, Split><<<grid, 512, 0, stream(c)>>>(p, kv_hi, kv_split,
++                                                                    c.device_error);
++        else
++            attention_heads<32, Split><<<grid, 512, 0, stream(c)>>>(p, kv_hi, kv_split,
++                                                                    c.device_error);
++    } else
++        attention<Split><<<dim3(p.heads, p.m), 256, 0, stream(c)>>>(p, kv_hi, kv_split,
++                                                                    c.device_error);
++    return launched();
++}
+ } // namespace
+ hm_status_t hm_sparse_mla(hm_context c, hm_attention p) {
+-    if (!valid(c) || !aligned(p.q, 2) || (p.kv && !aligned(p.kv, 2)) || !aligned(p.indices, 4) ||
+-        !aligned(p.positions, 4) || !aligned(p.sink, 4) || !p.output || !p.m || p.m > 65535 ||
+-        !p.heads || p.heads > 65535 || !p.n || p.n > INT32_MAX || !p.width || p.width > INT32_MAX ||
+-        p.layer >= 40 ||
+-        (p.tree &&
+-         (!aligned(p.tree, 2) || p.tree_start > p.n || p.n - p.tree_start > 16 || p.m > 16)))
+-        return HM_INVALID_ARGUMENT;
++    if (!valid_attention(c, p)) return HM_INVALID_ARGUMENT;
+     if (!p.kv) {
+         if (!valid_pages(p.pages) || p.n > HM_CONTEXT_MAX / ratio(p.pages) || p.width > 640 ||
+             !aligned(p.gather, 2) || p.gather_bytes < size_t(p.m) * p.width * 512 * sizeof(hm_bf16))
+@@ -394,16 +423,13 @@
+     } else if (p.pages.data || p.gather) {
+         return HM_INVALID_ARGUMENT;
+     }
+-    if (p.m > 16 && p.heads > 16 && p.width >= 256) return launch_attention_prefill(c, p);
+-    if (unsigned keys = attention_keys(p.m, p.heads)) {
+-        dim3 grid((p.heads + 15) / 16, p.m);
+-        if (keys == 16)
+-            attention_heads<16><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+-        else
+-            attention_heads<32><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+-    } else
+-        attention<<<dim3(p.heads, p.m), 256, 0, stream(c)>>>(p, c.device_error);
+-    return launched();
++    return launch_attention<false>(c, p, nullptr, 0);
++}
++hm_status_t hm::hm_sparse_mla_split(hm_context c, hm_attention p, hm::attention_split s) {
++    if (!valid_attention(c, p) || !p.kv || p.pages.data || p.gather || !s.kv_hi ||
++        !aligned(s.kv_hi, 2) || s.kv_split > p.n)
++        return HM_INVALID_ARGUMENT;
++    return launch_attention<true>(c, p, s.kv_hi, s.kv_split);
+ }
+ hm_status_t hm_compress(hm_context c, const void *kv, const float *gate, const hm_bf16 *norm,
+                         hm_bf16 *out, unsigned groups, unsigned ratio, float eps) {
+diff -ruN base/hip/attention_prefill.hpp candidate/hip/attention_prefill.hpp
+--- base/hip/attention_prefill.hpp	2026-12-30 12:02:33.479177854 +0000
++++ candidate/hip/attention_prefill.hpp	2026-12-30 12:20:28.763441101 +0000
+@@ -20,7 +20,10 @@
+ //   - Direct part-0 value staging during QK (eliminates transpose(0) and shrinks first_k by 4 KiB).
+ //   - Pre-materialized kv[1] peer before fetch(2) (eliminates vmcnt(0) stall on fetch(2)).
+ //   - Batched QK LDS reduction and PV ds_load_b32 bursts (removes serial lgkmcnt(0) stalls).
+-__global__ __launch_bounds__(512, 8) void attention_prefill(hm_attention p, unsigned *err) {
++template <bool Split>
++__global__ __launch_bounds__(512, 8) void attention_prefill(hm_attention p,
++                                                             const hm_bf16 *kv_hi,
++                                                             uint32_t kv_split, unsigned *err) {
+     using Acc = float __attribute__((ext_vector_type(8)));
+     constexpr unsigned Packs = 2, Keys = 16, heads = 16 * Packs;
+     unsigned r = blockIdx.y, first = heads * blockIdx.x, t = threadIdx.x;
+@@ -99,10 +102,10 @@
+         BfFragment kv[4]{};
+         auto fetch = [&](unsigned first_frag) {
+             if (k < 0) return;
++            const auto *row = attention_row<Split>(cache, kv_hi, kv_split, k);
+ #pragma unroll
+             for (unsigned j = first_frag; j < first_frag + 2; ++j)
+-                __builtin_memcpy(&kv[j], cache + size_t(k) * 512 + channel + 32 * j + 16 * half,
+-                                 sizeof(BfFragment));
++                __builtin_memcpy(&kv[j], row + channel + 32 * j + 16 * half, sizeof(BfFragment));
+         };
+         fetch(0);
+         Acc dot[Packs]{};
+diff -ruN base/hip/attention_tile.hpp candidate/hip/attention_tile.hpp
+--- base/hip/attention_tile.hpp	2026-12-30 12:02:33.479185809 +0000
++++ candidate/hip/attention_tile.hpp	2026-12-30 12:19:41.861692772 +0000
+@@ -4,6 +4,8 @@
+ 
+ namespace hm {
+ hm_status_t launch_attention_prefill(hm_context c, hm_attention p);
++hm_status_t launch_attention_prefill_split(hm_context c, hm_attention p, const hm_bf16 *kv_hi,
++                                           uint32_t kv_split);
+ 
+ __device__ inline float2 rotate(float2 x, float s, float c) {
+     return {expand(bf16(x.x * c - x.y * s)), expand(bf16(x.y * c + x.x * s))};
+diff -ruN base/hip/cache.hip candidate/hip/cache.hip
+--- base/hip/cache.hip	2026-12-30 12:02:33.479210756 +0000
++++ candidate/hip/cache.hip	2026-12-30 12:20:31.568485856 +0000
+@@ -92,7 +92,14 @@
+ 
+ hm_status_t hm::launch_attention_prefill(hm_context c, hm_attention p) {
+     dim3 grid((p.heads + 31) / 32, p.m);
+-    attention_prefill<<<grid, 512, 0, stream(c)>>>(p, c.device_error);
++    attention_prefill<false><<<grid, 512, 0, stream(c)>>>(p, nullptr, 0, c.device_error);
++    return launched();
++}
++
++hm_status_t hm::launch_attention_prefill_split(hm_context c, hm_attention p,
++                                               const hm_bf16 *kv_hi, uint32_t kv_split) {
++    dim3 grid((p.heads + 31) / 32, p.m);
++    attention_prefill<true><<<grid, 512, 0, stream(c)>>>(p, kv_hi, kv_split, c.device_error);
+     return launched();
+ }
+ 
+diff -ruN base/hip/pages.hpp candidate/hip/pages.hpp
+--- base/hip/pages.hpp	2026-12-30 12:02:33.479323439 +0000
++++ candidate/hip/pages.hpp	2026-12-30 12:19:39.297651862 +0000
+@@ -62,6 +62,17 @@
+     return k;
+ }
+ 
++// One slot of a single-base or split bank. The select is uniform per key, so
++// a wave that mixes both bases issues both address streams. Split == false
++// folds to the original single-base address and never reads the extra
++// arguments, so every existing instantiation keeps its original device code.
++template <bool Split>
++HM_PAGE const hm_bf16 *attention_row(const hm_bf16 *cache, const hm_bf16 *hi, unsigned split,
++                                     int k) {
++    if constexpr (!Split) return cache + size_t(k) * 512;
++    return k < int(split) ? cache + size_t(k) * 512 : hi + size_t(k - int(split)) * 512;
++}
++
+ // Two consecutive KV rows each hold an adjacent pair of BF16 channels.
+ HM_PAGE BfPairs attention_channels(unsigned first, unsigned second) {
+     return {perm(second, first, 0x05040100), perm(second, first, 0x07060302)};
+diff -ruN base/include/halomesh_kernels_internal.h candidate/include/halomesh_kernels_internal.h
+--- base/include/halomesh_kernels_internal.h	1970-01-01 00:00:00.000000000 +0000
++++ candidate/include/halomesh_kernels_internal.h	2026-12-30 12:19:34.807580549 +0000
+@@ -0,0 +1,20 @@
++#ifndef HALOMESH_KERNELS_INTERNAL_H
++#define HALOMESH_KERNELS_INTERNAL_H
++#include "halomesh_kernels.h"
++
++// Internal side descriptor for a two-base attention KV bank. hm_attention and
++// the hm_sparse_mla symbol are deliberately untouched, so every existing
++// caller, every prebuilt caller and every old object file keeps its exact byte
++// layout. Slots [0,kv_split) resolve inside p.kv and slots [kv_split,p.n)
++// resolve inside kv_hi at (slot-kv_split). p.n still bounds every index.
++#ifdef __cplusplus
++namespace hm {
++struct attention_split {
++    const hm_bf16 *kv_hi;
++    uint32_t kv_split;
++};
++__attribute__((visibility("default")))
++hm_status_t hm_sparse_mla_split(hm_context, hm_attention, attention_split);
++} // namespace hm
++#endif
++#endif
+diff -ruN base/runtime/src/forward.cpp candidate/runtime/src/forward.cpp
+--- base/runtime/src/forward.cpp	2026-12-30 12:02:33.479658393 +0000
++++ candidate/runtime/src/forward.cpp	2026-12-30 12:22:07.380014552 +0000
+@@ -1381,8 +1381,57 @@
+             // With a short query at long context, cache only selected rows.
+             // Per-batch window spans are bounded by rows+127, even for a tail.
+             const bool selected = stable && cnt*(kWindow+kIndexTopK) <= kSoloKvWidth;
++            const auto &owner_plan = (e.owner ? e.owner : &e)->plan;
++            ops::SplitKvRequest split_request{};
++            split_request.p0 = p0;
++            split_request.count = cnt;
++            split_request.cr = uint32_t(cr);
++            split_request.prefill = owner_plan.slots[run.slot_index].kind == 1;
++            split_request.selected = selected;
++            split_request.graph = graph;
++            split_request.multi = multi;
++            split_request.distributed = e.owner != nullptr;
++            split_request.scratch_aligned = !(reinterpret_cast<uintptr_t>(e.tmp_bf16) & 3u);
++            const ops::SplitKvPlan split = ops::split_kv_plan(split_request);
+             unsigned used = 0;
+-            for (uint32_t off = 0; off < cnt;) {
++            if (split.use) {
++                // tmp_bf16 is the index scratch. Every index user of this layer
++                // has already run and nothing writes it before the last
++                // attention launch below.
++                const ops::SplitKv &layout = split.layout;
++                auto *kv_hi = e.tmp_bf16;
++                auto *idx_hi = reinterpret_cast<int32_t *>(
++                    e.tmp_bf16 + size_t(layout.overflow) * kHeadDim);
++                ops::attention_kv_build_split(e.window_tmp, layout.win_span, e.kv_pages,
++                    e.page_table_dev + size_t(slot) * kPageTableStride, e.kv_page_slot_count,
++                    src_kind, layout.dense, layout.overflow, bank, map, kv_hi, idx_hi);
++                for (uint32_t off = 0; off < cnt;) {
++                    const LongKvBatch batch(p0 + off, cnt - off, uint32_t(cr));
++                    ops::split_kv_indices(e.attn_idx_batch, batch, e.row_pos_dev + base + r0 + off,
++                        w_start, layout.win_span, uint32_t(cr), layout.dense,
++                        e.topk_pos + size_t(base + r0 + off) * kIndexTopK, map, idx_hi);
++                    hm_attention pa{};
++                    pa.q = reinterpret_cast<const hm_bf16 *>(
++                        e.q_buf + size_t(r0 + off) * local_heads * kHeadDim);
++                    pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
++                    pa.indices = e.attn_idx_batch;
++                    pa.positions = (e.row_pos_dev + base) + r0 + off;
++                    pa.sink = reinterpret_cast<const float *>(L.sink.ptr);
++                    pa.tree = nullptr;
++                    pa.output = e.attn_packed + size_t(r0 + off) * local_heads * kWindowBytes;
++                    pa.m = batch.rows;
++                    pa.heads = local_heads;
++                    pa.width = batch.stride;
++                    pa.n = layout.slots;
++                    pa.layer = layer;
++                    pa.tree_start = 0;
++                    const hm::attention_split side{
++                        reinterpret_cast<const hm_bf16 *>(kv_hi), layout.split};
++                    if (hm::hm_sparse_mla_split(ctx, pa, side) != HM_OK)
++                        return HM_ENGINE_E_HIP;
++                    off += batch.rows;
++                }
++            } else for (uint32_t off = 0; off < cnt;) {
+                 const LongKvBatch batch(p0 + off, cnt - off, uint32_t(cr));
+                 if (selected && batch.slots() > kSoloKvWidth-used) return HM_ENGINE_E_CAPACITY;
+                 auto *kv_batch = selected ? bank+size_t(used)*kHeadDim : e.tmp_bf16;
+diff -ruN base/runtime/src/runtime_internal.hpp candidate/runtime/src/runtime_internal.hpp
+--- base/runtime/src/runtime_internal.hpp	2026-12-30 12:02:33.479721302 +0000
++++ candidate/runtime/src/runtime_internal.hpp	2026-12-30 12:21:50.184740197 +0000
+@@ -3,6 +3,7 @@
+ 
+ #include "halomesh_runtime.h"
+ #include "halomesh_kernels.h"
++#include "halomesh_kernels_internal.h"
+ #include "halomesh_hmidx.h"
+ #include "halomesh_transport.h"
+ #include "pipeline.hpp"
+@@ -2328,6 +2329,102 @@
+ void shared_kv_indices(int32_t *out, const uint32_t *positions, uint32_t rows, uint32_t width,
+                        uint32_t w_start, uint32_t win_span, uint32_t cr,
+                        const uint32_t *picks, const int32_t *unpacked);
++/* A ratio-two lane whose dense latent history outgrew the shared bank keeps
++ * the window plus as much history as fits in the lane bank and moves only the
++ * tail into tmp_bf16, which aliases the index scratch and therefore never
++ * survives a layer. Slots stay lane-global: [0,win_span) window,
++ * [win_span,split) dense, [split,slots) tail. Only a genuine overflow with a
++ * strict row saving may take this route; see split_kv_plan. Nothing is reused
++ * across layers, so no stale bank row can be read. */
++struct SplitKv {
++    uint32_t win_span = 0, dense = 0, overflow = 0, split = 0, slots = 0;
++    bool usable() const { return overflow != 0; }
++};
++// Structural gate, not a speed claim. The split adds one index-remap launch
++// per participating layer and a uniform address select, and neither cost is
++// measured here, so require the materialized row count to at least halve.
++constexpr uint32_t kSplitMinGain = 2;
++inline SplitKv split_kv_layout(uint32_t win_span, uint32_t n_run) {
++    SplitKv s{};
++    if (!win_span || win_span > kSoloKvWidth || n_run > UINT32_MAX - win_span) return s;
++    s.win_span = win_span;
++    s.slots = win_span + n_run;
++    s.dense = std::min(n_run, kSoloKvWidth - win_span);
++    s.overflow = n_run - s.dense;
++    s.split = win_span + s.dense;
++    // The tail carries its own signed map behind the expanded rows.
++    if (size_t(s.overflow) * (size_t(kHeadDim) * 2u + sizeof(int32_t)) > kTmpBf16Bytes) return {};
++    return s;
++}
++// Rows written by the untouched per-batch route on one layer.
++inline uint64_t split_kv_batch_rows(uint32_t p0, uint32_t count, uint32_t cr) {
++    uint64_t rows = 0;
++    for (uint32_t off = 0; off < count;) {
++        const LongKvBatch batch(p0 + off, count - off, cr);
++        rows += uint64_t(batch.rows) * batch.max_picks + batch.span;
++        off += batch.rows;
++    }
++    return rows;
++}
++struct SplitKvPlan {
++    SplitKv layout{};
++    uint64_t batch_rows = 0, split_rows = 0;
++    bool use = false;
++};
++struct SplitKvRequest {
++    uint32_t p0 = 0, count = 0, cr = 0;
++    bool prefill = false, selected = false;
++    bool graph = false, multi = false, distributed = false;
++    bool scratch_aligned = false;
++};
++/* Pure host predicate, total for every input. graph and multi are already
++ * false at the call site; they stay in the request so the exclusion is
++ * complete and independently testable. window_tmp is built for every accepted
++ * shape because defer_window_shared requires total_width <= kSoloKvWidth,
++ * which is exactly the zero-overflow case this route rejects. */
++inline SplitKvPlan split_kv_plan(const SplitKvRequest &q) {
++    SplitKvPlan plan{};
++    if (q.graph || q.multi || q.distributed || q.selected || !q.prefill || !q.scratch_aligned)
++        return plan;
++    if (q.cr != 2 || q.count < 2 || q.count > kAttnBatchRows || q.p0 > HM_CONTEXT_MAX - q.count)
++        return plan;
++    const uint32_t w_end = q.p0 + q.count - 1;
++    const uint32_t w_start = q.p0 >= uint32_t(kWindow - 1) ? q.p0 - uint32_t(kWindow - 1) : 0;
++    const uint32_t win_span = w_end - w_start + 1;
++    const uint32_t n_run = (w_end + 1) / 2;
++    plan.layout = split_kv_layout(win_span, n_run);
++    if (!plan.layout.usable()) return plan;
++    plan.batch_rows = split_kv_batch_rows(q.p0, q.count, q.cr);
++    plan.split_rows = uint64_t(win_span) + n_run;
++    plan.use = plan.split_rows * kSplitMinGain <= plan.batch_rows;
++    return plan;
++}
++#if defined(__HIP__)
++__attribute__((host, device))
++#endif
++inline int32_t split_kv_index(uint32_t pos, uint32_t col, uint32_t w_start, uint32_t win_span,
++                              uint32_t cr, uint32_t dense, const uint32_t *picks,
++                              const int32_t *unpacked, const int32_t *overflow_map) {
++    uint32_t lo = pos >= kWindow - 1u ? pos - (kWindow - 1u) : 0;
++    uint32_t count = pos + 1 - lo;
++    if (col < count) return int32_t(lo - w_start + col);
++    uint32_t t = col - count;
++    uint32_t available = cr ? (pos + 1) / cr : 0;
++    if (t >= kIndexTopK || t >= available) return -1;
++    uint32_t group = picks ? picks[t] : t;
++    // Same masking as shared_kv_index. The per-batch route trusts the picker
++    // instead, so the two agree on every causal pick and differ only on a
++    // pick the selector can never emit.
++    if (group >= available) return -1;
++    return group < dense ? unpacked[win_span + group] : overflow_map[group - dense];
++}
++void attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span, const uint8_t *pages,
++                              const uint32_t *table, uint32_t page_count, uint32_t source,
++                              uint32_t dense, uint32_t overflow, uint16_t *kv_out,
++                              int32_t *idx_out, uint16_t *kv_hi, int32_t *idx_hi);
++void split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions, uint32_t w_start,
++                      uint32_t win_span, uint32_t cr, uint32_t dense, const uint32_t *picks,
++                      const int32_t *unpacked, const int32_t *overflow_map);
+ void store_u32(uint32_t *dst, uint32_t value);
+ void gather_rows_bf16(const uint16_t *src, uint32_t src_cols, const uint32_t *rows,
+                       uint32_t count, uint16_t *dst);
+diff -ruN base/runtime/src/runtime_ops.hip candidate/runtime/src/runtime_ops.hip
+--- base/runtime/src/runtime_ops.hip	2026-12-30 12:02:33.479751699 +0000
++++ candidate/runtime/src/runtime_ops.hip	2026-12-30 12:21:18.374232653 +0000
+@@ -1529,6 +1529,41 @@
+     unpack_latent_row(lat,d,threadIdx.x,err);
+     if (threadIdx.x == 0) *out_idx = int32_t(slot);
+ }
++/* The shared dense build with its tail in a second base. Nothing is reused,
++ * so every row is rewritten on every layer and no stale bank row survives. */
++__global__ void k_attn_kv_split_build(const uint8_t *win, uint32_t win_span, const uint8_t *pages,
++        const uint32_t *table, uint32_t page_count, uint32_t source, uint32_t dense,
++        uint32_t overflow, uint16_t *kv, int32_t *idx, uint16_t *kv_hi, int32_t *idx_hi,
++        unsigned *err) {
++    uint32_t row = blockIdx.x;
++    if (row < win_span) {
++        unpack_window_row(win + size_t(row) * kWindowBytes, kv + size_t(row) * kHeadDim,
++                          threadIdx.x, err);
++        if (threadIdx.x == 0) idx[row] = int32_t(row);
++        return;
++    }
++    uint32_t j = row - win_span;
++    if (j < dense) {
++        gather_latent(pages, table, page_count, source, j, kv + size_t(row) * kHeadDim, idx + row,
++                      row, err, true);
++        return;
++    }
++    uint32_t o = j - dense;
++    if (o >= overflow) return;
++    gather_latent(pages, table, page_count, source, dense + o, kv_hi + size_t(o) * kHeadDim,
++                  idx_hi + o, win_span + dense + o, err, true);
++}
++__global__ void k_split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions,
++        uint32_t w_start, uint32_t win_span, uint32_t cr, uint32_t dense, const uint32_t *picks,
++        const int32_t *unpacked, const int32_t *overflow_map, unsigned *err) {
++    uint32_t bi = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
++    if (c >= batch.stride) return;
++    int index = split_kv_index(positions[bi], c, w_start, win_span, cr, dense,
++                               picks ? picks + size_t(bi) * kIndexTopK : nullptr, unpacked,
++                               overflow_map);
++    if (index == kInvalidScale) hm::reject(err);
++    out[size_t(bi) * batch.stride + c] = index < 0 ? -1 : index;
++}
+ __global__ void k_moe_route(const float *logits, const float *bias, const float *bias_vl,
+                             const uint8_t *mask, uint32_t rows, uint32_t experts, uint32_t topk,
+                             uint32_t *ids, float *weights, bool round_bf16) {
+@@ -5429,6 +5464,22 @@
+     k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+         window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
+ }
++void attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span, const uint8_t *pages,
++                              const uint32_t *table, uint32_t page_count, uint32_t source,
++                              uint32_t dense, uint32_t overflow, uint16_t *kv_out,
++                              int32_t *idx_out, uint16_t *kv_hi, int32_t *idx_hi) {
++    uint32_t grid = win_span + dense + overflow;
++    if (!grid) return;
++    k_attn_kv_split_build<<<grid, 256, 0, g_stream>>>(window_packed, win_span, pages, table,
++        page_count, source, dense, overflow, kv_out, idx_out, kv_hi, idx_hi, g_err);
++}
++void split_kv_indices(int32_t *out, LongKvBatch batch, const uint32_t *positions, uint32_t w_start,
++                      uint32_t win_span, uint32_t cr, uint32_t dense, const uint32_t *picks,
++                      const int32_t *unpacked, const int32_t *overflow_map) {
++    if (!batch.rows || !batch.stride) return;
++    k_split_kv_indices<<<dim3((batch.stride + 255) / 256, batch.rows), 256, 0, g_stream>>>(
++        out, batch, positions, w_start, win_span, cr, dense, picks, unpacked, overflow_map, g_err);
++}
+ void moe_route(const float *logits, const float *bias, const float *bias_vl,
+                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
+                uint32_t *ids, float *weights, bool round_bf16) {

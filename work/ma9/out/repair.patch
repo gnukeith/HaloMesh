@@ -1,0 +1,104 @@
+--- a/runtime/src/collectives.cpp
++++ b/runtime/src/collectives.cpp
+@@ -169,6 +169,17 @@
+     return sync_producer_impl(e, count, nullptr);
+ }
+ 
++// Wait for the producer that actually ran on 'stream'.  Same-stream producers keep the
++// stock path (gpu-spin flag, slot retirement).  A producer on any other stream cannot use
++// that flag - it is queued on e.stream and would fire before the producer finishes - so
++// the host waits on the producer stream itself.  Either way the caller gets the stock
++// status and no consumer reads the producer's buffer.
++bool sync_producer_stream(Engine &e, void *stream, unsigned count) {
++    if (!stream) return false;
++    if (stream == e.stream) return sync_producer(e, count);
++    return hipStreamSynchronize(static_cast<hipStream_t>(stream)) == hipSuccess;
++}
++
+ hm_engine_status_t retire_all_consumed(Engine &e) {
+     if (!e.consuming) return HM_ENGINE_OK;
+     uint32_t latest_slot = UINT32_MAX;
+--- a/runtime/src/dspine2.cpp
++++ b/runtime/src/dspine2.cpp
+@@ -2006,6 +2006,7 @@
+                                     h_corr, bs);
+         if (down_out != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
+ 
++        const uint32_t ran_mask = active_mask;
+         // 4. Score locally owned Top-1024 candidates and select y_j on host.  Greedy gathers
+         //    only this rank's owned FP32 positions to the owner in original shortlist order;
+         //    sampled keeps the dense allreduce untouched.  No replica, no distributed exp.
+@@ -2050,7 +2051,6 @@
+             if (st != HM_ENGINE_OK) return st;
+         }
+ 
+-        const uint32_t ran_mask = active_mask;
+         local_agree = {};
+         hm_engine_status_t sel_st = HM_ENGINE_OK;
+         // Only the owner holds the gathered scores, so only the owner decides; the rest adopt
+--- a/runtime/src/dspine2_greedy_tail_engine.hpp
++++ b/runtime/src/dspine2_greedy_tail_engine.hpp
+@@ -140,10 +140,19 @@
+     dspine2_greedy_step_offsets(count, plan);
+     if (!dspine2_greedy_gather_fits(plan, uint64_t(kRdmaMaxPayload))) return HM_ENGINE_E_CAPACITY;
+ 
+-    // Scratch is reused across steps and sized once; no allocation inside the tail loop.
++    // Producer barrier.  The sharded score kernel writes local_dense asynchronously on the
++    // stream ops::set_ctx() bound, and the host is about to read it (pack) and, on the
++    // owner, overwrite out_scores.  Wait on that producer stream itself: the gpu-spin flag
++    // inside sync_producer is queued on e.stream and fires early whenever the two differ.
++    // Nothing above this line touches producer memory, so the planning scan overlaps the
++    // kernel.  A failed wait keeps the stock status and consumes nothing.
++    if (!sync_producer_stream(e, ops::current_stream(), bs * k_cand)) return HM_ENGINE_E_HIP;
++
++    // Scratch is sized once per thread and never empty: the transport rejects a null
++    // destination before its zero-total shortcut, and reconstruct must never read bytes a
++    // previous step left behind.
+     static thread_local std::vector<float> full;
+-    const size_t need = plan.total_bytes / sizeof(float);
+-    if (full.capacity() < need) full.reserve(std::max<size_t>(need, kDspine2MaxScores));
++    if (full.size() < kDspine2MaxScores) full.resize(kDspine2MaxScores);
+ 
+     const uint32_t me = e.cfg.rank;
+     float *mine = plan.bytes[me] ? full.data() + plan.offsets[me] / sizeof(float) : nullptr;
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -1273,7 +1273,11 @@
+                 const std::atomic<bool> *abort2 = nullptr);
+ 
+ struct AttentionBatch;
++}  // namespace hmrt
++/* The greedy tail header opens hmrt itself, so it must be included at global scope;
++ * both inclusion sites then declare the same type. */
+ #include "dspine2_greedy_tail.hpp"
++namespace hmrt {
+ struct Engine {
+     hm_engine_config_t cfg{};
+     std::string index_path_str;
+@@ -1686,6 +1690,7 @@
+ bool runtime_options(Engine &e);
+ hm_engine_status_t init_gpu_sync(Engine &e);
+ bool sync_producer(Engine &e, unsigned count);
++bool sync_producer_stream(Engine &e, void *stream, unsigned count);
+ void start_prefill_worker(Engine &e);
+ void stop_prefill_worker(Engine &e);
+ hm_engine_status_t drain_reduction(Engine &e);
+@@ -2104,6 +2109,7 @@
+ /* Device glue kernel wrappers (runtime_ops.hip). All buffers are device pointers. */
+ namespace ops {
+ void set_ctx(void *stream, uint32_t *device_error);
++void *current_stream();
+ void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows,
+                CorrectionRows limits = {});
+ void dfly_prepare(Engine &e, const DflyBatch &batch);
+--- a/runtime/src/runtime_ops.hip
++++ b/runtime/src/runtime_ops.hip
+@@ -4600,6 +4600,8 @@
+     g_err = device_error;
+ }
+ 
++void *current_stream() { return g_stream; }
++
+ void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows,
+                CorrectionRows limits) {
+     k_dfly_norm<<<rows, 256, 0, g_stream>>>(x, w, out, limits);

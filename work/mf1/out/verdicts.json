@@ -1,0 +1,962 @@
+{
+  "aggregate_facts": {
+    "arms": [],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "missing_evidence": [
+      {
+        "class": "per_ordinal_target_tokens",
+        "required": "target_commit per ordinal with token_id, abs_pos, prior_digest, state_in, sampling and logits_present"
+      },
+      {
+        "class": "per_ordinal_decision_counts",
+        "required": "verification, accepted_prefix, correction and bonus per ordinal with state_in and per-kind counts"
+      },
+      {
+        "class": "per_ordinal_delivery",
+        "required": "callback and client_receipt per ordinal with token_id, abs_pos, prior_digest, state_in and flags"
+      },
+      {
+        "class": "per_request_cache_state",
+        "required": "prefix_lookup, restore, prefill_begin and prefill_end with state_in and input_count, reused, executed"
+      },
+      {
+        "class": "engine_prior_identity",
+        "required": "per-ordinal prior_digest chained from the arm prompt digest"
+      },
+      {
+        "class": "state_identity_per_stage",
+        "required": "state_in on every stage record with cache_key_digest, input_count, reused, executed, prefix_start, prefix_end, history_end, rank"
+      },
+      {
+        "class": "mode_control",
+        "required": "sampling.temperature on every target record; greedy requires exactly 0"
+      },
+      {
+        "class": "rng_identity",
+        "required": "rng seed, step_id, seq_id and emit_index for sampled seeded replay"
+      },
+      {
+        "class": "distribution_evidence",
+        "required": "per-ordinal distribution or logit digest for sampled-law comparison"
+      }
+    ],
+    "mode": "greedy",
+    "notes": [
+      "aggregate facts cannot be compared at any stage"
+    ],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MISSING_DATA",
+        "field": "per_ordinal_target_tokens",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "per_ordinal_decision_counts",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "per_ordinal_delivery",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "per_request_cache_state",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "engine_prior_identity",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "state_identity_per_stage",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "mode_control",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "rng_identity",
+        "kind": null
+      },
+      {
+        "code": "MISSING_DATA",
+        "field": "distribution_evidence",
+        "kind": null
+      }
+    ],
+    "problem_count": 9,
+    "problems": [
+      {
+        "code": "MISSING_DATA",
+        "detail": "target_commit per ordinal with token_id, abs_pos, prior_digest, state_in, sampling and logits_present",
+        "field": "per_ordinal_target_tokens"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "verification, accepted_prefix, correction and bonus per ordinal with state_in and per-kind counts",
+        "field": "per_ordinal_decision_counts"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "callback and client_receipt per ordinal with token_id, abs_pos, prior_digest, state_in and flags",
+        "field": "per_ordinal_delivery"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "prefix_lookup, restore, prefill_begin and prefill_end with state_in and input_count, reused, executed",
+        "field": "per_request_cache_state"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "per-ordinal prior_digest chained from the arm prompt digest",
+        "field": "engine_prior_identity"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "state_in on every stage record with cache_key_digest, input_count, reused, executed, prefix_start, prefix_end, history_end, rank",
+        "field": "state_identity_per_stage"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "sampling.temperature on every target record; greedy requires exactly 0",
+        "field": "mode_control"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "rng seed, step_id, seq_id and emit_index for sampled seeded replay",
+        "field": "rng_identity"
+      },
+      {
+        "code": "MISSING_DATA",
+        "detail": "per-ordinal distribution or logit digest for sampled-law comparison",
+        "field": "distribution_evidence"
+      }
+    ],
+    "provenance": null,
+    "rejection": "MISSING_DATA",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "cached_120_target": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": {
+      "decision": {
+        "a": {},
+        "applicable": false,
+        "b": {}
+      },
+      "delivery": {
+        "a": {
+          "count": 121,
+          "flags": 0,
+          "token_id": 20568
+        },
+        "b": {
+          "count": 121,
+          "flags": 0,
+          "token_id": 14539
+        }
+      },
+      "target": {
+        "a": {
+          "abs_pos": 144,
+          "prior_digest": "b2b3b4358eb7c8542e437c0d391941e849079572d60da52e26c477bcad895416",
+          "token_id": 20568
+        },
+        "b": {
+          "abs_pos": 144,
+          "prior_digest": "b2b3b4358eb7c8542e437c0d391941e849079572d60da52e26c477bcad895416",
+          "token_id": 14539
+        }
+      }
+    },
+    "compared_ordinals": 121,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [
+      "first observed difference at ordinal 120, stage target"
+    ],
+    "ordinal": 120,
+    "prior_identity": {
+      "identical_through": 120,
+      "prompt_length_a": 24,
+      "prompt_length_b": 24
+    },
+    "problem_classes": [],
+    "problem_count": 0,
+    "problems": [],
+    "provenance": "synthetic-replay",
+    "rejection": null,
+    "schema": "hm-f1-intake-v1",
+    "stage": "target",
+    "stages_differing": [
+      "target",
+      "delivery"
+    ],
+    "status": "FIRST_MISMATCH",
+    "unknowns": [
+      "decision stage not applicable at this ordinal: no proposal offered"
+    ]
+  },
+  "cold_165_target": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": {
+      "decision": {
+        "a": {},
+        "applicable": false,
+        "b": {}
+      },
+      "delivery": {
+        "a": {
+          "count": 166,
+          "flags": 0,
+          "token_id": 31883
+        },
+        "b": {
+          "count": 166,
+          "flags": 0,
+          "token_id": 22200
+        }
+      },
+      "target": {
+        "a": {
+          "abs_pos": 189,
+          "prior_digest": "54fcbb40f6f8784d8e5161a44fb5d828fc050326a3e44443b4954d4e12306431",
+          "token_id": 31883
+        },
+        "b": {
+          "abs_pos": 189,
+          "prior_digest": "54fcbb40f6f8784d8e5161a44fb5d828fc050326a3e44443b4954d4e12306431",
+          "token_id": 22200
+        }
+      }
+    },
+    "compared_ordinals": 166,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [
+      "first observed difference at ordinal 165, stage target"
+    ],
+    "ordinal": 165,
+    "prior_identity": {
+      "identical_through": 165,
+      "prompt_length_a": 24,
+      "prompt_length_b": 24
+    },
+    "problem_classes": [],
+    "problem_count": 0,
+    "problems": [],
+    "provenance": "synthetic-replay",
+    "rejection": null,
+    "schema": "hm-f1-intake-v1",
+    "stage": "target",
+    "stages_differing": [
+      "target",
+      "delivery"
+    ],
+    "status": "FIRST_MISMATCH",
+    "unknowns": [
+      "decision stage not applicable at this ordinal: no proposal offered"
+    ]
+  },
+  "decision_stage_first": {
+    "arms": [
+      "arm-a",
+      "arm-b"
+    ],
+    "compared": {
+      "decision": {
+        "a": {
+          "accepted_prefix": {
+            "accepted": 1
+          },
+          "verification": {
+            "discarded": 0,
+            "eligible": 1,
+            "executed": 1,
+            "offered": 1,
+            "rejected": 0,
+            "replay": 0,
+            "unused": 0
+          }
+        },
+        "applicable": true,
+        "b": {
+          "accepted_prefix": {
+            "accepted": 0
+          },
+          "correction": {
+            "corrected": 1
+          },
+          "verification": {
+            "discarded": 0,
+            "eligible": 1,
+            "executed": 1,
+            "offered": 1,
+            "rejected": 0,
+            "replay": 0,
+            "unused": 0
+          }
+        }
+      },
+      "delivery": {
+        "a": {
+          "count": 41,
+          "flags": 0,
+          "token_id": 9590
+        },
+        "b": {
+          "count": 41,
+          "flags": 0,
+          "token_id": 9590
+        }
+      },
+      "target": {
+        "a": {
+          "abs_pos": 64,
+          "prior_digest": "e63cad91611c46397bb74be60221506f231e22fe12063d0a4a63c0362bc5cec5",
+          "token_id": 9590
+        },
+        "b": {
+          "abs_pos": 64,
+          "prior_digest": "e63cad91611c46397bb74be60221506f231e22fe12063d0a4a63c0362bc5cec5",
+          "token_id": 9590
+        }
+      }
+    },
+    "compared_ordinals": 41,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [
+      "first observed difference at ordinal 40, stage decision"
+    ],
+    "ordinal": 40,
+    "prior_identity": {
+      "identical_through": 40,
+      "prompt_length_a": 24,
+      "prompt_length_b": 24
+    },
+    "problem_classes": [],
+    "problem_count": 0,
+    "problems": [],
+    "provenance": "synthetic-replay",
+    "rejection": null,
+    "schema": "hm-f1-intake-v1",
+    "stage": "decision",
+    "stages_differing": [
+      "decision"
+    ],
+    "status": "FIRST_MISMATCH",
+    "unknowns": []
+  },
+  "delivery_stage_first": {
+    "arms": [
+      "arm-a",
+      "arm-b"
+    ],
+    "compared": {
+      "decision": {
+        "a": {},
+        "applicable": false,
+        "b": {}
+      },
+      "delivery": {
+        "a": {
+          "count": 61,
+          "flags": 0,
+          "token_id": 19576
+        },
+        "b": {
+          "count": 61,
+          "flags": 0,
+          "token_id": 12345
+        }
+      },
+      "target": {
+        "a": {
+          "abs_pos": 84,
+          "prior_digest": "4445aa3ba7a8f5e8565ab6b3725a9ca364233eb92e1c0a1d77034fca5a618a4b",
+          "token_id": 19576
+        },
+        "b": {
+          "abs_pos": 84,
+          "prior_digest": "4445aa3ba7a8f5e8565ab6b3725a9ca364233eb92e1c0a1d77034fca5a618a4b",
+          "token_id": 19576
+        }
+      }
+    },
+    "compared_ordinals": 61,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [
+      "first observed difference at ordinal 60, stage delivery"
+    ],
+    "ordinal": 60,
+    "prior_identity": {
+      "identical_through": 60,
+      "prompt_length_a": 24,
+      "prompt_length_b": 24
+    },
+    "problem_classes": [],
+    "problem_count": 0,
+    "problems": [],
+    "provenance": "synthetic-replay",
+    "rejection": null,
+    "schema": "hm-f1-intake-v1",
+    "stage": "delivery",
+    "stages_differing": [
+      "delivery"
+    ],
+    "status": "FIRST_MISMATCH",
+    "unknowns": [
+      "decision stage not applicable at this ordinal: no proposal offered"
+    ]
+  },
+  "different_prefix": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "first_prior_identity_difference": 0,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "DIFFERENT_PREFIX",
+        "field": "prior_digest",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "DIFFERENT_PREFIX",
+        "detail": "prior identity differs and no offset aligns it",
+        "field": "prior_digest",
+        "kind": "target_commit",
+        "ordinal": 0
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "DIFFERENT_PREFIX",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "duplicate_commit": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "DUPLICATE_COMMIT",
+        "field": "token_id",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "arm": "cand",
+        "code": "DUPLICATE_COMMIT",
+        "detail": "more than one committed target token at this ordinal",
+        "field": "token_id",
+        "kind": "target_commit",
+        "ordinal": 5
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "DUPLICATE_COMMIT",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "equal_864_positions": {
+    "arms": [
+      "v4b",
+      "v6"
+    ],
+    "compared": null,
+    "compared_ordinals": 864,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [
+      "no difference observed over 864 compared ordinals"
+    ],
+    "ordinal": null,
+    "prior_identity": {
+      "identical_through": 863
+    },
+    "problem_classes": [],
+    "problem_count": 0,
+    "problems": [],
+    "provenance": "synthetic-replay",
+    "rejection": null,
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "NO_DIVERGENCE",
+    "unknowns": []
+  },
+  "missing_state_control": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MISSING_STATE_CONTROL",
+        "field": "state_in",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "arm": "cand",
+        "code": "MISSING_STATE_CONTROL",
+        "detail": "required field absent",
+        "field": "state_in",
+        "kind": "target_commit",
+        "ordinal": 20
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "MISSING_STATE_CONTROL",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "missing_target_token": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MISSING_DATA",
+        "field": "token_id",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "arm": "cand",
+        "code": "MISSING_DATA",
+        "detail": "required field absent",
+        "field": "token_id",
+        "kind": "target_commit",
+        "ordinal": 20
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "MISSING_DATA",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "mode_control_mismatch": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MODE_CONTROL_MISMATCH",
+        "field": "sampling.temperature",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "MODE_CONTROL_MISMATCH",
+        "detail": "greedy mode requires temperature 0",
+        "field": "sampling.temperature",
+        "kind": "target_commit",
+        "ordinal": 0
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "MODE_CONTROL_MISMATCH",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "off_by_one_base": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "OFF_BY_ONE",
+        "field": "ordinal",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "OFF_BY_ONE",
+        "detail": "ordinal coverage aligns at offset [-1]",
+        "field": "ordinal",
+        "kind": "target_commit"
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "OFF_BY_ONE",
+    "schema": "hm-f1-intake-v1",
+    "shift_candidates": [
+      -1
+    ],
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "ordinal_gap": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "COUNT_MISMATCH",
+        "field": "count",
+        "kind": "target_commit"
+      },
+      {
+        "code": "ORDINAL_GAP",
+        "field": "ordinal",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 2,
+    "problems": [
+      {
+        "arm": "cand",
+        "code": "COUNT_MISMATCH",
+        "detail": "expected 21, recorded 22",
+        "field": "count",
+        "kind": "target_commit",
+        "ordinal": 21
+      },
+      {
+        "arm": "cand",
+        "code": "ORDINAL_GAP",
+        "detail": "expected 20, recorded 21",
+        "field": "ordinal",
+        "kind": "target_commit",
+        "ordinal": 21
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "ORDINAL_GAP",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "recorder_inconsistent": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "RECORDER_INCONSISTENT",
+        "field": "prior_digest",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 2,
+    "problems": [
+      {
+        "arm": "cand",
+        "code": "RECORDER_INCONSISTENT",
+        "detail": "digest does not extend the previous ordinal",
+        "field": "prior_digest",
+        "kind": "target_commit",
+        "ordinal": 10
+      },
+      {
+        "arm": "cand",
+        "code": "RECORDER_INCONSISTENT",
+        "detail": "digest does not extend the previous ordinal",
+        "field": "prior_digest",
+        "kind": "target_commit",
+        "ordinal": 11
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "RECORDER_INCONSISTENT",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "sampled_law_without_distribution": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "sampled_law",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MISSING_DATA",
+        "field": "distribution",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "MISSING_DATA",
+        "detail": "sampled-law comparison needs distribution evidence",
+        "field": "distribution",
+        "kind": "target_commit",
+        "ordinal": 0
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "MISSING_DATA",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "sampled_seeded_replay_equal": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 24,
+    "establishes_cause": false,
+    "mode": "sampled_seeded_replay",
+    "notes": [
+      "no difference observed over 24 compared ordinals"
+    ],
+    "ordinal": null,
+    "prior_identity": {
+      "identical_through": 23
+    },
+    "problem_classes": [],
+    "problem_count": 0,
+    "problems": [],
+    "provenance": "synthetic-replay",
+    "rejection": null,
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "NO_DIVERGENCE",
+    "unknowns": []
+  },
+  "sampled_seeded_rng_mismatch": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "sampled_seeded_replay",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MODE_CONTROL_MISMATCH",
+        "field": "rng",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "MODE_CONTROL_MISMATCH",
+        "detail": "rng identity differs between arms",
+        "field": "rng",
+        "kind": "target_commit",
+        "ordinal": 0
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "MODE_CONTROL_MISMATCH",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "state_control_mismatch_cold_vs_cached": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 0,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "STATE_CONTROL_MISMATCH",
+        "field": "state_in.reused",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "STATE_CONTROL_MISMATCH",
+        "detail": "state control differs between arms",
+        "field": "state_in.reused",
+        "kind": "target_commit",
+        "ordinal": 0
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "STATE_CONTROL_MISMATCH",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  },
+  "target_token_without_logits": {
+    "arms": [
+      "stock",
+      "cand"
+    ],
+    "compared": null,
+    "compared_ordinals": 12,
+    "establishes_cause": false,
+    "mode": "greedy",
+    "notes": [],
+    "ordinal": null,
+    "prior_identity": null,
+    "problem_classes": [
+      {
+        "code": "MISSING_DATA",
+        "field": "logits_present",
+        "kind": "target_commit"
+      }
+    ],
+    "problem_count": 1,
+    "problems": [
+      {
+        "code": "MISSING_DATA",
+        "detail": "a target token was recorded without observed logits",
+        "field": "logits_present",
+        "kind": "target_commit",
+        "ordinal": 12
+      }
+    ],
+    "provenance": "synthetic-replay",
+    "rejection": "MISSING_DATA",
+    "schema": "hm-f1-intake-v1",
+    "stage": null,
+    "stages_differing": [],
+    "status": "REJECTED",
+    "unknowns": []
+  }
+}

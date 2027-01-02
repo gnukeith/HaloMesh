@@ -1,0 +1,240 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -3949,6 +3949,30 @@
+         self.decode_indices.clear();
+     }
+ 
++    /// Order key shared by the shipped picker and the cohort finish reserve,
++    /// so the reserve can only remove candidates and never reorder the rest.
++    fn prefill_key(
++        index: usize,
++        seq: &ActiveSeq,
++        cursor: u32,
++        has_decode: bool,
++        prioritize_short: bool,
++    ) -> (bool, (bool, usize), bool, u32, usize) {
++        let remaining = seq.total.saturating_sub(seq.prefill_offset);
++        let priority = if has_decode {
++            (prioritize_short && seq.total > SHORT_PREFILL, 0usize)
++        } else {
++            (seq.prefill_offset == 0, remaining)
++        };
++        (
++            !seq.prefill_yoco,
++            priority,
++            seq.seq_id < cursor,
++            seq.seq_id,
++            index,
++        )
++    }
++
+     /// Pick the next prefill sequence. Any in-progress YOCO sequence must
+     /// finish solo first; otherwise finish started prefills during pure
+     /// prefill (avoiding round-robin TTFT inflation) and rotate during mixed.
+@@ -3964,23 +3988,132 @@
+             .enumerate()
+             .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
+             .min_by_key(|&(index, seq)| {
+-                let remaining = seq.total.saturating_sub(seq.prefill_offset);
+-                let priority = if has_decode {
+-                    (prioritize_short && seq.total > SHORT_PREFILL, 0usize)
+-                } else {
+-                    (seq.prefill_offset == 0, remaining)
+-                };
+-                (
+-                    !seq.prefill_yoco,
+-                    priority,
+-                    seq.seq_id < cursor,
+-                    seq.seq_id,
+-                    index,
+-                )
++                Self::prefill_key(index, seq, cursor, has_decode, prioritize_short)
+             })
+             .map(|(index, _)| index)
+     }
+ 
++    /// Rows the shipped pure path stages for `seq` in one step, extracted from
++    /// `run_prefill_batch` unchanged so the reserve predicts the same chunk.
++    fn planned_chunk(&self, seq: &ActiveSeq, has_decode: bool) -> usize {
++        let remaining = seq.total.saturating_sub(seq.prefill_offset);
++        let request_cap = seq.job.request.prefill_chunk as usize;
++        let use_ring = self.ext.stage_prefill_tokens.is_some();
++        let full_chunk = !has_decode && !seq.prefill_mixed && use_ring;
++        let chunk_cap = if use_ring {
++            if full_chunk || seq.prefill_yoco {
++                if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
++                    && remaining > HM_PREFILL_RING_CHUNK_SOLO
++                    && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
++                {
++                    HM_PREFILL_RING_CHUNK_SOLO
++                } else {
++                    self.solo_prefill_chunk
++                }
++            } else {
++                self.budget_chunk(remaining).min(request_cap.max(1))
++            }
++        } else {
++            HM_STEP_INLINE_TOKENS
++        };
++        remaining.min(chunk_cap).max(1)
++    }
++
++    /// Cohort finish reserve. A cold sequence's final chunk is held back while
++    /// any other admitted sequence still has prompt rows, so the cohort never
++    /// hands the mixed gate a cold prefill with a stale progress clock. Only
++    /// the pure regime qualifies: a decoder, a non-cold, already mixed or YOCO
++    /// prefill, or a lone unfinished sequence keeps the shipped dispatch.
++    fn cohort_finish_reserved(active: &[ActiveSeq]) -> bool {
++        let mut unfinished = 0usize;
++        for seq in active {
++            if seq.prefill_done {
++                if seq.terminal.is_none() {
++                    return false;
++                }
++                continue;
++            }
++            if seq.terminal.is_some() {
++                continue;
++            }
++            if seq.total < COLD_PREFILL || seq.prefill_mixed || seq.prefill_yoco {
++                return false;
++            }
++            unfinished += 1;
++        }
++        unfinished >= 2
++    }
++
++    /// Release every fully consumed sequence the reserve is holding. Returns
++    /// true when anything was released, so the caller re-enters dispatch with
++    /// those sequences as decoders instead of staging another pure step.
++    fn release_finished_cohort(active: &mut [ActiveSeq]) -> bool {
++        fn held(seq: &ActiveSeq) -> bool {
++            !seq.prefill_done && seq.terminal.is_none() && seq.prefill_offset >= seq.total
++        }
++        let mut any_held = false;
++        let mut rows_left = false;
++        for seq in active.iter() {
++            if held(seq) {
++                any_held = true;
++            } else if !seq.prefill_done
++                && seq.terminal.is_none()
++                && seq.prefill_offset < seq.total
++            {
++                rows_left = true;
++            }
++        }
++        if !any_held {
++            return false;
++        }
++        if rows_left && Self::cohort_finish_reserved(active) {
++            return false;
++        }
++        for seq in active.iter_mut() {
++            if held(seq) {
++                seq.prefill_done = true;
++            }
++        }
++        true
++    }
++
++    /// [`Self::choose_prefill`] with the reserve applied: while it holds, a
++    /// candidate whose next chunk would finish it is not eligible. When every
++    /// remaining candidate would finish, the shipped order picks the next one
++    /// and its completion is held instead.
++    fn choose_prefill_reserved(
++        &self,
++        active: &[ActiveSeq],
++        cursor: u32,
++        has_decode: bool,
++        reserve: bool,
++    ) -> Option<usize> {
++        if !reserve {
++            return Self::choose_prefill(active, cursor, has_decode, None);
++        }
++        let pick = |avoid_finish: bool| -> Option<usize> {
++            active
++                .iter()
++                .enumerate()
++                .filter(|(_, seq)| {
++                    !seq.prefill_done
++                        && seq.terminal.is_none()
++                        && seq.prefill_offset < seq.total
++                        && (!avoid_finish
++                            || seq.prefill_offset + self.planned_chunk(seq, has_decode)
++                                < seq.total)
++                })
++                .min_by_key(|&(index, seq)| {
++                    Self::prefill_key(index, seq, cursor, has_decode, false)
++                })
++                .map(|(index, _)| index)
++        };
++        match pick(true) {
++            Some(index) => Some(index),
++            None => pick(false),
++        }
++    }
++
+     fn oldest_cold(active: &[ActiveSeq]) -> Option<usize> {
+         active
+             .iter()
+@@ -4280,10 +4413,15 @@
+         pending_cancels: &mut Vec<PendingCancel>,
+         cursor: &mut u32,
+     ) {
++        if Self::release_finished_cohort(active) {
++            return;
++        }
+         let has_decode = active
+             .iter()
+             .any(|seq| seq.prefill_done && seq.terminal.is_none());
+-        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode, None) else {
++        let reserve = !has_decode && Self::cohort_finish_reserved(active);
++        let Some(chosen) = self.choose_prefill_reserved(active, *cursor, has_decode, reserve)
++        else {
+             return;
+         };
+         let seq_id = active[chosen].seq_id;
+@@ -4291,7 +4429,6 @@
+         let prefix_tokens = active[chosen].prefix_tokens;
+         let total = active[chosen].total;
+         let offset = active[chosen].prefill_offset;
+-        let request_cap = active[chosen].job.request.prefill_chunk as usize;
+         let use_ring = self.ext.stage_prefill_tokens.is_some();
+         let remaining = total.saturating_sub(offset);
+         // When no decodes are active and this sequence has not entered
+@@ -4314,23 +4451,7 @@
+                 && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
+                 && ((active.len() == 1 && !has_other_ready)
+                     || remaining <= self.solo_prefill_chunk));
+-        let chunk_cap = if use_ring {
+-            if full_chunk || active[chosen].prefill_yoco {
+-                if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
+-                    && remaining > HM_PREFILL_RING_CHUNK_SOLO
+-                    && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
+-                {
+-                    HM_PREFILL_RING_CHUNK_SOLO
+-                } else {
+-                    self.solo_prefill_chunk
+-                }
+-            } else {
+-                self.budget_chunk(remaining).min(request_cap.max(1))
+-            }
+-        } else {
+-            HM_STEP_INLINE_TOKENS
+-        };
+-        let chunk = remaining.min(chunk_cap).max(1);
++        let chunk = self.planned_chunk(&active[chosen], has_decode);
+         let step_id = match self.peek_step_id() {
+             Ok(step_id) => step_id,
+             Err(err) => {
+@@ -4437,7 +4558,9 @@
+         self.complete_staged_cancels();
+         active[chosen].prefill_offset = offset + chunk;
+         if last {
+-            active[chosen].prefill_done = true;
++            // Cohort finish reserve: a fully consumed sequence stays out of the
++            // decoder set until the admitted cohort has no prompt rows left.
++            active[chosen].prefill_done = !Self::cohort_finish_reserved(active);
+             active[chosen].prefill_yoco = false;
+         } else if can_yoco {
+             active[chosen].prefill_yoco = true;

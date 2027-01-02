@@ -1,0 +1,163 @@
+--- fn_base
++++ arm_both
+@@ -2,3 +2,4 @@
+         unsigned row, unsigned count, unsigned n, unsigned cr, unsigned stride,
+-        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot) {
++        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot,
++        const YocoPlan *yoco) {
+     auto &root = e.owner ? *e.owner : e;
+@@ -46,2 +47,8 @@
+     }
++    // Only a single-run batch can be compared against one step YocoPlan, and only
++    // when that plan proves no compact layer reads these rows. Every rank derives
++    // the mode from the broadcast plan, so all three post identical offsets and
++    // lengths. Local generation and validation of the blocks are unchanged.
++    const bool wire_blocks = candidates &&
++                             !(yoco && !batch && yoco->late_dead(base + row, count));
+     const uint32_t me = root.cfg.rank;
+@@ -58,3 +65,38 @@
+     }
+-    // Sync before reading sticky device_error (never cleared here) and before reusing gather_buf.
++    // Direct frame production: scatter this rank's own IDs straight into the mapped
++    // wire frame at the published stride. No host staging, no CPU repack. The copy
++    // engine writes only the ID payload; the per-row status word is stamped by the
++    // host after the publication fence, so the two never touch the frame together.
++    // The stride and the block payload both follow wire_blocks, never candidates: a
++    // dead chunk still has candidates == true but publishes a half-stride frame.
++    auto produce = [&](const dist_idx::ChunkPlan &p) {
++        const uint32_t rows = p.row_count[me];
++        if (local_status || !rows) return true;
++        const size_t src_off = size_t(base) + row + p.row_lo[me];
++        const size_t sb = dist_idx::stride_bytes(wire_blocks);
++        auto *frame = reinterpret_cast<uint32_t *>(e.gather_buf + p.byte_offsets[me]);
++        return hipMemcpy2DAsync(frame + 1, sb, e.topk_pos + src_off * kIndexTopK,
++                                kIndexTopK * sizeof(uint32_t), kIndexTopK * sizeof(uint32_t),
++                                rows, hipMemcpyDeviceToDevice, stream) == hipSuccess &&
++               (!wire_blocks ||
++                hipMemcpy2DAsync(frame + 1 + kIndexTopK, sb,
++                                 e.cand_ids + src_off * kCandidateBlocks,
++                                 kCandidateBlocks * sizeof(uint32_t),
++                                 kCandidateBlocks * sizeof(uint32_t), rows,
++                                 hipMemcpyDeviceToDevice, stream) == hipSuccess);
++    };
++    const uint32_t n_chunks = dist_idx::chunk_count(count, wire_blocks, kGatherBytes);
++    dist_idx::ChunkPlan cp{};
++    if (n_chunks && !dist_idx::build_chunk_plan(count, wire_blocks, 0, kGatherBytes, cp))
++        return HM_ENGINE_E_PROTOCOL;
++    if (!produce(cp)) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_HIP;
++    }
++    // Publication fence for round 0. It still precedes the read of sticky device_error
++    // (never cleared here), and it retires the previous call's peer uploads before this
++    // call's validation rewrites the peer slots. It is no longer a "before reusing
++    // gather_buf" barrier: round 0's ID payload is written into gather_buf by the copy
++    // engine *before* this fence, and this fence is what makes that write visible to
++    // the host before it stamps the per-row status words.
+     uint32_t raw_err = 0;
+@@ -72,24 +114,38 @@
+     local_status |= dist_idx::map_device_error(raw_err, fatal_gpu_err);
+-    const uint32_t n_chunks = dist_idx::chunk_count(count, candidates, kGatherBytes);
+     if (!n_chunks) return HM_ENGINE_E_CAPACITY;
++    // A dead chunk's blocks never reach the wire, so validate_chunk_frames cannot
++    // discover a violation in them. It is folded into the frame status word instead,
++    // which is what every rank reads. Kept out of local_status so the failure line's
++    // local= field stays exactly what the pristine code printed.
++    uint32_t dead_status = 0;
+     for (uint32_t c = 0; c < n_chunks; ++c) {
+-        dist_idx::ChunkPlan cp{};
+-        if (!dist_idx::build_chunk_plan(count, candidates, c, kGatherBytes, cp))
+-            return HM_ENGINE_E_PROTOCOL;
++        if (c) {
++            if (!dist_idx::build_chunk_plan(count, wire_blocks, c, kGatherBytes, cp))
++                return HM_ENGINE_E_PROTOCOL;
++            if (!produce(cp)) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++            // Publication fence. It also retires the previous round's peer uploads
++            // before this round's validation rewrites the peer slots.
++            if (hipStreamSynchronize(stream) != hipSuccess) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++        }
+         const uint32_t my_rows = cp.row_count[me];
+-        uint32_t *tok_src = nullptr, *blk_src = nullptr;
+-        if (!local_status && my_rows) {
+-            tok_src = e.dist_idx_buf.data();
++        if (candidates && !wire_blocks && !local_status && my_rows) {
++            // Dead chunk: the blocks stay off the wire, so validate them here in
++            // slices that fit the second peer slot and fold any violation into
++            // the frame status word. Every rank still sees every rank's status.
++            // This runs after the publication fence, so the previous round's peer
++            // uploads out of this slot have already retired.
++            uint32_t *stage = e.dist_idx_buf.data() + dist_idx::kPeerSlotWords;
+             const size_t src_off = size_t(base) + row + cp.row_lo[me];
+-            if (hipMemcpyAsync(tok_src, e.topk_pos + src_off * kIndexTopK,
+-                               size_t(my_rows) * kIndexTopK * sizeof(uint32_t),
+-                               hipMemcpyDeviceToHost, stream) != hipSuccess) {
+-                root.fabric_fatal.store(true, std::memory_order_release);
+-                return HM_ENGINE_E_HIP;
+-            }
+-            if (candidates) {
+-                blk_src = tok_src + size_t(my_rows) * kIndexTopK;
+-                if (hipMemcpyAsync(blk_src, e.cand_ids + src_off * kCandidateBlocks,
+-                                   size_t(my_rows) * kCandidateBlocks * sizeof(uint32_t),
+-                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
++            for (uint32_t done = 0; done < my_rows && !dead_status;) {
++                const uint32_t m = std::min(dist_idx::kBlockStageRows, my_rows - done);
++                if (hipMemcpyAsync(stage, e.cand_ids + (src_off + done) * kCandidateBlocks,
++                                   size_t(m) * kCandidateBlocks * sizeof(uint32_t),
++                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
++                    hipStreamSynchronize(stream) != hipSuccess) {
+                     root.fabric_fatal.store(true, std::memory_order_release);
+@@ -97,6 +153,7 @@
+                 }
+-            }
+-            if (hipStreamSynchronize(stream) != hipSuccess) {
+-                root.fabric_fatal.store(true, std::memory_order_release);
+-                return HM_ENGINE_E_HIP;
++                for (uint32_t i = 0; i < m && !dead_status; ++i)
++                    if (!dist_idx::validate_block_list(stage + size_t(i) * kCandidateBlocks,
++                                                      lengths[cp.row_lo[me] + done + i]))
++                        dead_status |= dist_idx::kStatusProtocol;
++                done += m;
+             }
+@@ -104,5 +161,10 @@
+         auto *local_frame = reinterpret_cast<uint32_t *>(e.gather_buf + cp.byte_offsets[me]);
+-        if (!dist_idx::pack_frame(candidates, local_status, my_rows, tok_src, blk_src,
+-                                  local_frame, cp.byte_lengths[me] / sizeof(uint32_t)))
+-            return HM_ENGINE_E_PROTOCOL;
++        const size_t frame_words = cp.byte_lengths[me] / sizeof(uint32_t);
++        const uint32_t frame_status = local_status | dead_status;
++        // A nonzero status pads the whole frame and reads no ID, exactly as before.
++        const bool framed = frame_status
++            ? dist_idx::pack_frame(wire_blocks, frame_status, my_rows, nullptr, nullptr,
++                                   local_frame, frame_words)
++            : dist_idx::stamp_frame_status(wire_blocks, my_rows, local_frame, frame_words);
++        if (!framed) return HM_ENGINE_E_PROTOCOL;
+         auto st = allgather_index_chunk(e, cp.byte_offsets, cp.byte_lengths, e.gather_buf);
+@@ -113,7 +175,7 @@
+             peers[p].tokens = slot_ptr;
+-            peers[p].blocks = candidates ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
+-                                         : nullptr;
++            peers[p].blocks = wire_blocks ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
++                                          : nullptr;
+         }
+         const uint32_t gstat = dist_idx::validate_chunk_frames(
+-            candidates, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
++            wire_blocks, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
+         if (gstat) {
+@@ -133,3 +195,3 @@
+                                hipMemcpyHostToDevice, stream) != hipSuccess ||
+-                (candidates &&
++                (wire_blocks &&
+                  hipMemcpyAsync(e.cand_ids + dst_off * kCandidateBlocks, peers[p].blocks,
+@@ -141,6 +203,2 @@
+         }
+-        if (c + 1u < n_chunks && hipStreamSynchronize(stream) != hipSuccess) {
+-            root.fabric_fatal.store(true, std::memory_order_release);
+-            return HM_ENGINE_E_HIP;
+-        }
+     }

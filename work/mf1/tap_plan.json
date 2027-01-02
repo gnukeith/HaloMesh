@@ -1,0 +1,78 @@
+{
+  "plan": "hm-f1-tap-plan-v1",
+  "scope": "Development-only description of what a future paired run must record. No engine edit is part of this artifact and nothing here is enabled by default.",
+  "opt_in": {
+    "gate_env": "HALOMESH_DECODE_TELEMETRY",
+    "gate_field": "Engine::decode_telemetry",
+    "parser": "dspine2_save_batch::parse_bool_flag",
+    "default": false,
+    "cadence": "every compared ordinal",
+    "cadence_note": "the existing step_counter % 256 telemetry cadence cannot support a first-divergence comparison; a paired recorder must not subsample"
+  },
+  "state_identity": {
+    "equal_across_arms": ["cache_key_digest", "input_count", "reused", "executed", "prefix_start", "prefix_end", "history_end", "rank"],
+    "present_only": ["cache_id", "step", "slot"],
+    "note": "step, slot and cache_id are scheduler and allocator artifacts; they are recorded but not required to match"
+  },
+  "stages": [
+    {
+      "stage": "cache",
+      "record_kinds": ["prefix_lookup", "restore", "prefill_begin", "prefill_end"],
+      "anchors": [
+        {"needle": "uint32_t find_prefix(", "file": "runtime/src/prefix.cpp", "role": "prefix lookup"},
+        {"needle": "uint32_t reserve_prefix(", "file": "runtime/src/prefix.cpp", "role": "prefix reservation"},
+        {"needle": "void share_prefix(", "file": "runtime/src/prefix.cpp", "role": "prefix restore"},
+        {"needle": "void pin_prefix(", "file": "runtime/src/prefix.cpp", "role": "prefix pin"}
+      ],
+      "missing_rule": "no prefix_lookup record for the request means the cache state is unknown, not cold"
+    },
+    {
+      "stage": "target",
+      "record_kinds": ["target_commit"],
+      "anchors": [
+        {"needle": "hm_engine_status_t load(unsigned row, const float *&logits)", "file": "runtime/src/forward.cpp", "role": "logits pointer"},
+        {"needle": "hm_engine_status_t sample_row(", "file": "runtime/src/forward.cpp", "role": "target pick"},
+        {"needle": "hm_engine_status_t greedy_verify_picks(", "file": "runtime/src/forward.cpp", "role": "greedy verification"},
+        {"needle": "void logits_local_argmax(", "file": "runtime/src/runtime_internal.hpp", "role": "argmax kernel entry"},
+        {"needle": "SpecVerifyMode spec_verify_mode(", "file": "runtime/src/spec.cpp", "role": "verify mode"},
+        {"needle": "SpecVerifyMode::Missing", "file": "runtime/src/spec.cpp", "role": "host missing-data mode"}
+      ],
+      "missing_rule": "a target token may be recorded only when the logits pointer was actually produced; record logits_present as a boolean and never infer it"
+    },
+    {
+      "stage": "decision",
+      "record_kinds": ["proposal_offer", "verification", "accepted_prefix", "correction", "bonus"],
+      "anchors": [
+        {"needle": "inline uint32_t greedy_commit_count(", "file": "runtime/src/runtime_internal.hpp", "role": "commit count"},
+        {"needle": "SpecVerifyPlan spec_verify_plan(", "file": "runtime/src/spec.cpp", "role": "verify plan"},
+        {"needle": "hm_engine_status_t correct_depth(", "file": "runtime/src/spec.cpp", "role": "correction"}
+      ],
+      "missing_rule": "a proposal without a verification record is missing evidence; accepted, corrected and bonus counts stay separate and are never merged"
+    },
+    {
+      "stage": "delivery",
+      "record_kinds": ["callback", "client_receipt"],
+      "anchors": [
+        {"needle": "void TokenSink::emit(", "file": "runtime/src/forward.cpp", "role": "token emission"},
+        {"needle": "typedef int (*hm_token_cb_t)", "file": "include/halomesh_engine.h", "role": "delivery interface"},
+        {"needle": "} hm_token_event_t;", "file": "include/halomesh_engine.h", "role": "delivery event"}
+      ],
+      "missing_rule": "a null callback or a non-OK status means no delivery record exists; slot_index UINT32_MAX is unknown, not zero"
+    }
+  ],
+  "support": [
+    {"needle": "struct SeqState", "file": "runtime/src/runtime_internal.hpp", "role": "sequence state"},
+    {"needle": "struct TokenHistory", "file": "runtime/src/runtime_internal.hpp", "role": "prior identity ring"},
+    {"needle": "struct TokenSink", "file": "runtime/src/runtime_internal.hpp", "role": "delivery sink"},
+    {"needle": "bool decode_telemetry", "file": "runtime/src/runtime_internal.hpp", "role": "opt-in gate field"},
+    {"needle": "inline bool parse_bool_flag(", "file": "runtime/src/dspine2_save_batch.hpp", "role": "opt-in gate parser"},
+    {"needle": "HALOMESH_DECODE_TELEMETRY", "file": "runtime/src/engine.cpp", "role": "opt-in gate read"}
+  ],
+  "invariants": [
+    "prior identity is recorded per ordinal from engine state, never derived from the event label",
+    "the host TokenHistory ring holds 65536 positions, so a 409600-token history cannot be reconstructed from host state; the recorder must carry a running chain digest",
+    "abs_pos and the generated ordinal are both recorded; their difference is the prompt length",
+    "state is recorded on entry to each stage, and cache state is carried through target, decision and delivery",
+    "no cross-arm time is ever subtracted; ordinals are the only cross-arm ordering"
+  ]
+}

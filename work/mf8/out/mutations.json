@@ -1,0 +1,130 @@
+{
+ "base_clean": true,
+ "mutations": [
+  {
+   "base": "throw_mid",
+   "expect": "step_record_fold_committed",
+   "got": [
+    "drain_committed_vs_steps",
+    "host_step_committed",
+    "step_record_fold_committed"
+   ],
+   "name": "step_fold",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "throw_mid",
+   "expect": "observed_delivery_identity",
+   "got": [
+    "interrupted_record_sum_accepted",
+    "observed_delivery_identity"
+   ],
+   "name": "observed_identity",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "throw_mid",
+   "expect": "unrecorded_interrupted_streams",
+   "got": [
+    "interrupted_record_sum_accepted",
+    "interrupted_record_sum_unknown",
+    "unattributed_interrupted_committed",
+    "unmatched_not_counted",
+    "unrecorded_interrupted_streams"
+   ],
+   "name": "orphan_drop",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "throw_mid",
+   "expect": "drain_interrupted_vs_steps",
+   "got": [
+    "drain_interrupted_vs_steps",
+    "host_callbacks_mismatch",
+    "snapshot_interrupted_unknown"
+   ],
+   "name": "drain_unknown",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "throw_mid",
+   "expect": "snapshot_interrupted_committed",
+   "got": [
+    "snapshot_interrupted_committed"
+   ],
+   "name": "snap_interrupted",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "split",
+   "expect": "v2_without_v2_key",
+   "got": [
+    "v2_without_v2_key"
+   ],
+   "name": "v2_detail_no_key",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "throw_mid",
+   "expect": "v1_with_v2_key",
+   "got": [
+    "interrupted_on_v1",
+    "v1_with_v2_key"
+   ],
+   "name": "v1_step_with_key",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "malformed_slot",
+   "expect": "interrupted_facts_without_stream",
+   "got": [
+    "drain_interrupted_vs_steps",
+    "interrupted_facts_without_stream",
+    "observed_without_interrupted"
+   ],
+   "name": "orphan_stream",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "nocb_prefill",
+   "expect": "drain_prefill_identity",
+   "got": [
+    "drain_prefill_identity",
+    "global_a110_identity",
+    "snapshot_prefill_unattempted"
+   ],
+   "name": "prefill_identity",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "normal",
+   "expect": "snapshot_committed",
+   "got": [
+    "snapshot_committed"
+   ],
+   "name": "snap_committed",
+   "pass": true,
+   "strict_clean": false
+  },
+  {
+   "base": "cancel",
+   "expect": "cancel_unknown_lost",
+   "got": [
+    "cancel_unknown_lost"
+   ],
+   "name": "cancel_unknown",
+   "pass": true,
+   "strict_clean": false
+  }
+ ],
+ "pass": true
+}

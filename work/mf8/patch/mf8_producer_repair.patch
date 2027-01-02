@@ -1,0 +1,361 @@
+diff -ruN a/runtime/src/forward.cpp b/runtime/src/forward.cpp
+--- a/runtime/src/forward.cpp	2026-12-30 13:13:01.293586903 +0000
++++ b/runtime/src/forward.cpp	2026-12-30 13:20:11.366633846 +0000
+@@ -2902,7 +2902,16 @@
+         }
+     }
+     ++s.emitted;
+-    s.history.append(token, engine.suffix_limit != 0);
++    try {
++        s.history.append(token, engine.suffix_limit != 0);
++    } catch (...) {
++        // The callback already accepted this token and the append then failed:
++        // the delivery happened and the commit did not. Both facts are kept, so
++        // the census never claims a commit that never happened and never erases
++        // a delivery that did. The failure still propagates unchanged.
++        if (timed && stream) ++stream->accepted_uncommitted;
++        throw;
++    }
+     // Counted after the append: a token whose callback threw never got here.
+     if (timed && stream) ++stream->committed;
+     if (eos) s.finished = true;
+@@ -3754,13 +3763,21 @@
+             if (st != HM_ENGINE_OK) return st;
+         }
+         const auto &meta = plan.slots[plan.rows[r].slot_index];
++        // A cancelled slot never carries a row: the plan builder stops at the
++        // slot and the run builder rejects a cancelled sequence. A kind-3 row
++        // here is a malformed plan, so fail at the status boundary before any
++        // token is emitted and before any census is armed, instead of booking a
++        // cancelled row as prefill work.
++        if (meta.kind == 3) return HM_ENGINE_E_PROTOCOL;
+         const bool track = !meta.kind && spec_telem_on;
+         uint32_t telemetry_slot = 0;
+         if (spec_telem_on) {
+             telemetry_slot = s->slot >= 0 && uint32_t(s->slot) < spec_telem::kMaxSlots
+                                  ? uint32_t(s->slot)
+                                  : std::numeric_limits<uint32_t>::max();
+-            observed.arm(telemetry_slot, s->alloc_gen, meta.kind != 0);
++            // Classified exactly like the callback flag (kind == 1), so a stream
++            // can never be booked as prefill while its callback reported decode.
++            observed.arm(telemetry_slot, s->alloc_gen, meta.kind == 1);
+         }
+         const uint32_t acc0 = track ? sink.delivered_accepted : 0u;
+         const uint32_t ref0 = track ? sink.delivered_refused : 0u;
+diff -ruN a/runtime/src/spec_telemetry.hpp b/runtime/src/spec_telemetry.hpp
+--- a/runtime/src/spec_telemetry.hpp	2026-12-30 13:13:01.296370749 +0000
++++ b/runtime/src/spec_telemetry.hpp	2026-12-30 13:19:32.524991686 +0000
+@@ -207,8 +207,11 @@
+ //   committed    tokens appended to sequence history by this stream
+ //   unknown      callbacks that ran and threw: the outcome is not knowable
+ // The four delivery counters keep the a110 identity
+-//   committed == accepted + refused + suppressed + unattempted
+-// because a token whose callback threw was never appended to history.
++//   committed + accepted_uncommitted == accepted + refused + suppressed + unattempted
++// because a token whose callback threw was never appended to history, and a token
++// whose callback accepted it but whose history append then failed was delivered
++// without becoming a commit. accepted_uncommitted is the only bucket that keeps
++// both facts; erasing either one would hide a real delivery or a real commit.
+ struct StreamCensus {
+     uint32_t committed = 0;
+     uint32_t accepted = 0;
+@@ -216,6 +219,8 @@
+     uint32_t suppressed = 0;
+     uint32_t unattempted = 0;
+     uint32_t unknown = 0;
++    // Callback returned 0 and the token was then never appended to history.
++    uint32_t accepted_uncommitted = 0;
+ };
+ 
+ // Run-wide or step-wide observed census, kept apart from the completed-stream
+@@ -228,6 +233,7 @@
+     uint64_t suppressed = 0;
+     uint64_t unattempted = 0;
+     uint64_t unknown = 0;
++    uint64_t accepted_uncommitted = 0;
+ 
+     void add_stream(const StreamCensus &c) {
+         streams = sat_add(streams, 1u);
+@@ -237,6 +243,7 @@
+         suppressed = sat_add(suppressed, c.suppressed);
+         unattempted = sat_add(unattempted, c.unattempted);
+         unknown = sat_add(unknown, c.unknown);
++        accepted_uncommitted = sat_add(accepted_uncommitted, c.accepted_uncommitted);
+     }
+     void add(const ObservedCensus &o) {
+         streams = sat_add(streams, o.streams);
+@@ -246,10 +253,11 @@
+         suppressed = sat_add(suppressed, o.suppressed);
+         unattempted = sat_add(unattempted, o.unattempted);
+         unknown = sat_add(unknown, o.unknown);
++        accepted_uncommitted = sat_add(accepted_uncommitted, o.accepted_uncommitted);
+     }
+     bool any() const {
+         return streams || committed || accepted || refused || suppressed || unattempted ||
+-               unknown;
++               unknown || accepted_uncommitted;
+     }
+ };
+ 
+@@ -502,6 +510,7 @@
+     uint64_t interrupted_suppressed = 0;
+     uint64_t interrupted_unattempted = 0;
+     uint64_t interrupted_unknown = 0;
++    uint64_t interrupted_accepted_uncommitted = 0;
+     uint64_t prefill_streams = 0;
+     uint64_t prefill_committed = 0;
+     uint64_t prefill_accepted = 0;
+@@ -509,6 +518,7 @@
+     uint64_t prefill_suppressed = 0;
+     uint64_t prefill_unattempted = 0;
+     uint64_t prefill_unknown = 0;
++    uint64_t prefill_accepted_uncommitted = 0;
+ 
+     uint64_t dropped_records() const { return sat_add(frames_dropped, write_failures); }
+     bool loss_consistent() const {
+@@ -542,7 +552,8 @@
+         W_INT_STREAMS, W_INT_COMMITTED, W_INT_ACCEPTED, W_INT_REFUSED, W_INT_SUPPRESSED,
+         W_INT_UNATTEMPTED, W_INT_UNKNOWN,
+         W_PRE_STREAMS, W_PRE_COMMITTED, W_PRE_ACCEPTED, W_PRE_REFUSED, W_PRE_SUPPRESSED,
+-        W_PRE_UNATTEMPTED, W_PRE_UNKNOWN, W_COUNT
++        W_PRE_UNATTEMPTED, W_PRE_UNKNOWN,
++        W_INT_UNCOMMITTED, W_PRE_UNCOMMITTED, W_COUNT
+     };
+ 
+     DiagChannel() {
+@@ -638,6 +649,7 @@
+         st(W_INT_SUPPRESSED, s.interrupted_suppressed);
+         st(W_INT_UNATTEMPTED, s.interrupted_unattempted);
+         st(W_INT_UNKNOWN, s.interrupted_unknown);
++        st(W_INT_UNCOMMITTED, s.interrupted_accepted_uncommitted);
+         st(W_PRE_STREAMS, s.prefill_streams);
+         st(W_PRE_COMMITTED, s.prefill_committed);
+         st(W_PRE_ACCEPTED, s.prefill_accepted);
+@@ -645,6 +657,7 @@
+         st(W_PRE_SUPPRESSED, s.prefill_suppressed);
+         st(W_PRE_UNATTEMPTED, s.prefill_unattempted);
+         st(W_PRE_UNKNOWN, s.prefill_unknown);
++        st(W_PRE_UNCOMMITTED, s.prefill_accepted_uncommitted);
+         (void)s.version;
+         st(W_VERSION, version_.fetch_add(1, std::memory_order_relaxed) + 1);
+         seq_.fetch_add(1, std::memory_order_release);
+@@ -741,6 +754,7 @@
+             s.interrupted_suppressed = w[W_INT_SUPPRESSED];
+             s.interrupted_unattempted = w[W_INT_UNATTEMPTED];
+             s.interrupted_unknown = w[W_INT_UNKNOWN];
++            s.interrupted_accepted_uncommitted = w[W_INT_UNCOMMITTED];
+             s.prefill_streams = w[W_PRE_STREAMS];
+             s.prefill_committed = w[W_PRE_COMMITTED];
+             s.prefill_accepted = w[W_PRE_ACCEPTED];
+@@ -748,6 +762,7 @@
+             s.prefill_suppressed = w[W_PRE_SUPPRESSED];
+             s.prefill_unattempted = w[W_PRE_UNATTEMPTED];
+             s.prefill_unknown = w[W_PRE_UNKNOWN];
++            s.prefill_accepted_uncommitted = w[W_PRE_UNCOMMITTED];
+             out = s;
+             return true;
+         }
+@@ -1015,7 +1030,12 @@
+     bool rollback = false;
+     bool pending = false;
+     bool cancel_record = false;
+-    bool planned_known = false; // cancel record carries caller-supplied planned work
++    bool planned_known = false; // record carries known planned work
++    // Two records claim the same (slot, alloc_gen): a reader cannot tell which
++    // stream a record belongs to, so the frame publishes a null identity for
++    // both. Internal attribution and per-slot aggregates stay keyed on the real
++    // identity, which is deterministic in plan order.
++    bool identity_unknown = false;
+     // Client callback outcome for this stream's emit loop. Model commits stay in
+     // `committed`; these count what was actually delivered.
+     uint32_t delivered_accepted = 0;
+@@ -1623,6 +1643,7 @@
+         s.interrupted_suppressed = interrupted.suppressed;
+         s.interrupted_unattempted = interrupted.unattempted;
+         s.interrupted_unknown = interrupted.unknown;
++        s.interrupted_accepted_uncommitted = interrupted.accepted_uncommitted;
+         s.prefill_streams = prefill.streams;
+         s.prefill_committed = prefill.committed;
+         s.prefill_accepted = prefill.accepted;
+@@ -1630,6 +1651,7 @@
+         s.prefill_suppressed = prefill.suppressed;
+         s.prefill_unattempted = prefill.unattempted;
+         s.prefill_unknown = prefill.unknown;
++        s.prefill_accepted_uncommitted = prefill.accepted_uncommitted;
+         diag->publish(s);
+     }
+ 
+@@ -1724,14 +1746,34 @@
+     // already happened to history and to the client is published beside them.
+     void note_stream_observed(uint32_t slot, uint64_t alloc_gen, const StreamCensus &c) {
+         if (!scratch.active) return;
++        bool matched = false;
+         for (uint32_t i = 0; i < scratch.record_count; ++i) {
+             auto &r = scratch.rec[i];
+             if (r.pending && !r.cancel_record && r.slot == slot && r.alloc_gen == alloc_gen) {
+                 r.observed = c;
+                 r.observed_known = true;
++                matched = true;
+                 break;
+             }
+         }
++        if (!matched) {
++            // No planned record carries this observation. The facts are real, so
++            // they are never dropped; the attribution is not knowable, so it is
++            // published as null rather than as a plausible key or a plausible
++            // zero. Capacity exhaustion leaves the facts unattributed and
++            // disclosed by invalid.unmatched.
++            note_unmatched_completion();
++            if (scratch.record_count < kMaxSlots) {
++                PendingStream &r = scratch.rec[scratch.record_count++];
++                r = PendingStream{};
++                r.slot = std::numeric_limits<uint32_t>::max();
++                r.pending = true;
++                r.planned_known = false;
++                r.observed = c;
++                r.observed_known = true;
++                ++scratch.decode_count;
++            }
++        }
+         scratch.interrupted.add_stream(c);
+     }
+ 
+@@ -1742,6 +1784,10 @@
+         if (!scratch.active) return;
+         scratch.prefill.add_stream(c);
+         if (slot < kMaxSlots) slot_prefill[slot].add_stream(c);
++        // An out-of-range prefill slot has no per-slot home: the totals keep the
++        // facts, the slot table cannot attribute them, and the loss is counted
++        // instead of being silent.
++        else note_unmatched_completion();
+     }
+ 
+     bool run_v2() const { return interrupted.any() || prefill.any(); }
+@@ -1757,20 +1803,29 @@
+         return v2 ? "halomesh.spec_telemetry.v2" : "halomesh.spec_telemetry.v1";
+     }
+ 
++    // A frame declares the schema of the keys it actually carries. Detail and
++    // terminator frames carry no v2 key, so they declare v1 whatever the run has
++    // seen: a run-wide flag must never decide one frame's schema, or a later
++    // clean aggregate inherits a schema it does not implement.
++    static const char *schema_id_no_v2_key() { return schema_id(false); }
++
+     static void write_observed(LineBuffer &out, const char *name, const ObservedCensus &c) {
+         out.printf(",\"%s\":{\"streams\":%llu,\"committed\":%llu,\"accepted\":%llu,"
+                    "\"refused\":%llu,\"suppressed\":%llu,\"unattempted\":%llu,"
+-                   "\"unknown\":%llu}",
++                   "\"unknown\":%llu,\"accepted_uncommitted\":%llu}",
+                    name, (unsigned long long)c.streams, (unsigned long long)c.committed,
+                    (unsigned long long)c.accepted, (unsigned long long)c.refused,
+                    (unsigned long long)c.suppressed, (unsigned long long)c.unattempted,
+-                   (unsigned long long)c.unknown);
++                   (unsigned long long)c.unknown,
++                   (unsigned long long)c.accepted_uncommitted);
+     }
+ 
+     static void write_record_observed(LineBuffer &out, const StreamCensus &c) {
+         out.printf(",\"observed\":{\"committed\":%u,\"accepted\":%u,\"refused\":%u,"
+-                   "\"suppressed\":%u,\"unattempted\":%u,\"unknown\":%u}",
+-                   c.committed, c.accepted, c.refused, c.suppressed, c.unattempted, c.unknown);
++                   "\"suppressed\":%u,\"unattempted\":%u,\"unknown\":%u,"
++                   "\"accepted_uncommitted\":%u}",
++                   c.committed, c.accepted, c.refused, c.suppressed, c.unattempted, c.unknown,
++                   c.accepted_uncommitted);
+     }
+ 
+     bool add_stream(uint32_t slot, uint32_t proposed, uint32_t verify_rows, bool greedy,
+@@ -1789,7 +1844,18 @@
+         r.greedy = greedy;
+         r.source = static_cast<uint8_t>(source);
+         r.pending = true;
++        r.planned_known = true;
+         ++scratch.decode_count;
++        // Plan-time only, once per stream per step, never per token. A second
++        // record claiming this identity makes the key ambiguous for a reader, so
++        // every record sharing it publishes a null identity.
++        for (uint32_t i = 0; i + 1u < scratch.record_count; ++i) {
++            auto &o = scratch.rec[i];
++            if (o.pending && !o.cancel_record && o.slot == slot && o.alloc_gen == alloc_gen) {
++                o.identity_unknown = true;
++                r.identity_unknown = true;
++            }
++        }
+         return true;
+     }
+ 
+@@ -2181,7 +2247,7 @@
+ 
+     void write_slot(LineBuffer &out, const PendingStream &r) const {
+         out.put('{');
+-        if (r.slot == std::numeric_limits<uint32_t>::max()) {
++        if (r.slot == std::numeric_limits<uint32_t>::max() || r.identity_unknown) {
+             out.puts("\"slot\":null,\"alloc_gen\":null");
+         } else {
+             out.printf("\"slot\":%u,\"alloc_gen\":%llu", r.slot,
+@@ -2202,15 +2268,22 @@
+             out.put('}');
+             return;
+         }
+-        out.printf(",\"K\":%u,\"M\":%u,\"outcome\":\"%s\"", r.proposed, r.verify_rows,
+-                   outcome_name(outcome));
++        if (r.planned_known)
++            out.printf(",\"K\":%u,\"M\":%u,\"outcome\":\"%s\"", r.proposed, r.verify_rows,
++                       outcome_name(outcome));
++        else
++            out.printf(",\"K\":null,\"M\":null,\"outcome\":\"%s\"", outcome_name(outcome));
+         if (outcome == StreamOutcome::Failed) {
+             // Planned work is real; what actually ran before the failure is not
+-            // observable, so it is reported as unknown rather than as zero.
+-            out.printf(",\"planned_proposed\":%u,\"planned_verify_rows\":%u,"
+-                       "\"reached\":null,\"accepted\":null,\"committed\":null,"
+-                       "\"verified_rows\":null,\"stop\":\"unknown\"",
+-                       r.proposed, r.verify_rows);
++            // observable, so it is reported as unknown rather than as zero. A
++            // record with no planned work behind it publishes null, not zero.
++            if (r.planned_known)
++                out.printf(",\"planned_proposed\":%u,\"planned_verify_rows\":%u",
++                           r.proposed, r.verify_rows);
++            else
++                out.puts(",\"planned_proposed\":null,\"planned_verify_rows\":null");
++            out.puts(",\"reached\":null,\"accepted\":null,\"committed\":null,"
++                     "\"verified_rows\":null,\"stop\":\"unknown\"");
+             write_record_delivery_unknown(out);
+             // What the emit loop had already done before it failed. Absent when
+             // the producer never observed that loop.
+@@ -2527,7 +2600,7 @@
+             "\"run\":\"%016llx\",\"rank\":0,\"aggregate_id\":%llu,"
+             "\"detail_chunks\":%u,\"detail_sent\":%u,\"detail_dropped\":%u,"
+             "\"summary_written\":%s,",
+-            schema_id(run_v2()), (unsigned long long)run_id,
++            schema_id_no_v2_key(), (unsigned long long)run_id,
+             (unsigned long long)aggregate_id, detail_chunks,
+             detail_sent, ddropped, summary_written ? "true" : "false");
+         write_health(out, h);
+@@ -2542,7 +2615,7 @@
+             "{\"schema\":\"%s\",\"event\":\"aggregate_detail\","
+             "\"aggregate_id\":%llu,\"detail_index\":%u,\"detail_total\":%u,"
+             "\"run\":\"%016llx\",\"rank\":0,\"kind\":\"by_S\",\"key\":\"%u\",\"value\":",
+-            schema_id(run_v2()), (unsigned long long)aggregate_id, index, dtotal,
++            schema_id_no_v2_key(), (unsigned long long)aggregate_id, index, dtotal,
+             (unsigned long long)run_id, s);
+         write_group(out, by_s[s]);
+         out.puts("}\n");
+@@ -2554,7 +2627,7 @@
+             "{\"schema\":\"%s\",\"event\":\"aggregate_detail\","
+             "\"aggregate_id\":%llu,\"detail_index\":%u,\"detail_total\":%u,"
+             "\"run\":\"%016llx\",\"rank\":0,\"kind\":\"slot\",\"key\":\"%u\",\"value\":",
+-            schema_id(run_v2()), (unsigned long long)aggregate_id, index, dtotal,
++            schema_id_no_v2_key(), (unsigned long long)aggregate_id, index, dtotal,
+             (unsigned long long)run_id, s);
+         out.put('{');
+         out.printf("\"slot\":%u,", s);
+@@ -2570,7 +2643,7 @@
+             "\"aggregate_id\":%llu,\"detail_index\":%u,\"detail_total\":%u,"
+             "\"run\":\"%016llx\",\"rank\":0,\"kind\":\"generation\",\"key\":\"%u:%llu\","
+             "\"value\":",
+-            schema_id(run_v2()), (unsigned long long)aggregate_id, index, dtotal,
++            schema_id_no_v2_key(), (unsigned long long)aggregate_id, index, dtotal,
+             (unsigned long long)run_id, x.slot, (unsigned long long)x.alloc_gen);
+         out.put('{');
+         out.printf("\"slot\":%u,\"alloc_gen\":%llu,", x.slot, (unsigned long long)x.alloc_gen);

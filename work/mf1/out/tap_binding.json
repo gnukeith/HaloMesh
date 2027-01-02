@@ -1,0 +1,568 @@
+{
+  "missing_anchors": [],
+  "patch": {
+    "V": {
+      "applies_cleanly": false,
+      "hunks": [
+        {
+          "declared_old_start": 2409,
+          "exact_match_line": 2312,
+          "header": "@@ -2409,7 +2409,7 @@",
+          "nearest_line": 2312,
+          "nearest_prefix_lines": 7,
+          "offset": -97,
+          "pre_lines": 7
+        },
+        {
+          "declared_old_start": 2433,
+          "exact_match_line": null,
+          "header": "@@ -2433,7 +2433,7 @@",
+          "nearest_line": 2336,
+          "nearest_prefix_lines": 2,
+          "offset": null,
+          "pre_lines": 7
+        },
+        {
+          "declared_old_start": 3335,
+          "exact_match_line": 3121,
+          "header": "@@ -3335,7 +3335,7 @@",
+          "nearest_line": 3121,
+          "nearest_prefix_lines": 7,
+          "offset": -214,
+          "pre_lines": 7
+        }
+      ],
+      "status": "OK",
+      "target": "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/../reference-v8/kernels/runtime/src/forward.cpp"
+    },
+    "W": {
+      "applies_cleanly": false,
+      "hunks": [
+        {
+          "declared_old_start": 2409,
+          "exact_match_line": 2247,
+          "header": "@@ -2409,7 +2409,7 @@",
+          "nearest_line": 2247,
+          "nearest_prefix_lines": 7,
+          "offset": -162,
+          "pre_lines": 7
+        },
+        {
+          "declared_old_start": 2433,
+          "exact_match_line": null,
+          "header": "@@ -2433,7 +2433,7 @@",
+          "nearest_line": 2271,
+          "nearest_prefix_lines": 2,
+          "offset": null,
+          "pre_lines": 7
+        },
+        {
+          "declared_old_start": 3335,
+          "exact_match_line": 3056,
+          "header": "@@ -3335,7 +3335,7 @@",
+          "nearest_line": 3056,
+          "nearest_prefix_lines": 7,
+          "offset": -279,
+          "pre_lines": 7
+        }
+      ],
+      "status": "OK",
+      "target": "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/../reference-wave8/kernels/runtime/src/forward.cpp"
+    },
+    "path": "init-logits.patch"
+  },
+  "plan": "hm-f1-tap-plan-v1",
+  "status": "OK",
+  "trees": {
+    "V": [
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          704
+        ],
+        "match_count": 1,
+        "needle": "uint32_t find_prefix(",
+        "role": "prefix lookup",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          722
+        ],
+        "match_count": 1,
+        "needle": "uint32_t reserve_prefix(",
+        "role": "prefix reservation",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          754
+        ],
+        "match_count": 1,
+        "needle": "void share_prefix(",
+        "role": "prefix restore",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          747
+        ],
+        "match_count": 1,
+        "needle": "void pin_prefix(",
+        "role": "prefix pin",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          2270
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t load(unsigned row, const float *&logits)",
+        "role": "logits pointer",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          550
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t sample_row(",
+        "role": "target pick",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          527
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t greedy_verify_picks(",
+        "role": "greedy verification",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          2437
+        ],
+        "match_count": 1,
+        "needle": "void logits_local_argmax(",
+        "role": "argmax kernel entry",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          188
+        ],
+        "match_count": 1,
+        "needle": "SpecVerifyMode spec_verify_mode(",
+        "role": "verify mode",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          198,
+          1337
+        ],
+        "match_count": 2,
+        "needle": "SpecVerifyMode::Missing",
+        "role": "host missing-data mode",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          1664
+        ],
+        "match_count": 1,
+        "needle": "inline uint32_t greedy_commit_count(",
+        "role": "commit count",
+        "stage": "decision",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          202
+        ],
+        "match_count": 1,
+        "needle": "SpecVerifyPlan spec_verify_plan(",
+        "role": "verify plan",
+        "stage": "decision",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          802
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t correct_depth(",
+        "role": "correction",
+        "stage": "decision",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          2732
+        ],
+        "match_count": 1,
+        "needle": "void TokenSink::emit(",
+        "role": "token emission",
+        "stage": "delivery",
+        "status": "FOUND"
+      },
+      {
+        "file": "include/halomesh_engine.h",
+        "lines": [
+          212
+        ],
+        "match_count": 1,
+        "needle": "typedef int (*hm_token_cb_t)",
+        "role": "delivery interface",
+        "stage": "delivery",
+        "status": "FOUND"
+      },
+      {
+        "file": "include/halomesh_engine.h",
+        "lines": [
+          209
+        ],
+        "match_count": 1,
+        "needle": "} hm_token_event_t;",
+        "role": "delivery event",
+        "stage": "delivery",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          591
+        ],
+        "match_count": 1,
+        "needle": "struct SeqState",
+        "role": "sequence state",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          469
+        ],
+        "match_count": 1,
+        "needle": "struct TokenHistory",
+        "role": "prior identity ring",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          1649
+        ],
+        "match_count": 1,
+        "needle": "struct TokenSink",
+        "role": "delivery sink",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          1541
+        ],
+        "match_count": 1,
+        "needle": "bool decode_telemetry",
+        "role": "opt-in gate field",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/dspine2_save_batch.hpp",
+        "lines": [
+          93
+        ],
+        "match_count": 1,
+        "needle": "inline bool parse_bool_flag(",
+        "role": "opt-in gate parser",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/engine.cpp",
+        "lines": [
+          1166
+        ],
+        "match_count": 1,
+        "needle": "HALOMESH_DECODE_TELEMETRY",
+        "role": "opt-in gate read",
+        "stage": "support",
+        "status": "FOUND"
+      }
+    ],
+    "W": [
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          700
+        ],
+        "match_count": 1,
+        "needle": "uint32_t find_prefix(",
+        "role": "prefix lookup",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          718
+        ],
+        "match_count": 1,
+        "needle": "uint32_t reserve_prefix(",
+        "role": "prefix reservation",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          750
+        ],
+        "match_count": 1,
+        "needle": "void share_prefix(",
+        "role": "prefix restore",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/prefix.cpp",
+        "lines": [
+          743
+        ],
+        "match_count": 1,
+        "needle": "void pin_prefix(",
+        "role": "prefix pin",
+        "stage": "cache",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          2205
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t load(unsigned row, const float *&logits)",
+        "role": "logits pointer",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          485
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t sample_row(",
+        "role": "target pick",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          462
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t greedy_verify_picks(",
+        "role": "greedy verification",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          2425
+        ],
+        "match_count": 1,
+        "needle": "void logits_local_argmax(",
+        "role": "argmax kernel entry",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          188
+        ],
+        "match_count": 1,
+        "needle": "SpecVerifyMode spec_verify_mode(",
+        "role": "verify mode",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          198,
+          1337
+        ],
+        "match_count": 2,
+        "needle": "SpecVerifyMode::Missing",
+        "role": "host missing-data mode",
+        "stage": "target",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          1654
+        ],
+        "match_count": 1,
+        "needle": "inline uint32_t greedy_commit_count(",
+        "role": "commit count",
+        "stage": "decision",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          202
+        ],
+        "match_count": 1,
+        "needle": "SpecVerifyPlan spec_verify_plan(",
+        "role": "verify plan",
+        "stage": "decision",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/spec.cpp",
+        "lines": [
+          802
+        ],
+        "match_count": 1,
+        "needle": "hm_engine_status_t correct_depth(",
+        "role": "correction",
+        "stage": "decision",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/forward.cpp",
+        "lines": [
+          2667
+        ],
+        "match_count": 1,
+        "needle": "void TokenSink::emit(",
+        "role": "token emission",
+        "stage": "delivery",
+        "status": "FOUND"
+      },
+      {
+        "file": "include/halomesh_engine.h",
+        "lines": [
+          212
+        ],
+        "match_count": 1,
+        "needle": "typedef int (*hm_token_cb_t)",
+        "role": "delivery interface",
+        "stage": "delivery",
+        "status": "FOUND"
+      },
+      {
+        "file": "include/halomesh_engine.h",
+        "lines": [
+          209
+        ],
+        "match_count": 1,
+        "needle": "} hm_token_event_t;",
+        "role": "delivery event",
+        "stage": "delivery",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          587
+        ],
+        "match_count": 1,
+        "needle": "struct SeqState",
+        "role": "sequence state",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          465
+        ],
+        "match_count": 1,
+        "needle": "struct TokenHistory",
+        "role": "prior identity ring",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          1639
+        ],
+        "match_count": 1,
+        "needle": "struct TokenSink",
+        "role": "delivery sink",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/runtime_internal.hpp",
+        "lines": [
+          1531
+        ],
+        "match_count": 1,
+        "needle": "bool decode_telemetry",
+        "role": "opt-in gate field",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/dspine2_save_batch.hpp",
+        "lines": [
+          93
+        ],
+        "match_count": 1,
+        "needle": "inline bool parse_bool_flag(",
+        "role": "opt-in gate parser",
+        "stage": "support",
+        "status": "FOUND"
+      },
+      {
+        "file": "runtime/src/engine.cpp",
+        "lines": [
+          1081
+        ],
+        "match_count": 1,
+        "needle": "HALOMESH_DECODE_TELEMETRY",
+        "role": "opt-in gate read",
+        "stage": "support",
+        "status": "FOUND"
+      }
+    ]
+  }
+}

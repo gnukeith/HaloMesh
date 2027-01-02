@@ -1,0 +1,874 @@
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ me2_read.hpp	2026-12-30 12:05:59.698558575 +0000
+@@ -0,0 +1,168 @@
++#pragma once
++// E2 operator: layer-0 wide-residual read + RMSNorm.
++//
++// Host fixture only.  Consumes E1's [T,R,D] bf16 residual streams and the two
++// replicated glue vectors the loader binds for layers.0, and produces the
++// [T,D] bf16 tensor that MistralGDPAttention receives as `normed`.
++//
++// Declared contract, from the supplied published excerpts:
++//   P3 official-wide_residual.txt WideResidualReadout.read
++//      factors = sigmoid(read_logit.float()) cast to the residual dtype,
++//      then a matmul against the streams.
++//   P4 read_normed casts the mix to norm.weight.dtype and applies RMSNorm.
++//   P5 official-model.txt: the first block read has no write.
++//   P7 both published paths round the mix to bf16 before the norm: the torch
++//      matmul returns bf16, the fused kernel does mix.to(w.dtype).
++// Everything marked "declared" below is a choice this lane makes and reports;
++// the published excerpts do not pin it.
++#include "hm_ml5_loader.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace me2 {
++
++inline uint32_t bits_of(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
++inline float real_of(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
++inline float expand(uint16_t b) { return real_of(uint32_t(b) << 16); }
++inline bool nan_bits(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u; }
++
++// Declared bf16 rounding: round-to-nearest-even, NaN canonicalised to 0x7fc0
++// (the v8 kernels/hip/formats.hpp convention, as E11 uses).  Upstream's NaN
++// payload behaviour under .to(bfloat16) is not pinned by any supplied excerpt.
++inline uint16_t bf16_rne(float f) {
++    const uint32_t u = bits_of(f);
++    if (nan_bits(u)) return 0x7fc0;
++    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++
++// Test-only mutant rounding: ties away from zero instead of to even.
++inline uint16_t bf16_ties_away(float f) {
++    const uint32_t u = bits_of(f);
++    if (nan_bits(u)) return 0x7fc0;
++    return uint16_t((u + 0x8000u) >> 16);
++}
++
++// Declared sigmoid: fp64 libm exp, rounded once to fp32 (E11's declared form).
++inline float sigmoid_decl(float x) { return float(1.0 / (1.0 + std::exp(-(double)x))); }
++
++struct Cfg {
++    // ---- declared contract ------------------------------------------------
++    int norm_mode = 0;   // 0 one rounding of (x*r)*w; 1 round x*r to bf16 first
++    int rsqrt_mode = 0;  // 0 fp64 sqrt+divide rounded once; 1 fp32 sqrt+divide
++    int read_mode = 0;   // 0 plain fp32 adds; 1 std::fma
++    float eps = 1e-5f;   // params.json norm_eps; E09's Spec does not carry it
++    // ---- test-only mutants, never in the engine ---------------------------
++    bool mix_ties_away = false;  // wrong rounding at the mix -> bf16 point
++    bool mix_keep_fp32 = false;  // skip the mix -> bf16 rounding entirely
++    bool stream_order = false;   // factor s multiplies stream R-1-s
++    bool sum_reverse = false;    // accumulate the streams in reverse order
++    bool scale_all = false;      // factor = 2*sigmoid on every stream
++    bool scale_first = false;    // factor = 2*sigmoid on stream 0 only
++    bool zero_read = false;      // read logits treated as zero
++    bool zero_norm = false;      // norm weight treated as zero
++    bool wrong_connection = false;  // use the ffn connection's read logits
++};
++
++struct Glue {
++    std::vector<float> read_logit;   // [R]
++    std::vector<float> norm_weight;  // [D]
++    std::string read_name, norm_name;
++};
++
++// Fetch one replicated 1-D bf16 glue vector by exact tensor name.  The
++// wide-residual glue op kinds are shared by the attention connection and the
++// ffn connection, so the op kind alone does not identify the tensor (E11 N23).
++// Every rank holds a copy; the copies must agree or the fixture is refused.
++inline bool fetch_named(const hml5::Loader &l, std::string_view name, uint32_t want,
++                        std::vector<float> *dst, std::string *err) {
++    using namespace hml5;
++    const int id = l.find_tensor(name);
++    if (id < 0) { *err = "no tensor named " + std::string(name); return false; }
++    bool have = false;
++    std::vector<uint16_t> first;
++    for (uint32_t si = 0; si < l.spans.size(); ++si) {
++        const Span &s = l.spans[si];
++        if (s.tensor != uint32_t(id)) continue;
++        if (s.dtype != DT_BF16 || s.ndim != 1 || s.lshape[0] != want || s.start[0] != 0 ||
++            s.total_bytes != uint64_t(want) * 2 || !(s.flags & SP_REPLICATED))
++            { *err = "geometry/ownership mismatch for " + std::string(name); return false; }
++        std::vector<uint16_t> words(want);
++        uint64_t got = 0;
++        if (l.fetch(si, reinterpret_cast<uint8_t *>(words.data()), s.total_bytes, &got) !=
++                ST_OK || got != s.total_bytes)
++            { *err = "fetch failed for " + std::string(name); return false; }
++        if (!have) { first = words; have = true; }
++        else if (words != first) { *err = "ranks disagree on " + std::string(name); return false; }
++    }
++    if (!have) { *err = "no span for " + std::string(name); return false; }
++    dst->resize(want);
++    for (uint32_t i = 0; i < want; ++i) (*dst)[i] = expand(first[i]);
++    return true;
++}
++
++inline bool fetch_glue(const hml5::Loader &l, const Cfg &c, Glue *g, std::string *err) {
++    const std::string connection =
++        c.wrong_connection ? "layers.1.ffn_connection." : "layers.0.attention_connection.";
++    g->read_name = connection + "reader.read_logit";
++    g->norm_name = "layers.0.attention_norm.weight";
++    return fetch_named(l, g->read_name, l.spec.n_residuals, &g->read_logit, err) &&
++           fetch_named(l, g->norm_name, l.spec.dim, &g->norm_weight, err);
++}
++
++// Declared RMSNorm.  vLLM's layernorm.py is not in the supplied excerpts, so
++// the op order is a declared choice, not a proven one.
++inline uint16_t norm_one(float x, float r, float w, const Cfg &c) {
++    if (c.norm_mode == 0) return bf16_rne(float(x * r) * w);
++    return bf16_rne(expand(bf16_rne(float(x * r))) * w);
++}
++
++// streams is [T][R][D] little-endian bf16 words, row-major.
++inline void read_norm(const std::vector<uint16_t> &streams, size_t tokens, size_t residuals,
++                      size_t dim, const Glue &g, const Cfg &c, std::vector<uint16_t> *out) {
++    if (streams.size() != tokens * residuals * dim) throw std::length_error("stream geometry");
++    if (g.read_logit.size() != residuals || g.norm_weight.size() != dim)
++        throw std::length_error("glue geometry");
++    out->assign(tokens * dim, 0);
++
++    std::vector<float> factor(residuals);
++    for (size_t s = 0; s < residuals; ++s) {
++        float f = c.zero_read ? sigmoid_decl(0.f) : sigmoid_decl(g.read_logit[s]);
++        if (c.scale_all || (c.scale_first && s == 0)) f = 2.f * f;
++        factor[s] = expand(bf16_rne(f));  // P3: factors.to(residuals.dtype)
++    }
++
++    std::vector<float> mix(dim);
++    for (size_t t = 0; t < tokens; ++t) {
++        for (size_t j = 0; j < dim; ++j) {
++            float acc = 0.f;
++            for (size_t k = 0; k < residuals; ++k) {
++                const size_t s = c.sum_reverse ? residuals - 1 - k : k;
++                const size_t src = c.stream_order ? residuals - 1 - s : s;
++                const float x = expand(streams[(t * residuals + src) * dim + j]);
++                acc = c.read_mode == 1 ? std::fma(factor[s], x, acc)
++                                       : acc + factor[s] * x;
++            }
++            // P7: the mix is rounded to the weight dtype before the norm.
++            mix[j] = c.mix_keep_fp32 ? acc
++                                     : expand(c.mix_ties_away ? bf16_ties_away(acc)
++                                                              : bf16_rne(acc));
++        }
++        float v = 0.f;
++        for (size_t j = 0; j < dim; ++j) v += mix[j] * mix[j];
++        v /= float(dim);
++        const float r = c.rsqrt_mode == 0
++                            ? float(1.0 / std::sqrt(double(v) + double(c.eps)))
++                            : 1.f / std::sqrt(v + c.eps);
++        for (size_t j = 0; j < dim; ++j)
++            (*out)[t * dim + j] =
++                norm_one(mix[j], r, c.zero_norm ? 0.f : g.norm_weight[j], c);
++    }
++}
++
++}  // namespace me2
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ me2_main.cpp	2026-12-30 12:05:59.705558687 +0000
+@@ -0,0 +1,159 @@
++// E2 harness: token IDs -> E1 residual streams -> layer-0 wide read + RMSNorm.
++// Uses E1's embed.hpp unchanged and M's loader unchanged.
++#include "embed.hpp"
++#include "me2_read.hpp"
++
++#include <charconv>
++#include <cstdio>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++using namespace hml5;
++
++namespace {
++
++bool want(int argc, char **argv, int *i, const char *flag) {
++    if (*i + 1 < argc && std::string_view(argv[*i]) == flag) { ++*i; return true; }
++    return false;
++}
++
++std::vector<uint32_t> parse_ids(int argc, char **argv, int from) {
++    std::vector<uint32_t> ids;
++    for (int i = from; i < argc; ++i) {
++        std::string_view arg(argv[i]);
++        uint32_t id = 0;
++        auto end = arg.data() + arg.size();
++        auto parsed = std::from_chars(arg.data(), end, id);
++        if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::runtime_error("invalid ID");
++        ids.push_back(id);
++    }
++    return ids;
++}
++
++void emit(const std::vector<uint16_t> &words) {
++    if (!words.empty() && std::fwrite(words.data(), 2, words.size(), stdout) != words.size())
++        throw std::runtime_error("write");
++    if (std::fflush(stdout) != 0) throw std::runtime_error("flush");
++}
++
++}  // namespace
++
++int main(int argc, char **argv) try {
++    Loader l;
++    auto check = [&](Status status) {
++        if (status != ST_OK) throw std::runtime_error(std::string(status_name(status)) + " " + l.err);
++    };
++
++    std::string stage = "normed", streams_path, mutant, alt;
++    int i = 1;
++    bool headers = false, describe = false;
++    for (; i < argc; ++i) {
++        if (std::string_view(argv[i]) == "--headers") { headers = true; ++i; break; }
++        if (std::string_view(argv[i]) == "--describe") { describe = true; continue; }
++        if (want(argc, argv, &i, "--stage")) { stage = argv[i]; continue; }
++        if (want(argc, argv, &i, "--streams-file")) { streams_path = argv[i]; continue; }
++        if (want(argc, argv, &i, "--mutant")) { mutant = argv[i]; continue; }
++        if (want(argc, argv, &i, "--alt")) { alt = argv[i]; continue; }
++        break;
++    }
++
++    me2::Cfg cfg;
++    if (!mutant.empty()) {
++        if (mutant == "ties-away") cfg.mix_ties_away = true;
++        else if (mutant == "mix-fp32") cfg.mix_keep_fp32 = true;
++        else if (mutant == "stream-order") cfg.stream_order = true;
++        else if (mutant == "sum-order") cfg.sum_reverse = true;
++        else if (mutant == "scale-all") cfg.scale_all = true;
++        else if (mutant == "scale-first") cfg.scale_first = true;
++        else if (mutant == "zero-read") cfg.zero_read = true;
++        else if (mutant == "zero-norm") cfg.zero_norm = true;
++        else if (mutant == "wrong-connection") cfg.wrong_connection = true;
++        else throw std::runtime_error("unknown mutant");
++    }
++    if (!alt.empty()) {
++        if (alt == "norm") cfg.norm_mode = 1;
++        else if (alt == "rsqrt") cfg.rsqrt_mode = 1;
++        else if (alt == "fma") cfg.read_mode = 1;
++        else throw std::runtime_error("unknown alternate");
++    }
++
++    check(l.load_spec_file("params.json"));
++    check(l.build_expected());
++    if (headers) {
++        for (int k = i; k < argc; ++k) check(l.add_shard(argv[k]));
++    } else {
++        check(l.add_shard("mini.safetensors"));
++    }
++    check(l.parse_all());
++    check(l.bind_all());
++    check(l.verify_completeness());
++    check(l.shard_ranks(3));
++    check(l.verify_spans());
++
++    if (headers) {
++        if (l.census.payload_bytes_present) throw std::runtime_error("expected headers only");
++        std::printf("headers=%zu tensors=%zu groups=%zu spans=%zu embedding_rows",
++                    l.shards.size(), l.tensors.size(), l.groups.size(), l.spans.size());
++        for (const Span &s : l.spans)
++            if (s.op == OP_EMBED) std::printf(" %u+%u", s.start[0], s.lshape[0]);
++        std::puts("");
++        return 0;
++    }
++
++    me2::Glue glue;
++    std::string err;
++    if (!me2::fetch_glue(l, cfg, &glue, &err)) throw std::runtime_error(err);
++
++    if (describe) {
++        std::printf("read_logit %s [%zu] norm_weight %s [%zu]\n", glue.read_name.c_str(),
++                    glue.read_logit.size(), glue.norm_name.c_str(), glue.norm_weight.size());
++        size_t gdp = 0;
++        for (const Span &s : l.spans) {
++            const std::string_view name = l.tensor_name(s.tensor);
++            if (s.rank != 0 || name.substr(0, 9) != "layers.0.") continue;
++            if (s.op >= OP_GDP_WQ && s.op <= OP_GDP_DT_BIAS) ++gdp;
++            std::printf("%s %s %s shape[%u,%u] local[%u,%u] start[%u,%u] split=%u repl=%d\n",
++                        std::string(name).c_str(), op_name(s.op), dtype_name(s.dtype), s.shape[0],
++                        s.shape[1], s.lshape[0], s.lshape[1], s.start[0], s.start[1], s.split_axis,
++                        int(bool(s.flags & SP_REPLICATED)));
++        }
++        std::printf("layer0_gdp_spans_rank0=%zu\n", gdp);
++        return 0;
++    }
++
++    const size_t dim = l.spec.dim, residuals = l.spec.n_residuals;
++    std::vector<uint16_t> streams;
++    size_t tokens = 0;
++    if (!streams_path.empty()) {
++        std::ifstream in(streams_path, std::ios::binary);
++        if (!in) throw std::runtime_error("cannot open streams file");
++        in.seekg(0, std::ios::end);
++        const size_t bytes = size_t(in.tellg());
++        in.seekg(0, std::ios::beg);
++        if (bytes % (residuals * dim * 2) != 0) throw std::runtime_error("stream blob size");
++        tokens = bytes / (residuals * dim * 2);
++        if (tokens > (1u << 19) / (residuals * dim)) throw std::length_error("batch too large");
++        streams.resize(bytes / 2);
++        in.read(reinterpret_cast<char *>(streams.data()), std::streamsize(bytes));
++        if (size_t(in.gcount()) != bytes) throw std::runtime_error("short stream read");
++    } else {
++        const auto ids = parse_ids(argc, argv, i);
++        const TextEmbeddingBF16 table(l);
++        streams = table.initial_streams(ids);
++        tokens = ids.size();
++    }
++
++    if (stage == "streams") { emit(streams); return 0; }
++    if (stage != "normed") throw std::runtime_error("unknown stage");
++
++    std::vector<uint16_t> normed;
++    me2::read_norm(streams, tokens, residuals, dim, glue, cfg, &normed);
++    emit(normed);
++    return 0;
++} catch (const std::exception &e) {
++    std::fprintf(stderr, "%s\n", e.what());
++    return 1;
++}
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ me2_oracle.py	2026-12-30 12:05:59.720558928 +0000
+@@ -0,0 +1,364 @@
++"""E2 oracle and harness driver.
++
++Independent of the native code: parses the generated safetensors itself, builds
++the residual streams from the raw embedding rows without any loader offset,
++span or rank arithmetic, and computes the expected bytes from the declared
++contract only.  It never reads native output to form an expectation.
++"""
++import hashlib
++import json
++import math
++import struct
++import subprocess
++import sys
++from collections import Counter
++from pathlib import Path
++
++work, public, probe = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
++
++# ---------------------------------------------------------------- fp helpers
++def f32(x):
++    # IEEE round-to-nearest: a finite value above FLT_MAX overflows to infinity,
++    # which is what float arithmetic does natively.  struct raises instead.
++    try:
++        return struct.unpack("<f", struct.pack("<f", x))[0]
++    except OverflowError:
++        return math.inf if x > 0 else -math.inf
++
++def f32_bits(x):
++    return struct.unpack("<I", struct.pack("<f", x))[0]
++
++def bf16_to_f32(b):
++    return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
++
++def bf16_rne(x):
++    u = f32_bits(x)
++    if (u & 0x7FFFFFFF) > 0x7F800000:
++        return 0x7FC0
++    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
++
++def bf16_ties_away(x):
++    u = f32_bits(x)
++    if (u & 0x7FFFFFFF) > 0x7F800000:
++        return 0x7FC0
++    return ((u + 0x8000) >> 16) & 0xFFFF
++
++def sigmoid_decl(x):
++    return f32(1.0 / (1.0 + math.exp(-float(x))))
++
++EPS = f32(1e-5)
++DIM, RESIDUALS = 8, 3
++
++# The double used as an intermediate is innocuous here: for + - * / and sqrt a
++# 53-bit intermediate is >= 2*24+2 = 50 bits, so rounding the double result to
++# fp32 gives the correctly rounded fp32 result (no double rounding).
++
++# ------------------------------------------------------- declared operator
++def operator(streams, read_logit, norm_weight, mutant=None, alt=None):
++    """streams: list[T][R][D] bf16 words.  Returns list[T][D] bf16 words."""
++    if mutant == "wrong-connection":
++        read_logit = READ_LOGIT_FFN
++    factors = []
++    for s in range(RESIDUALS):
++        f = sigmoid_decl(0.0) if mutant == "zero-read" else sigmoid_decl(bf16_to_f32(read_logit[s]))
++        if mutant == "scale-all" or (mutant == "scale-first" and s == 0):
++            f = f32(2.0 * f)
++        factors.append(bf16_to_f32(bf16_rne(f)))
++    weight = [0.0] * DIM if mutant == "zero-norm" else [bf16_to_f32(w) for w in norm_weight]
++    out = []
++    for token in streams:
++        mix = []
++        for j in range(DIM):
++            acc = f32(0.0)
++            for k in range(RESIDUALS):
++                s = RESIDUALS - 1 - k if mutant == "sum-order" else k
++                src = RESIDUALS - 1 - s if mutant == "stream-order" else s
++                acc = f32(acc + f32(factors[s] * bf16_to_f32(token[src][j])))
++            if mutant == "mix-fp32":
++                mix.append(acc)
++            elif mutant == "ties-away":
++                mix.append(bf16_to_f32(bf16_ties_away(acc)))
++            else:
++                mix.append(bf16_to_f32(bf16_rne(acc)))
++        v = f32(0.0)
++        for x in mix:
++            v = f32(v + f32(x * x))
++        v = f32(v / f32(float(DIM)))
++        r = (f32(1.0 / math.sqrt(float(v) + float(EPS))) if alt != "rsqrt"
++             else f32(1.0 / f32(math.sqrt(f32(v + EPS)))))
++        row = []
++        for x, w in zip(mix, weight):
++            if alt == "norm":
++                row.append(bf16_rne(f32(bf16_to_f32(bf16_rne(f32(x * r))) * w)))
++            else:
++                row.append(bf16_rne(f32(f32(x * r) * w)))
++        out.append(row)
++    return out
++
++# ------------------------------------------------------------------ fixture
++headers = sorted((public / "flash").glob("*-header.bin"))
++assert len(headers) == 13
++for f in headers:
++    with f.open("rb") as stream:
++        assert f.stat().st_size == 8 + int.from_bytes(stream.read(8), "little")
++report = subprocess.check_output([probe, "--headers", *headers], cwd=public, timeout=30)
++print(report.decode().strip(), flush=True)
++assert report == (b"headers=13 tensors=77432 groups=56 spans=79916 "
++                  b"embedding_rows 0+87382 87382+87381 174763+87381\n")
++
++cfg = json.loads((public / "params.json").read_bytes())
++pattern = cfg["hybrid_layer_pattern"]
++assert pattern.startswith("M-")
++assert cfg["residual"]["wide_residual"]["num_residuals"] == 3
++assert cfg["residual"]["wide_residual"]["wide_embedding"] is False
++assert cfg.get("residual_in_fp32", False) is False
++assert cfg["tied_embeddings"] is False
++cfg.update(dim=DIM, vocab_size=11, n_layers=2, hidden_dim=32, hybrid_layer_pattern="M-")
++cfg["gdp"].update(n_qk_heads=3, n_v_heads=3, qk_head_dim=4, v_head_dim=2)
++cfg["dsa"]["sharing"] = "off,off"
++cfg["mtp"]["n_layers"] = 0
++cfg["vision_encoder"].update(num_hidden_layers=0, hidden_size=4, patch_size=2)
++(work / "params.json").write_text(json.dumps(cfg))
++
++sizes = {5632: 8, 262144: 11, 22528: 32, 40: 3, 120: 9, 5120: 12, 15360: 36,
++         2560: 6, 7680: 18, 2048: 4, 8192: 16, 14: 2, 3: 3, 4: 4}
++shapes, mixers, dense, experts = {}, {}, set(), set()
++for f in headers:
++    for name, info in json.loads(f.read_bytes()[8:]).items():
++        if name.startswith("layers."):
++            _, index, tail = name.split(".", 2)
++            k = int(index)
++            if tail == "attention.decay.A_log":
++                mixers[k] = "M"
++            elif tail == "attention.indexer.weights_proj.weight":
++                mixers[k] = "*"
++            elif tail == "ffn.ffn.w1.weight":
++                dense.add(k)
++            elif tail == "gate.weight":
++                experts.add(k)
++        if name.startswith(("layers.0.", "layers.1.")) or not name.startswith(
++                ("layers.", "vision_encoder.transformer.", "mtp_", "__")):
++            assert info["dtype"] == "BF16"
++            shapes[name] = [sizes[n] for n in info["shape"]]
++assert len(shapes) == 33 and shapes["tok_embeddings.weight"] == [11, DIM]
++blocks = [m + ("E" if k in experts else "-" if k + 1 in dense else "")
++          for k, m in sorted(mixers.items())]
++assert "".join(blocks) == pattern
++assert Counter(blocks) == {"M-": 4, "M": 12, "*E": 12, "ME": 24}
++print("header-derived mixer blocks", len(blocks), dict(Counter(blocks)))
++
++ROWS = [struct.pack("<8H", *[0x3E00 + 8 * i + j for j in range(8)]) for i in range(11)]
++ROWS[0] = struct.pack("<8H", 0, 0x8000, 1, 0x807F, 0x80, 0xFF7F, 0x7F7F, 0x3F80)
++READ_LOGIT = [bf16_rne(20.0), bf16_rne(0.0), bf16_rne(0.25)]
++NORM_WEIGHT = [0x3F40, 0x3F40, 0x3F00, 0x4000, 0x3E80, 0x3FA0, 0x3E80, 0x3FC0]
++READ_LOGIT_FFN = [0xBF80, 0xBF80, 0xBF80]  # E1's default fill for the ffn connection
++
++
++def build_shard(path, read_logit=READ_LOGIT):
++    payload, table = bytearray(), {}
++    for name, shape in sorted(shapes.items()):
++        begin = len(payload)
++        if name == "tok_embeddings.weight":
++            payload.extend(b"".join(ROWS))
++        elif name == "layers.0.attention_connection.reader.read_logit":
++            payload.extend(struct.pack("<3H", *read_logit))
++        elif name == "layers.0.attention_norm.weight":
++            payload.extend(struct.pack("<8H", *NORM_WEIGHT))
++        else:
++            payload.extend(b"\x80\xbf" * math.prod(shape))
++        table[name] = dict(dtype="BF16", shape=shape, data_offsets=[begin, len(payload)])
++    raw = json.dumps(table).encode()
++    raw += b" " * (-len(raw) % 8)
++    path.write_bytes(struct.pack("<Q", len(raw)) + raw + payload)
++    return raw, payload
++
++
++def tensor(path, name):
++    """Own safetensors reader: no loader, no offsets, no ranks."""
++    blob = path.read_bytes()
++    n = int.from_bytes(blob[:8], "little")
++    info = json.loads(blob[8:8 + n])[name]
++    lo, hi = info["data_offsets"]
++    return blob[8 + n + lo:8 + n + hi]
++
++
++shard = work / "mini.safetensors"
++build_shard(shard)
++READ_LOGIT_FFN = list(struct.unpack("<3H", tensor(shard, "layers.1.ffn_connection.reader.read_logit")))
++read_logit = list(struct.unpack("<3H", tensor(shard, "layers.0.attention_connection.reader.read_logit")))
++norm_weight = list(struct.unpack("<8H", tensor(shard, "layers.0.attention_norm.weight")))
++embed = tensor(shard, "tok_embeddings.weight")
++assert read_logit == READ_LOGIT and norm_weight == NORM_WEIGHT
++
++
++def rows_of(ids):
++    return [[struct.unpack("<8H", embed[16 * i:16 * i + 16])[j] for j in range(DIM)] for i in ids]
++
++
++def native(args, **kw):
++    return subprocess.run([probe, *args], cwd=work, capture_output=True, timeout=20, **kw)
++
++
++IDS = [10, 4, 3, 7, 8, 0, 8, 1, 9, 6, 5, 2]
++LAYER0 = [[r, r, r] for r in rows_of(IDS)]
++assert all(LAYER0[t][0] == LAYER0[t][1] == LAYER0[t][2] for t in range(len(LAYER0)))
++
++POSTWRITE = [[[int(h, 16) for h in r] for r in t] for t in (
++    [["0x3eb6", "0xbe3c", "0x3e44", "0x3e3c", "0x3ea2", "0xbe04", "0x3e9c", "0xbe58"],
++     ["0x3eaa", "0x3da8", "0x3e30", "0xbe3c", "0x3e2c", "0xbe8a", "0xbe1c", "0xbd30"],
++     ["0x3e38", "0x3e64", "0x3da8", "0xbcc0", "0x3eb8", "0x3e8c", "0xbde8", "0xbd40"]],
++    [["0x3eac", "0x3d60", "0x3e8e", "0xbdb8", "0x3e96", "0x3db8", "0x3eb8", "0x3d50"],
++     ["0xbd00", "0xbca0", "0xbe28", "0xbeb4", "0xbeae", "0xbe8c", "0xbca0", "0x3d00"],
++     ["0xbda0", "0x3c00", "0xbe8c", "0x3e0c", "0xbdc0", "0xbe8c", "0xbca0", "0x3e60"]],
++    [["0xbe98", "0x3e20", "0xbe30", "0xbea8", "0xbe9e", "0xbe14", "0x3e7c", "0x3d80"],
++     ["0xbe24", "0x3dc0", "0x3e00", "0xbe00", "0xbebc", "0xbe78", "0xbe04", "0x3c80"],
++     ["0x3e58", "0xbe50", "0x3e8a", "0x3d60", "0x3ea4", "0xbda8", "0x3d80", "0x3ea0"]])]
++blob = work / "postwrite.bin"
++blob.write_bytes(b"".join(struct.pack("<24H", *[w for s in t for w in s]) for t in POSTWRITE))
++
++SETS = {
++    "layer0": ([], None),
++    "postwrite": (["--streams-file", str(blob)], POSTWRITE),
++}
++
++
++def run_set(name, extra=()):
++    args, streams = SETS[name]
++    if streams is None:
++        return native([*args, *extra, *map(str, IDS)])
++    return native([*args, *extra])
++
++
++def expect_bytes(rows):
++    return b"".join(struct.pack("<8H", *r) for r in rows)
++
++
++def diff_words(a, b):
++    return sum(1 for x, y in zip(a, b) for p, q in zip(x, y) if p != q)
++
++
++# ---------------------------------------------------------------- E1 gate
++gate = native(["--stage", "streams", *map(str, IDS)])
++assert gate.returncode == 0, gate.stderr
++expected_streams = b"".join(ROWS[i] * 3 for i in IDS)
++assert gate.stdout == expected_streams, "E1 stream layout changed"
++assert hashlib.sha256(gate.stdout).hexdigest() == \
++    "43405965fe69c173e10e14de39f9aff529f00f5de6a2f5e1cb77bdc291138733"
++print("E1 regression gate reproduced:", len(gate.stdout), "bytes",
++      hashlib.sha256(gate.stdout).hexdigest())
++
++# ------------------------------------------------------- reference outputs
++summary = {}
++for name, (_, streams) in SETS.items():
++    src = LAYER0 if streams is None else streams
++    want = operator(src, read_logit, norm_weight)
++    got = run_set(name)
++    assert got.returncode == 0, got.stderr
++    assert got.stdout == expect_bytes(want), f"{name}: native and oracle disagree"
++    summary[name] = dict(ref=want, sha=hashlib.sha256(got.stdout).hexdigest(),
++                         bytes=len(got.stdout))
++    print(f"{name} reference exact {len(got.stdout)} bytes", summary[name]["sha"])
++
++# ------------------------------------------------------------------ describe
++desc = subprocess.check_output([probe, "--describe"], cwd=work, timeout=20).decode()
++print(desc.strip())
++assert "layers.0.attention_connection.reader.read_logit" in desc
++assert "layers.0.attention_norm.weight" in desc
++
++# tie evidence: at least one lane must be an exact bf16 midpoint with an even
++# lower neighbour, otherwise the ties-away mutant cannot be load bearing.
++ties = []
++for t, token in enumerate(LAYER0):
++    for j in range(DIM):
++        acc = f32(0.0)
++        for s in range(RESIDUALS):
++            f = bf16_to_f32(bf16_rne(sigmoid_decl(bf16_to_f32(read_logit[s]))))
++            acc = f32(acc + f32(f * bf16_to_f32(token[s][j])))
++        if bf16_rne(acc) != bf16_ties_away(acc):
++            ties.append((t, IDS[t], j))
++assert ties, "fixture has no rounding tie"
++print("layer0 exact bf16 rounding ties", len(ties), ties)
++
++# ------------------------------------------- E11 N10's domain, checked here
++# E11 records "bf16 x bf16 products are exact in fp32, so fma equals multiply
++# then add".  That holds only while the product stays representable.  Exact
++# arithmetic on a reachable triple shows the restriction.
++from fractions import Fraction as Fr
++f_a, x_a, acc = Fr(3) * Fr(2) ** -75, Fr(2) ** -75, Fr(2) ** -149
++assert f_a == bf16_to_f32(bf16_rne(float(f_a))) and x_a == bf16_to_f32(bf16_rne(float(x_a)))
++prod = f_a * x_a
++assert prod < Fr(2) ** -126, "counterexample must sit in the fp32 denormal range"
++assert (prod / Fr(2) ** -149).denominator != 1, "product must not be an fp32 denormal"
++rounded = Fr(2) * Fr(2) ** -149                      # round-to-nearest-even of prod
++mul_then_add = rounded + acc                          # 3 x 2^-149, representable
++fused = prod + acc                                    # 2.5 x 2^-149 -> 2 x 2^-149
++assert (fused / Fr(2) ** -149) == Fr(5, 2)
++assert mul_then_add == Fr(3) * Fr(2) ** -149
++print("E11 N10 restricted: bf16 x bf16 is exact in fp32 only while the product is "
++      "representable; with f=3*2^-75, x=2^-75, acc=2^-149 multiply-then-add gives "
++      "3*2^-149 and a fused multiply-add gives 2*2^-149")
++
++# ------------------------------------------------------------------ mutants
++MUTANTS = ["ties-away", "mix-fp32", "stream-order", "sum-order", "scale-all",
++           "scale-first", "zero-read", "zero-norm", "wrong-connection"]
++# sum-order is reported but not required to differ: whether an accumulation
++# order is load bearing depends on the values, not on the wiring.
++MUST_DIFFER = set(MUTANTS) - {"sum-order"}
++for name, (_, streams) in SETS.items():
++    src = LAYER0 if streams is None else streams
++    ref = summary[name]["ref"]
++    for m in MUTANTS:
++        want = operator(src, read_logit, norm_weight, mutant=m)
++        got = run_set(name, ["--mutant", m])
++        assert got.returncode == 0, got.stderr
++        assert got.stdout == expect_bytes(want), f"{name}/{m}: mutant prediction wrong"
++        d = diff_words(ref, want)
++        if name == "layer0" and m == "stream-order":
++            assert d == 0, "identical streams must be permutation invariant"
++        elif m in MUST_DIFFER:
++            assert d > 0, f"{name}/{m}: mutant not detected"
++        print(f"{name:9s} mutant {m:16s} differing words {d}")
++
++# --------------------------------------------------------------- alternates
++for name, (_, streams) in SETS.items():
++    src = LAYER0 if streams is None else streams
++    ref = summary[name]["ref"]
++    want = operator(src, read_logit, norm_weight, alt="norm")
++    got = run_set(name, ["--alt", "norm"])
++    assert got.returncode == 0 and got.stdout == expect_bytes(want)
++    assert diff_words(ref, want) > 0, "RMSNorm op order must be load bearing"
++    print(f"{name:9s} alternate norm-mode1 differing words {diff_words(ref, want)}")
++    for a in ("rsqrt", "fma"):
++        got = run_set(name, ["--alt", a])
++        assert got.returncode == 0 and got.stdout == expect_bytes(ref), a
++        print(f"{name:9s} alternate {a:10s} identical to reference")
++
++# ---------------------------------------------------- data-level zero control
++build_shard(shard, read_logit=[0, 0, 0])
++got = native([*map(str, IDS)])
++want = operator(LAYER0, [0, 0, 0], norm_weight)
++assert got.returncode == 0 and got.stdout == expect_bytes(want)
++assert diff_words(summary["layer0"]["ref"], want) > 0
++print("data-level zeroed read_logit differs from reference")
++build_shard(shard)
++
++# --------------------------------------------------------------- rejections
++def reject(args, message):
++    p = native(args)
++    assert p.returncode == 1 and not p.stdout and p.stderr.startswith(message), p.stderr
++
++reject(["3", "-1"], b"invalid ID")
++reject(["3", "11"], b"invalid ID")
++reject(["--mutant", "nope", "3"], b"unknown mutant")
++reject(["--alt", "nope", "3"], b"unknown alternate")
++reject(["--streams-file", str(work / "missing.bin")], b"cannot open streams file")
++bad = work / "bad.bin"
++bad.write_bytes(b"\0" * 46)
++reject(["--streams-file", str(bad)], b"stream blob size")
++cfg["residual"]["wide_residual"]["num_residuals"] = 0
++(work / "params.json").write_text(json.dumps(cfg))
++reject(["0"], b"ERR_SPEC")
++print("rejections: invalid ids, unknown mutant/alternate, missing and mis-sized "
++      "stream blob, zero residual streams")
++
++print("E2 RUN: ALL CHECKS PASSED")
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ me2_shapes.py	2026-12-30 12:03:25.664090964 +0000
+@@ -0,0 +1,101 @@
++"""Full-shape byte accounting for E2's operator and for the layer-0 GDP inputs.
++
++Every number is arithmetic from public/params.json and the E09 ownership rule
++(units split as base = units // ranks, the first units % ranks ranks get one
++extra unit, contiguous).  None of it is a measurement.
++"""
++import json
++import sys
++from pathlib import Path
++
++cfg = json.loads((Path(sys.argv[1]) / "params.json").read_bytes())
++D = cfg["dim"]
++R = cfg["residual"]["wide_residual"]["num_residuals"]
++V = cfg["vocab_size"]
++T = int(sys.argv[2])
++RANKS = int(sys.argv[3])
++g = cfg["gdp"]
++H = g["num_householder"]
++qk, vv = g["n_qk_heads"] * g["qk_head_dim"], g["n_v_heads"] * g["v_head_dim"]
++K = g["conv_kernel_size"]
++EPS = cfg["norm_eps"]
++
++print(f"geometry D={D} R={R} V={V} ranks={RANKS} T={T} eps={EPS}")
++print(f"gdp heads={g['n_qk_heads']} qk_dim={g['qk_head_dim']} v_dim={g['v_head_dim']} "
++      f"householder={H} conv_k={K} qk={qk} vv={vv}")
++
++print("\n-- E2 operator, per token and at T --")
++for name, per in (("streams read [T,R,D]", R * D * 2), ("mix [T,D]", D * 2),
++                  ("normed written [T,D]", D * 2)):
++    print(f"{name:24s} {per:>12d} B/token {per * T:>18d} B at T")
++print(f"{'total traffic':24s} {(R + 1) * D * 2:>12d} B/token {(R + 1) * D * 2 * T:>18d} B at T")
++print(f"{'glue per rank':24s} {R * 2 + D * 2:>12d} B (read_logit {R * 2} B + norm {D * 2} B, replicated)")
++
++
++def split(units):
++    base, rem = divmod(units, RANKS)
++    return [base + (1 if r < rem else 0) for r in range(RANKS)]
++
++
++def rows_per_rank(units, unit_size):
++    return [n * unit_size for n in split(units)]
++
++
++print("\n-- layer-0 GDP in-projection, fused wqkv_gate (upstream order wq;wk;wv;wo_gate) --")
++parts = [("wq", qk, D, g["n_qk_heads"], g["qk_head_dim"], 1),
++         ("wk", H * qk, D, g["n_qk_heads"], H * g["qk_head_dim"], 1),
++         ("wv", H * vv, D, g["n_v_heads"], H * g["v_head_dim"], 1),
++         ("wo_gate", vv, D, g["n_v_heads"], g["v_head_dim"], 1)]
++total_rows = [0] * RANKS
++total_bytes = [0] * RANKS
++for name, rows, cols, units, unit, axis in parts:
++    per = rows_per_rank(units, unit)
++    for r in range(RANKS):
++        total_rows[r] += per[r]
++        total_bytes[r] += per[r] * cols * 2
++    print(f"{name:9s} published [{rows},{cols}] units={units} unit={unit} "
++          f"rows/rank={per} bytes/rank={[p * cols * 2 for p in per]}")
++print(f"fused wqkv_gate rows/rank={total_rows} bytes/rank={total_bytes} "
++      f"total={sum(total_bytes)} B")
++
++print("\n-- remaining layer-0 GDP weights --")
++for name, rows, cols, units, unit, axis in (
++        ("wo", D, vv, g["n_v_heads"], g["v_head_dim"], 2),
++        ("w_beta", H * g["n_v_heads"], D, g["n_v_heads"], H, 1),
++        ("w_decay", g["n_v_heads"], D, g["n_v_heads"], 1, 1),
++        ("o_norm", vv, 0, g["n_v_heads"], g["v_head_dim"], 1),
++        ("A_log", g["n_v_heads"], 0, g["n_v_heads"], 1, 1),
++        ("dt_bias", g["n_v_heads"], 0, g["n_v_heads"], 1, 1)):
++    per = rows_per_rank(units, unit)
++    if axis == 2:
++        b = [p * rows * 2 for p in per]
++    else:
++        b = [p * (cols * 2 if cols else 2) for p in per]
++    print(f"{name:9s} published [{rows},{cols}] units={units} unit={unit} "
++          f"local/rank={per} bytes/rank={b}")
++
++print("\n-- fused conv1d (upstream order q;k;v) --")
++conv = [("q_conv1d", qk, g["n_qk_heads"], g["qk_head_dim"]),
++        ("k_conv1d", H * qk, g["n_qk_heads"], H * g["qk_head_dim"]),
++        ("v_conv1d", H * vv, g["n_v_heads"], H * g["v_head_dim"])]
++conv_bytes = [0] * RANKS
++for name, ch, units, unit in conv:
++    per = rows_per_rank(units, unit)
++    for r in range(RANKS):
++        conv_bytes[r] += per[r] * K * 2
++    print(f"{name:9s} published [{ch},{K}] units={units} unit={unit} rows/rank={per}")
++print(f"fused conv1d bytes/rank={conv_bytes}")
++
++print("\n-- what E2 hands the mixer, and what is still missing --")
++print(f"normed attention input [T,{D}] bf16 = {D * 2} B/token, {D * 2 * T} B at T")
++print("first unimplemented GDP input: the fused wqkv_gate row layout "
++      "(M binds wq/wk/wv/wo_gate separately, upstream stacks them)")
++print("next unimplemented: fused conv1d and w_decay_beta layouts, then the "
++      "conv state and the recurrent delta state")
++print("state shapes are NOT computable here: MistralGDPAttention.state_shape and "
++      "state_dtype are referenced at official-model.txt:838-855 but the class is "
++      "not in the supplied excerpts")
++print("lower bounds only, from the published geometry: a conv state must hold at "
++      f"least (conv_k-1) x (q+k+v channels) = {(K - 1) * (qk + H * qk + H * vv)} values "
++      f"per sequence per layer; a delta state must hold at least n_v_heads x v_head_dim "
++      f"= {g['n_v_heads'] * g['v_head_dim']} values per sequence per layer")
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ me2_run.sh	2026-12-30 12:03:43.664379326 +0000
+@@ -0,0 +1,27 @@
++#!/bin/bash
++# E2 replay: verify the pinned inputs, build one harness, run the oracle.
++set -euo pipefail
++umask 077
++ulimit -c 0 -f 16384 -v 665600
++cd "$(dirname "$0")"
++export TMPDIR=$PWD PYTHONDONTWRITEBYTECODE=1
++cycle=${CYCLE:-/tmp/hm-delivery-study.CoKUaGGX/review/cycle}
++[ -d "$cycle" ] || { echo "set CYCLE to the review/cycle directory" >&2; exit 2; }
++loader=$cycle/e09/kernels/runtime/src/hm_ml5
++e1=$cycle/compare-v1/a115
++lock=$cycle/limits/7
++
++tmp=$(mktemp -d "$TMPDIR/check.XXXXXXXX")
++trap 'rm -rf -- "$tmp"' EXIT
++
++{
++  flock -x "$lock" taskset -c 7 bash -c 'cd "$1" && sha256sum -c --quiet "$2"' \
++      _ "$cycle" "$PWD/inputs.sha256"
++  echo "inputs verified"
++  flock -x "$lock" taskset -c 7 g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math \
++      -Wall -Wextra -I"$loader" -I"$e1" me2_main.cpp "$loader/hm_ml5_loader.cpp" \
++      -o "$tmp/probe"
++  echo "built $tmp/probe"
++  flock -x "$lock" taskset -c 7 python3 -IB me2_oracle.py "$tmp" "$cycle/public" "$tmp/probe"
++  flock -x "$lock" taskset -c 7 python3 -IB me2_shapes.py "$cycle/public" 409600 3
++} 2>&1 | tee replay.log
+--- /dev/null	2026-12-24 03:19:12.218530516 +0000
++++ inputs.sha256	2026-12-30 12:01:48.102529866 +0000
+@@ -0,0 +1,37 @@
++c309e637dceecb5fbe1c53fc245b5eaa7adbf5d0ff497da832f8db4c0877f0a7  brief.md
++f3d4e9a688517a6494baa4d0703cab54b6f9b8855d640732a21de9b80314afb5  frontier.md
++2ff5730f35dd617d1591660d1654ab6a6f9b5398a8f123bfd497624bb421a81d  reviewer-setting.md
++1e3076fab46d2ede8f317aa67be54648b21da44c613cc55416e85a232b575b26  compare-v1/brief.md
++98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d  compare-v1/events.md
++ee0e66d2552c5e6a51fae0cd36fbf795863cb27fbff25cd2f1e6cea2926621de  compare-v1/a115/PLAN.md
++0531e879f23a0cdc35cd8c7dcffb6569ac6c5130cca07cbaa65532fac823b797  compare-v1/a115/REPORT.md
++a4f1c517cc570ae3a080102671754f93d38b4ea0fa4023660e08cbf7d08f4a43  compare-v1/a115/embed.hpp
++9c3e2d4c971029f759d4368d09ee297c205b2f527996e0e907458d9e9e163411  compare-v1/a115/main.cpp
++e0e15af5249bde3bcbdce1574045e04899a2dc4be161fef0be254a79d59feb4f  compare-v1/a115/run.sh
++9db814cb962e94dd28110011d452217081d4076dd3ee9c6ebd7867fd76211a83  compare-v1/a115/test.py
++cb3e4e8b31c3e04be3715eab19dd35b9261ca32ac037ac6f21fa77db89b1220e  compare-v1/a115/manifest.sha256
++b49b0e36bcf481caa7a363848e00942a676d0ec3119e026d05fb8bd25758b8c5  e11/PLAN.md
++01c6a35c9732c7dbc9693a719c718a701f06a2e8f03b1cd5881be046aa1baa1a  e11/REPORT.md
++b18d15630bd7a9499208b83d8fd9cc7c77124063e8a988aed79dbb54830d9406  e11/e11_core.hpp
++bdf2840422a2b96f38895a35cea55a78c7c06d62c997f1e5a3e3567186221ba7  e11/e11_epi.hpp
++efc51da456a9e6199817f11b5f554407980a2a661e9ce2b33e77d345e9152487  e09/kernels/runtime/src/hm_ml5/hm_ml5_loader.h
++ea13897535b3272c3dc1090bed0c2271b0d6f40edb982eccce232d85c284410e  e09/kernels/runtime/src/hm_ml5/hm_ml5_loader.cpp
++91fa2c30d3e554918408bda4679df95a3b8e3b385a4b42aa81f1580cda934f6b  e09/kernels/runtime/src/hm_ml5/hm_ml5_json.h
++3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65  public/params.json
++205ecdd61cec3f3367ffc29d70ae45471ff813d023942a2a001a738d3cf8faea  public/official-wide_residual.txt
++d946533e0630c027fc307a96bff44608f4d3198eb8882cbddb5fe07d93151348  public/official-model.txt
++f896d1d3a79f87430ea25a84b7b4d6c097af64e82b676ba43a48add401cbcd39  public/sglang-mistral_large_5.txt
++c71a7e5058b750fb5d4ad152ec32ac88bb0841b7cd203dfa3725be818a542383  public/sglang-nemotron_shortcut.txt
++1defad36b5c6fb41d10c09c6f6879525d2511f90ba4901729d8aa52b764a502a  public/flash/consolidated-00001-header.bin
++53a14f99a665b2ded3bea5597d72abed3cc482b7ea18ffb06511d2900be3dc02  public/flash/consolidated-00002-header.bin
++4261989f70a91a55c7ef6e628a5b8531ce50ad4502bb7c88c321daaaec0377b1  public/flash/consolidated-00003-header.bin
++f2ac0caaff289d4298a246578e5fb45421e408cc545fec1145134df7d91e1dba  public/flash/consolidated-00004-header.bin
++9ac69b455a8764450fa8b85266c996876185d098b68d53eb6da910a19ecb8e64  public/flash/consolidated-00005-header.bin
++4826da821e33e158fe38e14de67eef75264f1f98009ed8006fa7c4d8c9ce8fa8  public/flash/consolidated-00006-header.bin
++86a28562fe74dbc8f68c33f53b8c60341fa07d4dbd8b6943a9998413c8524485  public/flash/consolidated-00007-header.bin
++bef1c836552acb9ad9235c336eb23058610a8d08932dde59a52c79435659fdea  public/flash/consolidated-00008-header.bin
++19d3c3bbf24b3ddd50a8cba92ebe87a39cd6ddcb55887e09828cde4b45486373  public/flash/consolidated-00009-header.bin
++dc79d18303012079dd5d6cc0e70cc1c0262fb61d63a1b7916059b332b31d2ee2  public/flash/consolidated-00010-header.bin
++d17898eb64097624b34bf24279122652612e975c447ad42b85841226376b6e91  public/flash/consolidated-00011-header.bin
++0ac16f82b114aceb89b940940f0d47ecd19ac52c50d03e0273f435964b14d92c  public/flash/consolidated-00012-header.bin
++fb7a3fe55447994575c7f7bd16b2d0fbcdcb720e7ce2835fbb88c91e86b22399  public/flash/consolidated-00013-header.bin

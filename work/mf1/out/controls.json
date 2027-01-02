@@ -1,0 +1,640 @@
+{
+  "failed": [],
+  "results": [
+    {
+      "actual": {
+        "compared_ordinals": 166,
+        "ordinal": 165,
+        "rejection": null,
+        "stage": "target",
+        "stages_differing": [
+          "target",
+          "delivery"
+        ],
+        "status": "FIRST_MISMATCH"
+      },
+      "expected": {
+        "ordinal": 165,
+        "stage": "target",
+        "status": "FIRST_MISMATCH"
+      },
+      "name": "cold_165_target",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 121,
+        "ordinal": 120,
+        "rejection": null,
+        "stage": "target",
+        "stages_differing": [
+          "target",
+          "delivery"
+        ],
+        "status": "FIRST_MISMATCH"
+      },
+      "expected": {
+        "ordinal": 120,
+        "stage": "target",
+        "status": "FIRST_MISMATCH"
+      },
+      "name": "cached_120_target",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 864,
+        "ordinal": null,
+        "rejection": null,
+        "stage": null,
+        "stages_differing": [],
+        "status": "NO_DIVERGENCE"
+      },
+      "expected": {
+        "status": "NO_DIVERGENCE"
+      },
+      "name": "equal_864_positions",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 41,
+        "ordinal": 40,
+        "rejection": null,
+        "stage": "decision",
+        "stages_differing": [
+          "decision"
+        ],
+        "status": "FIRST_MISMATCH"
+      },
+      "expected": {
+        "ordinal": 40,
+        "stage": "decision",
+        "status": "FIRST_MISMATCH"
+      },
+      "name": "decision_stage_first",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 61,
+        "ordinal": 60,
+        "rejection": null,
+        "stage": "delivery",
+        "stages_differing": [
+          "delivery"
+        ],
+        "status": "FIRST_MISMATCH"
+      },
+      "expected": {
+        "ordinal": 60,
+        "stage": "delivery",
+        "status": "FIRST_MISMATCH"
+      },
+      "name": "delivery_stage_first",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "OFF_BY_ONE",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "OFF_BY_ONE",
+        "status": "REJECTED"
+      },
+      "name": "off_by_one_base",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "DIFFERENT_PREFIX",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "DIFFERENT_PREFIX",
+        "status": "REJECTED"
+      },
+      "name": "different_prefix",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "MISSING_STATE_CONTROL",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MISSING_STATE_CONTROL",
+        "status": "REJECTED"
+      },
+      "name": "missing_state_control",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "MISSING_DATA",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MISSING_DATA",
+        "status": "REJECTED"
+      },
+      "name": "missing_target_token",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "STATE_CONTROL_MISMATCH",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "STATE_CONTROL_MISMATCH",
+        "status": "REJECTED"
+      },
+      "name": "state_control_mismatch_cold_vs_cached",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "MODE_CONTROL_MISMATCH",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MODE_CONTROL_MISMATCH",
+        "status": "REJECTED"
+      },
+      "name": "mode_control_mismatch",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "RECORDER_INCONSISTENT",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "RECORDER_INCONSISTENT",
+        "status": "REJECTED"
+      },
+      "name": "recorder_inconsistent",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "ORDINAL_GAP",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "ORDINAL_GAP",
+        "status": "REJECTED"
+      },
+      "name": "ordinal_gap",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "DUPLICATE_COMMIT",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "DUPLICATE_COMMIT",
+        "status": "REJECTED"
+      },
+      "name": "duplicate_commit",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 12,
+        "ordinal": null,
+        "rejection": "MISSING_DATA",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MISSING_DATA",
+        "status": "REJECTED"
+      },
+      "name": "target_token_without_logits",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "MISSING_DATA",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MISSING_DATA",
+        "status": "REJECTED"
+      },
+      "name": "sampled_law_without_distribution",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 24,
+        "ordinal": null,
+        "rejection": null,
+        "stage": null,
+        "stages_differing": [],
+        "status": "NO_DIVERGENCE"
+      },
+      "expected": {
+        "status": "NO_DIVERGENCE"
+      },
+      "name": "sampled_seeded_replay_equal",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "MODE_CONTROL_MISMATCH",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MODE_CONTROL_MISMATCH",
+        "status": "REJECTED"
+      },
+      "name": "sampled_seeded_rng_mismatch",
+      "pass": true
+    },
+    {
+      "actual": {
+        "compared_ordinals": 0,
+        "ordinal": null,
+        "rejection": "MISSING_DATA",
+        "stage": null,
+        "stages_differing": [],
+        "status": "REJECTED"
+      },
+      "expected": {
+        "rejection": "MISSING_DATA",
+        "status": "REJECTED"
+      },
+      "name": "aggregate_facts",
+      "pass": true
+    },
+    {
+      "actual": {
+        "value": null
+      },
+      "expected": {
+        "value": null
+      },
+      "name": "clock_guard_cross_arm",
+      "pass": true
+    },
+    {
+      "actual": {
+        "value": 0
+      },
+      "expected": {
+        "value": "int"
+      },
+      "name": "clock_guard_same_domain",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "MISSING_DATA"
+      },
+      "expected": {
+        "guard": "OFF_BY_ONE",
+        "guard_removed": true
+      },
+      "name": "mutant_shift_detection_off",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "NO_DIVERGENCE"
+      },
+      "expected": {
+        "guard": "STATE_CONTROL_MISMATCH",
+        "guard_removed": true
+      },
+      "name": "mutant_state_control_off",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "AssertionError"
+      },
+      "expected": {
+        "guard": "AssertionError",
+        "guard_removed": true
+      },
+      "name": "guard_causal_vocabulary",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "STATE_CONTROL_MISMATCH"
+      },
+      "expected": {
+        "guard": "STATE_CONTROL_MISMATCH",
+        "guard_removed": true
+      },
+      "name": "sensitivity_prior_field",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "EXCEPTION:KeyError"
+      },
+      "expected": {
+        "guard": "MISSING_STATE_CONTROL",
+        "guard_removed": true
+      },
+      "name": "mutant_intake_off:missing_state_control",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "EXCEPTION:KeyError"
+      },
+      "expected": {
+        "guard": "MISSING_DATA",
+        "guard_removed": true
+      },
+      "name": "mutant_intake_off:missing_target_token",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "MISSING_DATA"
+      },
+      "expected": {
+        "guard": "ORDINAL_GAP",
+        "guard_removed": true
+      },
+      "name": "mutant_intake_off:ordinal_gap",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "NO_DIVERGENCE"
+      },
+      "expected": {
+        "guard": "DUPLICATE_COMMIT",
+        "guard_removed": true
+      },
+      "name": "mutant_intake_off:duplicate_commit",
+      "pass": true
+    },
+    {
+      "actual": {
+        "observed": "DIFFERENT_PREFIX"
+      },
+      "expected": {
+        "guard": "RECORDER_INCONSISTENT",
+        "guard_removed": true
+      },
+      "name": "mutant_intake_off:recorder_inconsistent",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:aggregate_facts",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:cached_120_target",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:cold_165_target",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:decision_stage_first",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:delivery_stage_first",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:different_prefix",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:duplicate_commit",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:equal_864_positions",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:missing_state_control",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:missing_target_token",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:mode_control_mismatch",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:off_by_one_base",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:ordinal_gap",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:recorder_inconsistent",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:sampled_law_without_distribution",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:sampled_seeded_replay_equal",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:sampled_seeded_rng_mismatch",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:state_control_mismatch_cold_vs_cached",
+      "pass": true
+    },
+    {
+      "actual": {
+        "cause_key": false
+      },
+      "expected": {
+        "cause_key": false
+      },
+      "name": "no_cause_field:target_token_without_logits",
+      "pass": true
+    },
+    {
+      "actual": {
+        "missing": 0
+      },
+      "expected": {
+        "missing": 0
+      },
+      "name": "tap_anchors_bound",
+      "pass": true
+    }
+  ]
+}

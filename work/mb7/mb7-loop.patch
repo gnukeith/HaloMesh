@@ -1,0 +1,89 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -4274,6 +4274,62 @@
+         self.decode_indices.clear();
+     }
+ 
++    /// Anti-monopoly admission rule for the pure-prefill path.
++    ///
++    /// The shipped pure order finishes the most advanced sequence first, so one
++    /// full-length prompt can take every pure step while other admitted
++    /// sequences still hold no grant at all. When - and only when - that
++    /// candidate provably needs another step, hand this step to the oldest
++    /// eligible sequence that has not received its initial grant yet.
++    ///
++    /// This is selection only. It never touches chunk sizing, staging, slot
++    /// limits, cancellation, resume, the mixed gate, the decode floor or any
++    /// refusal, and it returns `None` (shipped order) whenever:
++    /// * a decoder exists (`has_decode`) - the pure regime is over;
++    /// * the ring staging extension is absent, or the candidate already runs
++    ///   latency-budgeted mixed chunks (`prefill_mixed`);
++    /// * an in-progress YOCO prefill exists - it must still finish solo;
++    /// * the candidate has no grant yet, so it cannot be monopolizing;
++    /// * the candidate can finish in this step - never delay a completion.
++    fn initial_grant_interleave(
++        &self,
++        active: &[ActiveSeq],
++        chosen: usize,
++        has_decode: bool,
++    ) -> Option<usize> {
++        if has_decode
++            || self.ext.stage_prefill_tokens.is_none()
++            || active[chosen].prefill_mixed
++            || active[chosen].prefill_offset == 0
++            || Self::has_active_yoco_prefill(active)
++        {
++            return None;
++        }
++        let candidate = &active[chosen];
++        // `full_chunk` bounds any chunk this path stages by `solo_prefill_chunk`
++        // (the balanced-split carve-out only lowers it), so a larger remainder
++        // proves at least one more step is required.
++        let remaining = candidate.total.saturating_sub(candidate.prefill_offset);
++        if remaining <= self.solo_prefill_chunk {
++            return None;
++        }
++        active
++            .iter()
++            .enumerate()
++            .filter(|&(index, seq)| {
++                index != chosen
++                    && seq.prefill_offset == 0
++                    && !seq.prefill_done
++                    && seq.terminal.is_none()
++                    && !seq.prefill_yoco
++                    // Never hand a step to a sequence with nothing left to
++                    // stage; the shipped order keeps its own behaviour there.
++                    && seq.total > 0
++            })
++            .min_by_key(|(_, seq)| (seq.progress_at, seq.seq_id))
++            .map(|(index, _)| index)
++    }
++
+     fn run_prefill_batch(
+         &mut self,
+         active: &mut Vec<ActiveSeq>,
+@@ -4286,6 +4342,11 @@
+         let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode, None) else {
+             return;
+         };
++        // Selection only: a full-length pure prefill must not starve every
++        // other admitted sequence of its initial grant.
++        let chosen = self
++            .initial_grant_interleave(active, chosen, has_decode)
++            .unwrap_or(chosen);
+         let seq_id = active[chosen].seq_id;
+         *cursor = seq_id.wrapping_add(1).max(1);
+         let prefix_tokens = active[chosen].prefix_tokens;
+@@ -4442,6 +4503,11 @@
+         } else if can_yoco {
+             active[chosen].prefill_yoco = true;
+         }
++        // Account progress only now: the engine step returned success and
++        // `chunk` rows were really consumed. A failed stage, a failed step, an
++        // exhausted step id or an ABI-range rejection returns above and must
++        // never stamp this clock.
++        active[chosen].progress_at = Instant::now();
+         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
+         self.commit_slot_emitted(&mut active[chosen], 0);
+     }
