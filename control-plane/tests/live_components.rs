@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{temp_dir, tokenizer as test_tokenizer};
+use halomesh_control_plane::audio::{UnixAudioBackend, UnixAudioConfig};
 use halomesh_control_plane::ffi::{
     ArmorCall, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError, Backend, BackendError,
     DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK, FfiBackend, FfiExtensions, FinishReason,
@@ -18,8 +19,8 @@ use halomesh_control_plane::ffi::{
     HM_STEP_KIND_CANCEL, HM_STEP_KIND_DECODE, HM_STEP_KIND_PREFILL,
     HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS, HM_STEP_MAX_SLOTS, HM_TOKEN_FLAG_FINAL, HmRuntimeImage,
     HmRuntimeSampleParams, HmStepBatch, HmTokenCb, HmTokenEvent, ImageRecord, LiveArmorConfig,
-    LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach, SamplingParams, StringSink,
-    TokenSink, UnavailableArmor, UnavailableAudio, model_scope_id,
+    LiveArmorGuard, PrefixAttach, SamplingParams, StringSink, TokenSink, UnavailableArmor,
+    UnavailableAudio, model_scope_id,
 };
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
@@ -940,43 +941,24 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
 }
 
 #[test]
-fn live_audio_fails_closed_without_npu_or_library() {
-    let missing = LiveAudioBackend::open(&LiveAudioConfig {
-        lib_path: "/nonexistent/libhalomesh_audio.so".to_owned(),
-        model_dir: "/nonexistent-audio".to_owned(),
-        npu_backend_lib: None,
-        device_path: None,
-    })
-    .err()
-    .expect("missing library must fail closed");
-    assert!(missing.contains("dlopen"), "unexpected error: {missing}");
+fn live_audio_fails_closed_without_unix_socket_worker() {
+    let dir = temp_dir("live-audio-unix");
+    let missing_sock = dir.join("missing.sock");
+    let err = UnixAudioBackend::open(&UnixAudioConfig::new(&missing_sock))
+        .err()
+        .expect("missing TinyASR Unix socket must fail closed");
+    assert!(
+        err.contains("cannot connect to TinyASR worker"),
+        "unexpected error: {err}"
+    );
 
-    let lib = repo_path("audio/build/libhalomesh_audio.so");
-    if !lib.exists() {
-        eprintln!("skipping live audio checks: {} missing", lib.display());
-        return;
-    }
-    if std::path::Path::new("/dev/accel/accel0").exists() {
-        eprintln!("skipping live audio failure check: NPU is present");
-        return;
-    }
-    let dir = temp_dir("live-audio");
-    let error = LiveAudioBackend::open(&LiveAudioConfig {
-        lib_path: lib.to_string_lossy().into_owned(),
-        model_dir: dir.to_string_lossy().into_owned(),
-        npu_backend_lib: None,
-        device_path: None,
-    })
-    .err()
-    .expect("absent NPU must fail closed");
+    let regular_file = dir.join("not-a-socket");
+    std::fs::write(&regular_file, b"nope").expect("write regular file");
     assert!(
-        error.contains("hm_audio_worker_open failed"),
-        "unexpected error: {error}"
+        UnixAudioBackend::open(&UnixAudioConfig::new(&regular_file)).is_err(),
+        "non-socket file path must fail closed"
     );
-    assert!(
-        error.contains("NPU") || error.contains("accel0") || error.contains("fallback"),
-        "error must explain the NPU refusal: {error}"
-    );
+
     let unavailable = UnavailableAudio;
     assert!(!unavailable.is_available());
     assert_eq!(
