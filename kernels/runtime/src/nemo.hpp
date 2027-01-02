@@ -43,11 +43,29 @@ struct NemoModel {
 struct NemoSeq {
     float *conv = nullptr;     // [kRecLayers][3][kConvCh] raw F32 qkv history
     float *state = nullptr;    // [kRecLayers][kGdpH][kGdpD][kGdpD] F32 delta state
+#if HM_NEMO_NANO
+    uint32_t owner = HM_ENGINE_WORLD_SIZE;
+#endif
     bool failed = false;       // release failed; retained storage is not reusable
     NemoSeq() = default;
     NemoSeq(const NemoSeq &) = delete;
     NemoSeq &operator=(const NemoSeq &) = delete;
 };
+
+#if HM_NEMO_NANO
+struct NanoPlacement {
+    static constexpr size_t hidden_bytes = size_t(nemo::kD) * sizeof(float);
+    size_t offsets[HM_ENGINE_WORLD_SIZE]{}, bytes[HM_ENGINE_WORLD_SIZE]{};
+    struct Ready {
+        uint64_t step;
+        struct { uint32_t seq_id, first, count, emit; } runs[HM_ENGINE_WORLD_SIZE];
+    } ready{};
+    static_assert(std::has_unique_object_representations_v<Ready>);
+    uint32_t local_run = UINT32_MAX;
+    bool prefill = false;
+    hm_engine_status_t prepare(Engine &e, const StepPlan &plan);
+};
+#endif
 
 struct NemoRun {
     uint32_t row0 = 0, count = 0;
